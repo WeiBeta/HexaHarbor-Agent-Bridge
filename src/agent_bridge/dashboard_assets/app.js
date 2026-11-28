@@ -2995,6 +2995,14 @@
     }
 
     const data = state.agySlots;
+    if (Number.isFinite(data.quarantine_bytes)) {
+      root.appendChild(agyEl("div", {
+        className: "small-note",
+        text: t(data.quarantine_complete ? "agySlots.quarantineUsage" : "agySlots.quarantinePartial", {
+          size: fmtBytes(data.quarantine_bytes), count: fmtInt(data.quarantine_entries),
+        }),
+      }));
+    }
 
     // Disabled state (HTTP 200, enabled === false) — render clean empty state, NOT an error.
     if (data.enabled !== true) {

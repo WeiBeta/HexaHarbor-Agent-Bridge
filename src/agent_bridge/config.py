@@ -207,6 +207,7 @@ class AgySlotConfig(BaseModel):
     slots: list[AgySlotSpec] = Field(default_factory=list)
     rotation_tz: str = "local"
     grace_hours: int = Field(default=24, ge=0)
+    quarantine_retention_days: int = Field(default=7, ge=0)
     cleaner_mode: str = "cli_run_command"
     cleaner_model: str = DEFAULT_AGY_CLEANER_MODEL
     cleaner_timeout_sec: int = Field(default=120, ge=10)
@@ -403,6 +404,27 @@ def _merge_agent_spec(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str
         else:
             out[key] = value
     return out
+
+
+def load_slot_overlays(home: Path, names: list[str]) -> dict[str, AgySlotConfig]:
+    """Reload just the live AGY settings; other agent and server fields are startup settings."""
+    try:
+        with (home / "agents.toml").open("rb") as stream:
+            overlay = tomllib.load(stream)
+    except FileNotFoundError:
+        overlay = {}
+    agents = overlay.get("agents", {})
+    if not isinstance(agents, dict):
+        raise ValueError("agents must be a table")
+    defaults = _raw_agents(_load_toml(bundled_agents_toml()))
+    result = {}
+    for name in names:
+        agent = agents.get(name, {})
+        if not isinstance(agent, dict) or not isinstance(agent.get("agy_slots", {}), dict):
+            raise ValueError(f"agents.{name}.agy_slots must be a table")
+        merged = _merge_agent_spec(defaults.get(name, {}), agent)
+        result[name] = AgySlotConfig.model_validate(merged.get("agy_slots", {}))
+    return result
 
 
 def _coerce_env(raw: dict[str, Any]) -> dict[str, Any]:

@@ -465,6 +465,8 @@
     "update_message": "Already up to date — don't mess with it"
   },
   "agySlots": {
+    "quarantineUsage": "Quarantine · {size} in {count} files",
+    "quarantinePartial": "Quarantine · at least {size} in {count} readable files",
     "title": "AGY Slot Rotation & Cleanup",
     "subtitle": "Inspect daily rotating slot states, run non-destructive previews, and perform double-confirmed cleanup on releasable slots.",
     "refreshBtn": "Refresh Slots",

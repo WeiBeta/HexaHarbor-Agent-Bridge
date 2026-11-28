@@ -266,7 +266,7 @@ def bound_slot(session: Session, config: AgySlotConfig) -> AgySlotSpec | None:
         spec = AgySlotSpec(name=session.agy_slot or "", project_id=session.agy_project_id or "").with_canonical_id()
     except ValueError:
         raise SlotGuardError("AGY session has an invalid slot binding") from None
-    if config.enabled and spec not in config.slots:
+    if config.enabled and spec not in config.slots and not session.native_session_id:
         raise SlotGuardError("AGY session binding is outside the configured slots")
     return spec
 
@@ -362,7 +362,7 @@ def _owner_path(spec: AgySlotSpec) -> Path:
     return Path.home() / ".agent-bridge" / "agy_slot_owners" / f"{spec.project_id}.json"
 
 
-def _read_owner(spec: AgySlotSpec, home: Path, state: dict[str, Any]) -> dict[str, Any] | None:
+def read_slot_owner(spec: AgySlotSpec, home: Path) -> dict[str, Any] | None:
     try:
         absent = object()
         owner = read_json_strict(_owner_path(spec), absent)
@@ -376,11 +376,17 @@ def _read_owner(spec: AgySlotSpec, home: Path, state: dict[str, Any]) -> dict[st
         or owner.get("home") != os.path.normcase(str(home.resolve()))
     ):
         raise SlotGuardError("slot ownership is invalid or belongs to another Bridge home")
-    epoch = state.get("agy_slot_epoch")
-    if not isinstance(epoch, str) or owner.get("epoch") != epoch:
-        raise SlotGuardError("Bridge state generation differs from the slot ownership record")
+    if not agy_slot_worker.is_canonical_uuid(owner.get("epoch")):
+        raise SlotGuardError("slot ownership generation is invalid")
     if "operation_id" in owner and not agy_slot_worker.is_canonical_uuid(owner["operation_id"]):
         raise SlotGuardError("slot operation identity is invalid")
+    return owner
+
+
+def _read_owner(spec: AgySlotSpec, home: Path, state: dict[str, Any]) -> dict[str, Any] | None:
+    owner = read_slot_owner(spec, home)
+    if owner and owner["epoch"] != state.get("agy_slot_epoch"):
+        raise SlotGuardError("Bridge state generation differs from the slot ownership record")
     return owner
 
 
@@ -788,7 +794,7 @@ def _valid_stored_receipt(name: str, row: Any) -> bool:
 def _load_cleanup_receipts(home: Path) -> dict[str, Any]:
     empty: dict[str, Any] = {"last_cleanup": None, "by_slot": {}}
     try:
-        data = read_json_strict(agy_slot_receipts_path(home), empty)
+        data = read_json_strict(home / "agy_slots" / "cleanup_receipts.json", empty)
     except (OSError, ValueError):
         raise SlotGuardError("cleanup receipt store is unreadable") from None
     if (
@@ -808,6 +814,18 @@ def _load_cleanup_receipts(home: Path) -> dict[str, Any]:
         for project_id, rows in prior.items()
     ):
         raise SlotGuardError("cleanup receipt store is invalid")
+    # A manual release is separate from the recorded worker outcome. Validate
+    # its identity before using it as admission evidence.
+    _released_operations(data)
+    archive = data.get("quarantine_receipts", {})
+    if not isinstance(archive, dict) or not all(
+        isinstance(row, dict)
+        and isinstance(row.get("slot"), str)
+        and _valid_stored_receipt(row["slot"], row)
+        and row.get("operation_id") == oid
+        for oid, row in archive.items()
+    ):
+        raise SlotGuardError("invalid quarantine receipt history")
     return data
 
 
@@ -818,6 +836,13 @@ def _save_cleanup_receipt(home: Path, slot_name: str, receipt: dict[str, Any]) -
     with file_lock(path.with_suffix(".lock"), timeout_sec=CLEANUP_LOCK_TIMEOUT_SEC):
         store = _load_cleanup_receipts(home)
         previous = store["by_slot"].get(slot_name)
+        if previous and previous.get("operation_id") != receipt["operation_id"]:
+            from agent_bridge.agy_quarantine import owned_layout
+
+            if owned_layout(previous):
+                quarantine = Path.home() / ".agent-bridge" / "agy_slot_quarantine" / previous["operation_id"]
+                if _extended_path(quarantine).exists():
+                    store.setdefault("quarantine_receipts", {})[previous["operation_id"]] = previous
         if previous and previous["project_id"] != receipt["project_id"]:
             # Keep the last receipt for the displaced binding, including any
             # unresolved operation, while older readers retain the by_slot shape.
@@ -829,10 +854,43 @@ def _save_cleanup_receipt(home: Path, slot_name: str, receipt: dict[str, Any]) -
         atomic_write_json(path, store)
 
 
+def receipt_rows(receipts: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield from receipts["by_slot"].values()
+    for rows in receipts.get("previous_by_project", {}).values():
+        yield from rows.values()
+
+
+def _released_operations(receipts: dict[str, Any]) -> set[tuple[str, str]]:
+    released: set[tuple[str, str]] = set()
+    history = receipts.get("reconciliations", [])
+    if not isinstance(history, list):
+        raise SlotGuardError("invalid slot reconciliation history")
+    for audit in history:
+        if (
+            not isinstance(audit, dict)
+            or audit.get("mode") not in ("reconcile", "force_reset")
+            or agy_slot_worker.parse_rfc3339(audit.get("recorded_at")) is None
+            or not isinstance(audit.get("operations"), list)
+        ):
+            raise SlotGuardError("invalid slot reconciliation history")
+        for operation in audit["operations"]:
+            if not isinstance(operation, dict) or not all(
+                agy_slot_worker.is_canonical_uuid(operation.get(k)) for k in ("operation_id", "project_id")
+            ):
+                raise SlotGuardError("invalid reconciled operation identity")
+            if audit["mode"] == "force_reset":
+                released.add((operation["project_id"], operation["operation_id"]))
+    return released
+
+
 def _unconfirmed_operation(receipts: dict[str, Any], project_id: str) -> str | None:
-    prior = receipts.get("previous_by_project", {}).get(project_id, {})
-    for row in (*receipts["by_slot"].values(), *prior.values()):
-        if row["project_id"] == project_id and row.get("outcome") in {"unconfirmed", "unknown"}:
+    released = _released_operations(receipts)
+    for row in receipt_rows(receipts):
+        if (
+            row["project_id"] == project_id
+            and row.get("outcome") in {"unconfirmed", "unknown"}
+            and (project_id, row["operation_id"]) not in released
+        ):
             return row["operation_id"]
     return None
 
@@ -1394,7 +1452,7 @@ def _checked_entry(
 def _pin_entry(stack: ExitStack, path: Path, *, directory: bool, for_rename: bool = False) -> int | None:
     """Keep each checked Windows parent in place while its children are opened or renamed."""
     handle = None
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 
@@ -1434,7 +1492,7 @@ def _move_residual(source: Path, destination: Path, before: os.stat_result, *, d
         current = _checked_entry(source, directory=directory)
         if current is None or not os.path.samestat(before, current):
             raise OSError("source changed")
-        if os.name != "nt":
+        if sys.platform != "win32":
             # The production residual stage is Windows-only.
             os.rename(source, destination)
             return

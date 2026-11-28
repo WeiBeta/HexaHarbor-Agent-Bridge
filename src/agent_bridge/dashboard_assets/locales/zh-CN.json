@@ -465,6 +465,8 @@
     "update_message": "最新，别搞"
   },
   "agySlots": {
+    "quarantineUsage": "隔离区 · {size}，共 {count} 个文件",
+    "quarantinePartial": "隔离区 · 已读 {count} 个文件，至少 {size}",
     "title": "AGY 槽位轮转与清理",
     "subtitle": "查看每日轮转槽位状态、执行无破坏预演，并对已过冷静期且无活跃会话的槽位执行二次确认清理。",
     "refreshBtn": "刷新槽位状态",

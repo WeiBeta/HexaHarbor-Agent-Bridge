@@ -19,6 +19,8 @@ import pytest
 
 from agent_bridge import agy_slot_worker, agy_slots
 from agent_bridge.adapters.antigravity import AgyAdapter, agy_projects_dir
+from agent_bridge.agy_quarantine import prune_quarantine, quarantine_stats
+from agent_bridge.agy_slot_recovery import inspect_or_reconcile
 from agent_bridge.agy_slot_worker import parse_rfc3339, run_cleanup_request, validate_loopback_address
 from agent_bridge.agy_slots import (
     WORKER_COMMAND,
@@ -1125,6 +1127,152 @@ def run_slot(home, spec, runner, *, dry_run=True):
 
 def unexpected_runner(*args, **kwargs):
     pytest.fail("cleaner must not be invoked")
+
+
+@pytest.fixture
+def claimed_home(enabled_home):
+    for spec in (SLOT_A, SLOT_B, SLOT_C):
+        with agy_slots.slot_admission(enabled_home, spec, agy_projects_dir()):
+            pass
+    return enabled_home
+
+
+def test_reconcile_missing_epoch_preserves_rows_and_releases_only_confirmed_operation(claimed_home):
+    home = claimed_home
+    spec = releasable_slot(home)
+    receipt = run_slot(home, spec, lambda *a, **kw: CleanerExecutionResult(True))
+    state = json.loads(state_path(home).read_bytes())
+    # Simulate a completed cleaner whose last owner write did not commit.
+    owner_path = agy_slots._owner_path(spec)
+    owner = json.loads(owner_path.read_bytes())
+    atomic_write_json(owner_path, {**owner, "operation_id": receipt["operation_id"]})
+    atomic_write_json(state_path(home), {k: v for k, v in state.items() if k != "agy_slot_epoch"})
+    before = (state_path(home).read_bytes(), owner_path.read_bytes())
+    doctor = inspect_or_reconcile(home)
+    assert doctor["needs_repair"] and not doctor["force_required"]
+    assert before == (state_path(home).read_bytes(), owner_path.read_bytes())
+    assert inspect_or_reconcile(home, apply=True)["applied"]
+    assert json.loads(state_path(home).read_bytes()) == state and json.loads(owner_path.read_bytes()) == owner
+    assert not inspect_or_reconcile(home, apply=True)["applied"]
+
+
+def test_reconcile_fork_and_unconfirmed_receipt_require_explicit_reset(claimed_home, monkeypatch, capsys):
+    from agent_bridge.cli import main
+
+    home = claimed_home
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(home))
+    spec = releasable_slot(home)
+    unknown = run_slot(home, spec, lambda *a, **kw: CleanerExecutionResult(False, outcome_unknown=True))
+    assert unknown["outcome"] == "unknown"
+    oid = unknown["operation_id"]
+    owner_path = agy_slots._owner_path(spec)
+    owner = json.loads(owner_path.read_bytes())
+    atomic_write_json(owner_path, {**owner, "epoch": str(uuid.uuid4())})
+    with pytest.raises(SystemExit):
+        main(["agy-slots", "reconcile", "--force-reset"])
+    with pytest.raises(SystemExit):
+        main(["agy-slots", "reconcile", "--confirm"])
+    assert json.loads(owner_path.read_bytes())["operation_id"] == oid
+    capsys.readouterr()
+    main(["agy-slots", "reconcile", "--force-reset", "--confirm"])
+    out, err = capsys.readouterr()
+    assert json.loads(out)["applied"] and json.loads(err)["unconfirmed_operations"][0]["operation_id"] == oid
+    epoch = json.loads(state_path(home).read_bytes())["agy_slot_epoch"]
+    assert all(json.loads(agy_slots._owner_path(s).read_bytes())["epoch"] == epoch for s in (SLOT_A, SLOT_B, SLOT_C))
+    receipts = agy_slots._load_cleanup_receipts(home)
+    assert receipts["by_slot"][spec.name]["outcome"] == "unknown"
+    assert receipts["reconciliations"][-1]["operations"][0]["original_receipt"]["operation_id"] == oid
+    assert not agy_slots._unconfirmed_operation(receipts, spec.project_id)
+    assert not inspect_or_reconcile(home, apply=True, force=True)["applied"]
+
+
+@pytest.mark.parametrize("guard", ["cli", "missing_owner", "foreign_owner", "session", "nonempty", "lock"])
+def test_both_reconcile_modes_respect_shutdown_checks(claimed_home, monkeypatch, guard):
+    from contextlib import ExitStack
+
+    from agent_bridge.persist import FileLockTimeout, file_lock
+
+    home = claimed_home
+    owner_path = agy_slots._owner_path(SLOT_B)
+    state = json.loads(state_path(home).read_bytes())
+    state.pop("agy_slot_epoch")
+    with ExitStack() as holds:
+        if guard == "cli":
+            monkeypatch.setattr(
+                agy_slots, "_running_agy_cli_processes", lambda: ([{"name": "agy.exe", "pid": 45}], True)
+            )
+        elif guard == "missing_owner":
+            owner_path.unlink()
+        elif guard == "foreign_owner":
+            atomic_write_json(owner_path, {"home": "other", "epoch": str(uuid.uuid4())})
+        elif guard == "session":
+            session = Session(
+                session_id="held",
+                agent="antigravity",
+                cwd=str(home),
+                agy_slot=SLOT_B.name,
+                agy_project_id=SLOT_B.project_id,
+                proc_state=ProcState.busy,
+            )
+            state["sessions"].append(session.model_dump(mode="json"))
+        elif guard == "nonempty":
+            _write_projects(agy_projects_dir(), make_slot_c_non_empty=True)
+        else:
+            holds.enter_context(file_lock(owner_path.with_suffix(".lock"), timeout_sec=0))
+        atomic_write_json(state_path(home), state)
+        for force in (False, True):
+            if guard in {"lock", "foreign_owner"}:
+                with pytest.raises((FileLockTimeout, agy_slots.SlotGuardError)):
+                    inspect_or_reconcile(home, apply=True, force=force)
+            else:
+                result = inspect_or_reconcile(home, apply=True, force=force)
+                assert not result["ok"] and not result["applied"]
+            assert json.loads(state_path(home).read_bytes()) == state
+
+
+async def test_live_registry_rotates_and_keeps_previously_bound_native_session(enabled_home, monkeypatch):
+    from agent_bridge.models import TurnResult
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.select_active_slot", lambda cfg: cfg.slots[0])
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *args: ["fixture-agy"])
+    commands = []
+
+    async def run_turn(self, session, task):
+        commands.append(self._build_cmd(session, task))
+        return TurnResult(text="done", native_session_id=session.native_session_id or session.session_id)
+
+    monkeypatch.setattr(AgyAdapter, "run_turn", run_turn)
+    reg = Registry(home, load_config(home))
+    await reg.start()
+
+    async def dispatch(sid=None):
+        row = await reg.dispatch_task("antigravity", "turn", str(home), session_id=sid, user_requested=True)
+        await reg.wait_task(row["task_id"], timeout_sec=5)
+        assert reg.tasks[row["task_id"]].status == TaskStatus.completed
+        return row["session_id"]
+
+    try:
+        first = await dispatch()
+        path = home / "agents.toml"
+        path.write_text(path.read_text().replace(SLOT_A.project_id, EXTERNAL_PROJECT_ID))
+        atomic_write_json(
+            agy_projects_dir() / f"{EXTERNAL_PROJECT_ID}.json", {"id": EXTERNAL_PROJECT_ID, "projectResources": {}}
+        )
+        await dispatch()
+        assert commands[-1][commands[-1].index("--project") + 1] == EXTERNAL_PROJECT_ID
+        await dispatch(first)
+        assert commands[-1][commands[-1].index("--conversation") + 1] == first
+        assert reg.sessions[first].agy_project_id == SLOT_A.project_id and reg._slot_rotation
+        path.write_text("broken [")
+        with pytest.raises(agy_slots.SlotGuardError, match="configuration"):
+            await dispatch()
+        path.unlink()
+        await dispatch(first)
+        assert not reg._slot_rotation and "--conversation" in commands[-1]
+    finally:
+        await reg.stop()
 
 
 @pytest.mark.parametrize("fault", ("missing", "denied", "json", "root", "session", "task", "orphan", "duplicate"))
@@ -2306,6 +2454,7 @@ def test_malformed_persisted_operation_is_visible_without_echoing_details(enable
     "scenario,count,expected_calls,expected_batches,stop",
     [
         ("windows", 53, 53, 2, "completed"),
+        ("windows_manual", 53, 53, 2, "completed"),
         ("later_cli", 53, 50, 1, "residual_locked"),
         ("later_incomplete", 53, 50, 1, "residual_locked"),
         ("later_scan_error", 53, 50, 1, "residual_locked"),
@@ -2325,6 +2474,9 @@ def test_bounded_cleanup_through_production_runner(
 ):
     home = enabled_home
     spec = releasable_slot(home)
+    manual = scenario == "windows_manual"
+    if manual:
+        scenario = "windows"
     interrupted_scan = scenario in {"later_cli", "later_incomplete", "later_scan_error"}
     windows = scenario in {"windows", "preview"} or interrupted_scan
     monkeypatch.setattr(agy_slots, "_WINDOWS_RESIDUALS", windows)
@@ -2333,6 +2485,10 @@ def test_bounded_cleanup_through_production_runner(
     # ids[0] represents an old, independently eligible control conversation.
     artifact = profile / "conversations" / f"{ids[0]}.db"
     artifact.write_bytes(b"fixture old conversation")
+    if scenario == "windows":
+        nested = agy_slots._extended_path(profile / "brain" / ids[0] / ("long" * 25) / ("path" * 25))
+        nested.mkdir(parents=True)
+        (nested / "cache").write_bytes(b"fixture cache")
     untouched = [profile / "conversations" / f"{cid}.db" for cid in ids[1:3]]
     if interrupted_scan:
         for file in untouched:
@@ -2459,6 +2615,58 @@ def test_bounded_cleanup_through_production_runner(
             and result["residual_locked"] == 0
         )
         assert result["batches"][0]["has_more"] and not result["batches"][1]["has_more"]
+        root = Path.home() / ".agent-bridge" / "agy_slot_quarantine"
+        operation = root / result["operation_id"]
+        assert quarantine_stats() == {
+            "quarantine_bytes": len(b"fixture old conversationfixture cache"),
+            "quarantine_entries": 2,
+            "quarantine_complete": True,
+        }
+        birth = max(operation.stat().st_mtime, datetime.fromisoformat(result["executed_at"]).timestamp())
+        expires = datetime.fromtimestamp(birth, UTC) + timedelta(days=7)
+        config = home / "agents.toml"
+        original = config.read_bytes()
+        config.write_bytes(original.replace(b"grace_hours =", b"quarantine_retention_days = 0\ngrace_hours ="))
+        assert not prune_quarantine(home, now=expires)["removed_operations"] and operation.is_dir()
+        config.write_bytes(original)
+        assert not prune_quarantine(home, now=expires - timedelta(seconds=1))["removed_operations"]
+        other = root / str(uuid.uuid4())
+        other.mkdir()
+        server = SimpleNamespace(home=home, bound_port=5001, csrf_token="fixture-token")
+        route = "/api/agy/slots/quarantine/clear"
+        assert _json_req(server, "POST", route, payload={"confirm": "CLEAR"})[0] == 403
+        assert (
+            _json_req(
+                server,
+                "POST",
+                route,
+                csrf=server.csrf_token,
+                payload={"confirm": "CLEAR"},
+                extra_headers={"Origin": "http://localhost:10001"},
+            )[0]
+            == 403
+        )
+        assert _json_req(server, "POST", route, csrf=server.csrf_token, payload={})[0] == 400
+        assert operation.is_dir()
+        # Manual clear is allowed before expiry; automatic expiry uses the same guarded path.
+        from agent_bridge.persist import file_lock
+
+        with file_lock(agy_slots._owner_path(spec).with_suffix(".lock"), timeout_sec=0):
+            assert not prune_quarantine(home, now=expires)["removed_operations"]
+        extra = operation / "unexpected.txt"
+        extra.write_text("keep", encoding="utf-8")
+        assert prune_quarantine(home, now=expires)["kept"][operation.name] == "unverified_contents"
+        extra.unlink()
+        if manual:
+            code, data = _json_req(server, "POST", route, csrf=server.csrf_token, payload={"confirm": "CLEAR"})
+            assert code == 200 and data["quarantine_bytes"] == 0
+            cleared = data["result"]
+        else:
+            cleared = prune_quarantine(home, now=expires)
+        assert cleared["removed_operations"] == [result["operation_id"]] and cleared["removed_files"] == 2
+        assert cleared["kept"] == {other.name: "unattributed_or_unfinished"}
+        code, data = _json_req(server, "POST", route, csrf=server.csrf_token, payload={"confirm": "CLEAR"})
+        assert code == 200 and data["result"]["removed_files"] == 0 and other.is_dir()
     else:
         assert artifact.read_bytes() == b"fixture old conversation"  # The non-Windows path never opens the profile.
         assert all(not b["residuals"] for b in result["batches"]) and not result["ok"]

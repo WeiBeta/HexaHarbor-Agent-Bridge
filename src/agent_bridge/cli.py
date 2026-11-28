@@ -36,6 +36,7 @@ HELP = f"""HexaHarbor Agent Bridge — connect local coding agents.
 Usage:
   agent-bridge                 start the MCP server on stdio
   agent-bridge dashboard       open the localhost usage & billing dashboard (start|stop|restart|status|tray|update)
+  agent-bridge agy-slots doctor | reconcile [--force-reset] --confirm
   agent-bridge --env           print reconstructed worker environment
   agent-bridge --quota         print each worker's remaining quota (fresh, no cache)
   agent-bridge --version       print the installed version
@@ -222,6 +223,34 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     command = args[0]
+    if command == "agy-slots":
+        import argparse
+
+        from agent_bridge.agy_slot_recovery import inspect_or_reconcile
+        from agent_bridge.agy_slots import SlotGuardError
+
+        parser = argparse.ArgumentParser(prog="agent-bridge agy-slots")
+        actions = parser.add_subparsers(dest="action", required=True)
+        actions.add_parser("doctor")
+        repair = actions.add_parser("reconcile")
+        repair.add_argument("--confirm", action="store_true", required=True)
+        repair.add_argument("--force-reset", action="store_true")
+        options = parser.parse_args(args[1:])
+        try:
+            result = inspect_or_reconcile(
+                bridge_home(),
+                apply=options.action == "reconcile",
+                force=getattr(options, "force_reset", False),
+                before_apply=lambda ops: print(
+                    json.dumps({"unconfirmed_operations": ops}), file=sys.stderr, flush=True
+                ),
+            )
+        except (OSError, SlotGuardError, ValueError, KeyError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
     if command in {"-h", "--help", "help"}:
         print(HELP, end="")
         return

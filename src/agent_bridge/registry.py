@@ -34,6 +34,7 @@ from agent_bridge.config import (
     AgentConfig,
     AppConfig,
     load_config,
+    load_slot_overlays,
     normalize_coordinator_mode,
     write_coordinator_overlay,
 )
@@ -174,6 +175,7 @@ class Registry:
         self.home = home
         self.config = config
         self._slot_rotation = any(a.protocol == "agy" and a.agy_slots.enabled for a in config.agents.values())
+        self._slot_overlay_stamp: object = object()
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, Task] = {}
         # request_id -> (request fingerprint, task_id). Fingerprints instead
@@ -757,11 +759,44 @@ class Registry:
             )
         return {"coordinator": self.coordinator_status(), "path": str(path), "notes": notes}
 
+    def _refresh_agy_slots(self) -> None:
+        """Called under the dispatch lock. Publish all validated slot settings together."""
+        path = self.home / "agents.toml"
+
+        def stamp() -> tuple[int, int, int] | None:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                return None
+            return info.st_mtime_ns, info.st_size, info.st_ino
+
+        try:
+            current = stamp()
+            if current == self._slot_overlay_stamp:
+                return
+            settings = load_slot_overlays(self.home, [k for k, a in self.config.agents.items() if a.protocol == "agy"])
+            if stamp() != current:
+                raise SlotGuardError("AGY slot configuration changed during admission; retry")
+        except (OSError, ValueError) as exc:
+            raise SlotGuardError("AGY slot configuration is unreadable or invalid; fix agents.toml and retry") from exc
+        self._slot_rotation = any(slots.enabled for slots in settings.values())
+        for name, slots in settings.items():
+            agent = self.config.agents[name]
+            if agent.agy_slots != slots:
+                self.config.agents[name] = agent.model_copy(update={"agy_slots": slots})
+        self._slot_overlay_stamp = current
+
     async def _admit_agy_turn(
         self, admissions: contextlib.AsyncExitStack, agent: AgentConfig, session: Session
     ) -> bool:
         if agent.protocol != "agy":
             return False
+        self._refresh_agy_slots()
+        agent = self.config.get(session.agent)
+        # Capture this turn's settings even on the ordinary cwd route. A later
+        # admission can reload the config while this session's worker is starting.
+        adapter = self._adapter_for(session)
+        adapter.agent = agent
         if not agent.agy_slots.enabled:
             if not session.native_session_id:
                 # A failed first turn has no native conversation to protect. A retry
@@ -772,7 +807,7 @@ class Registry:
 
         prepared = session.model_copy()
         try:
-            self._adapter_for(prepared).prepare_turn(prepared)
+            adapter.prepare_turn(prepared)
             slot = bound_slot(prepared, agent.agy_slots)
             if slot is not None:
                 targets = [slot]
@@ -788,7 +823,11 @@ class Registry:
                     self.home,
                     target,
                     agy_projects_dir(),
-                    resume_id_after_opt_out=None if agent.agy_slots.enabled else prepared.native_session_id,
+                    resume_id_after_opt_out=(
+                        prepared.native_session_id
+                        if not agent.agy_slots.enabled or target not in agent.agy_slots.slots
+                        else None
+                    ),
                 )
         except (OSError, SlotGuardError, asyncio.CancelledError):
             if session.session_id not in self.sessions:

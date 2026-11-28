@@ -685,6 +685,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/agy/slots/cleanup":
                 self._handle_post_agy_slots_cleanup(body)
                 return
+            if path == "/api/agy/slots/quarantine/clear":
+                if not self._check_agy_origin():
+                    return
+                if body.get("confirm") != "CLEAR":
+                    self._send_json({"ok": False, "error": 'pass {"confirm": "CLEAR"}'}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                from agent_bridge.agy_quarantine import prune_quarantine, quarantine_stats
+
+                result = prune_quarantine(self.server.home, manual=True)
+                self._send_json({"ok": not result["kept"], "result": result, **quarantine_stats()})
+                return
             self._send_json({"ok": False, "error": f"not found: {path}"}, status=HTTPStatus.NOT_FOUND)
         except (ValidationError, ValueError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -955,6 +966,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
 
     def _handle_get_agy_slots(self) -> None:
+        from agent_bridge.agy_quarantine import quarantine_stats
+
         now = self.server.agy_now_fn() if self.server.agy_now_fn is not None else None
         projects_dir = (
             self.server.agy_projects_dir_override
@@ -967,9 +980,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             projects_dir=projects_dir,
             cleaner_available=True if self.server.agy_cleaner_runner is not None else None,
         )
-        self._send_json(payload)
+        self._send_json({**payload, **quarantine_stats()})
 
-    def _handle_post_agy_slots_cleanup(self, body: dict[str, Any]) -> None:
+    def _check_agy_origin(self) -> bool:
         origin = (self.headers.get("Origin") or "").strip().lower()
         host = (self.headers.get("Host") or "").strip().lower()
         hostname = host.split(":", 1)[0]
@@ -978,6 +991,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             authorities.add(hostname)
         if host not in authorities or origin not in {f"http://{authority}" for authority in authorities}:
             self._send_json({"ok": False, "error": "matching dashboard Origin required"}, status=HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def _handle_post_agy_slots_cleanup(self, body: dict[str, Any]) -> None:
+        if not self._check_agy_origin():
             return
         raw_slot = body.get("slot")
         if not isinstance(raw_slot, str) or not raw_slot.strip():
@@ -1032,6 +1050,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(exc.payload, status=HTTPStatus.CONFLICT)
             return
 
+        if not raw_dry_run and result.get("outcome") in {"completed", "partial"}:
+            from agent_bridge.agy_quarantine import prune_quarantine
+
+            try:
+                prune_quarantine(self.server.home)
+            except (OSError, ValueError, RuntimeError, KeyError):
+                log.warning("AGY quarantine maintenance after cleanup could not finish", exc_info=True)
         status = (
             HTTPStatus.OK
             if result["outcome"] in {"completed", "partial"}
@@ -1079,6 +1104,12 @@ def run_dashboard(
     eff_host = host or cfg.host
     eff_port = cfg.port if port is None else port
     server = create_dashboard_server(home=resolved, host=eff_host, port=eff_port, backfill=True)
+    from agent_bridge.agy_quarantine import prune_quarantine
+
+    try:
+        prune_quarantine(resolved)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        log.warning("AGY quarantine maintenance could not finish", exc_info=True)
     if cfg.tray_enabled and os.name == "nt":
         start_tray(resolved, host=server.bound_host, port=server.bound_port)
     pid_record = write_pid_record(

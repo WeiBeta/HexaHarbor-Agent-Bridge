@@ -305,7 +305,11 @@ class AgyAdapter(Adapter):
             require_empty_project(
                 slot,
                 agy_projects_dir(),
-                resume_id_after_opt_out=None if self.agent.agy_slots.enabled else session.native_session_id,
+                resume_id_after_opt_out=(
+                    session.native_session_id
+                    if not self.agent.agy_slots.enabled or slot not in self.agent.agy_slots.slots
+                    else None
+                ),
             )
         fallbacks = [*self.agent.fallback_commands, *discovered_agy_commands()]
         cmd = resolve_command(self.agent.command, fallbacks)
