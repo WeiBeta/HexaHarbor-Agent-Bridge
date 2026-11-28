@@ -1202,6 +1202,16 @@ def test_both_reconcile_modes_respect_shutdown_checks(claimed_home, monkeypatch,
                 agy_slots, "_running_agy_cli_processes", lambda: ([{"name": "agy.exe", "pid": 45}], True)
             )
         elif guard == "missing_owner":
+            state["sessions"].append(
+                Session(
+                    session_id="old",
+                    agent="antigravity",
+                    cwd=str(home),
+                    agy_slot=SLOT_B.name,
+                    agy_project_id=SLOT_B.project_id,
+                    proc_state=ProcState.dead,
+                ).model_dump(mode="json")
+            )
             owner_path.unlink()
         elif guard == "foreign_owner":
             atomic_write_json(owner_path, {"home": "other", "epoch": str(uuid.uuid4())})
@@ -1230,6 +1240,42 @@ def test_both_reconcile_modes_respect_shutdown_checks(claimed_home, monkeypatch,
             assert json.loads(state_path(home).read_bytes()) == state
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_recovery_before_all_slots_have_rotated(enabled_home, force):
+    home = enabled_home
+    with agy_slots.slot_admission(home, SLOT_A, agy_projects_dir()) as owner:
+        expected = owner["epoch"]
+    state = json.loads(state_path(home).read_bytes())
+    state.pop("agy_slot_epoch")
+    atomic_write_json(state_path(home), state)
+    report = inspect_or_reconcile(home, apply=True, force=force)
+    assert report["applied"] and report["target_epoch"] == expected
+    assert set(report["unclaimed_project_ids"]) == {SLOT_B.project_id, SLOT_C.project_id}
+    assert not agy_slots._owner_path(SLOT_B).exists() and not agy_slots._owner_path(SLOT_C).exists()
+
+
+def test_displaced_pending_operation_stays_protected_while_current_slots_recover(claimed_home):
+    home = claimed_home
+    spec = releasable_slot(home)
+    pending = run_slot(home, spec, lambda *a, **kw: CleanerExecutionResult(False, outcome_unknown=True))
+    owner = agy_slots._owner_path(spec).read_bytes()
+    config = home / "agents.toml"
+    config.write_text(config.read_text().replace(spec.project_id, EXTERNAL_PROJECT_ID))
+    atomic_write_json(
+        agy_projects_dir() / f"{EXTERNAL_PROJECT_ID}.json", {"id": EXTERNAL_PROJECT_ID, "projectResources": {}}
+    )
+    state = json.loads(state_path(home).read_bytes())
+    del state["agy_slot_epoch"]
+    atomic_write_json(state_path(home), state)
+    result = inspect_or_reconcile(home, apply=True)
+    assert result["applied"] and result["untouched_pending_operations"] == [pending["operation_id"]]
+    assert agy_slots._owner_path(spec).read_bytes() == owner
+    assert (
+        agy_slots._unconfirmed_operation(agy_slots._load_cleanup_receipts(home), spec.project_id)
+        == pending["operation_id"]
+    )
+
+
 async def test_live_registry_rotates_and_keeps_previously_bound_native_session(enabled_home, monkeypatch):
     from agent_bridge.models import TurnResult
     from agent_bridge.registry import Registry
@@ -1254,9 +1300,11 @@ async def test_live_registry_rotates_and_keeps_previously_bound_native_session(e
         return row["session_id"]
 
     try:
-        first = await dispatch()
         path = home / "agents.toml"
+        touched = path.stat()
+        first = await dispatch()
         path.write_text(path.read_text().replace(SLOT_A.project_id, EXTERNAL_PROJECT_ID))
+        os.utime(path, ns=(touched.st_atime_ns, touched.st_mtime_ns))
         atomic_write_json(
             agy_projects_dir() / f"{EXTERNAL_PROJECT_ID}.json", {"id": EXTERNAL_PROJECT_ID, "projectResources": {}}
         )
@@ -1265,6 +1313,9 @@ async def test_live_registry_rotates_and_keeps_previously_bound_native_session(e
         await dispatch(first)
         assert commands[-1][commands[-1].index("--conversation") + 1] == first
         assert reg.sessions[first].agy_project_id == SLOT_A.project_id and reg._slot_rotation
+        path.write_bytes(b"")
+        with pytest.raises(agy_slots.SlotGuardError, match="empty"):
+            await dispatch()
         path.write_text("broken [")
         with pytest.raises(agy_slots.SlotGuardError, match="configuration"):
             await dispatch()

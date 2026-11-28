@@ -774,6 +774,8 @@ class Registry:
             current = stamp()
             if current == self._slot_overlay_stamp:
                 return
+            if current is not None and current[1] == 0 and self._slot_rotation:
+                raise SlotGuardError("AGY slot configuration is empty; finish writing agents.toml and retry")
             settings = load_slot_overlays(self.home, [k for k, a in self.config.agents.items() if a.protocol == "agy"])
             if stamp() != current:
                 raise SlotGuardError("AGY slot configuration changed during admission; retry")
@@ -784,7 +786,11 @@ class Registry:
             agent = self.config.agents[name]
             if agent.agy_slots != slots:
                 self.config.agents[name] = agent.model_copy(update={"agy_slots": slots})
-        self._slot_overlay_stamp = current
+        # Equal-length in-place edits can share an NTFS timestamp tick. Cache
+        # the stamp only after it has aged beyond filesystem clock granularity.
+        self._slot_overlay_stamp = (
+            current if current is None or time.time_ns() - current[0] >= 1_000_000_000 else object()
+        )
 
     async def _admit_agy_turn(
         self, admissions: contextlib.AsyncExitStack, agent: AgentConfig, session: Session

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from agent_bridge import agy_slots as slots
 from agent_bridge.adapters.antigravity import agy_projects_dir
-from agent_bridge.config import load_config
+from agent_bridge.config import AgySlotSpec, load_config
 from agent_bridge.models import iso
 from agent_bridge.persist import atomic_write_json, file_lock, read_json_strict
 
@@ -53,6 +53,9 @@ def inspect_or_reconcile(
             for oid, r in rows.items()
             if r["outcome"] in ("unknown", "unconfirmed") and (r["project_id"], oid) not in released
         }
+        used_projects = {row["project_id"] for row in slots.receipt_rows(receipts)}
+        used_projects.update(s.agy_project_id for s in sessions if s.agy_project_id)
+        unclaimed = []
         for spec in specs:
             if err := slots.inspect_slot_project_file(spec.project_id, agy_projects_dir())[2]:
                 blocked.append(f"{spec.name}: {err}")
@@ -60,7 +63,9 @@ def inspect_or_reconcile(
                 blocked.append(f"{spec.name}: blocking Bridge session {busy[0]['session_id']}")
             owner = slots.read_slot_owner(spec, home)
             if owner is None:
-                blocked.append(f"{spec.name}: no ownership record for this home")
+                if spec.project_id in used_projects:
+                    blocked.append(f"{spec.name}: prior use but no ownership record for this home")
+                unclaimed.append(spec.project_id)
                 continue
             owners[spec.project_id] = owner
             ids = {k for k, r in pending.items() if r["project_id"] == spec.project_id}
@@ -76,8 +81,16 @@ def inspect_or_reconcile(
                     "slot": spec.name,
                     "outcome": row["outcome"] if row else "no_receipt",
                 }
-        if pending.keys() - operations.keys():
-            blocked.append("unconfirmed operation outside owned configured slots")
+        if not owners:
+            blocked.append("no configured slot is owned by this home")
+        configured = {s.project_id for s in specs}
+        retired = {r["project_id"]: r for r in pending.values() if r["project_id"] not in configured}
+        for project_id, row in sorted(retired.items()):
+            old = AgySlotSpec(name=row["slot"], project_id=project_id)
+            if apply:
+                locks.enter_context(file_lock(slots._owner_path(old).with_suffix(".lock"), timeout_sec=0))
+            if slots.find_blocking_sessions(old, sessions, tasks, agy_agents):
+                blocked.append(f"{old.name}: displaced slot has a blocking Bridge session")
         epoch = state.get("agy_slot_epoch")
         epochs = {o["epoch"] for o in owners.values()}
         chosen = epoch or next((o["epoch"] for o in owners.values()), None)
@@ -91,6 +104,8 @@ def inspect_or_reconcile(
             "state_epoch": epoch,
             "target_epoch": chosen,
             "owners": owners,
+            "unclaimed_project_ids": unclaimed,
+            "untouched_pending_operations": [r["operation_id"] for r in pending.values() if r["project_id"] in retired],
             "operations": list(operations.values()),
             "blocked": blocked,
             "force_required": fork or bool(unknown),
