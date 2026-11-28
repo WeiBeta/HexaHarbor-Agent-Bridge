@@ -2622,7 +2622,9 @@ def test_bounded_cleanup_through_production_runner(
             "quarantine_entries": 2,
             "quarantine_complete": True,
         }
-        birth = max(operation.stat().st_mtime, datetime.fromisoformat(result["executed_at"]).timestamp())
+        # Make the exact TTL boundary independent of filesystem timestamp precision.
+        birth = int(max(operation.stat().st_mtime, datetime.fromisoformat(result["executed_at"]).timestamp())) + 1
+        os.utime(operation, (birth, birth))
         expires = datetime.fromtimestamp(birth, UTC) + timedelta(days=7)
         config = home / "agents.toml"
         original = config.read_bytes()
@@ -2655,8 +2657,9 @@ def test_bounded_cleanup_through_production_runner(
             assert not prune_quarantine(home, now=expires)["removed_operations"]
         extra = operation / "unexpected.txt"
         extra.write_text("keep", encoding="utf-8")
-        assert prune_quarantine(home, now=expires)["kept"][operation.name] == "unverified_contents"
+        assert prune_quarantine(home, manual=True)["kept"][operation.name] == "unverified_contents"
         extra.unlink()
+        os.utime(operation, (birth, birth))
         if manual:
             code, data = _json_req(server, "POST", route, csrf=server.csrf_token, payload={"confirm": "CLEAR"})
             assert code == 200 and data["quarantine_bytes"] == 0
