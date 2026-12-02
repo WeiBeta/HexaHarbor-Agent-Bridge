@@ -302,6 +302,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 with_tray=True if opts.tray else None,
             )
             print(res.get("message", ""))
+            if (tray := res.get("tray")) and not tray["ok"]:
+                print(tray["message"], file=sys.stderr)
+                if opts.tray:
+                    raise SystemExit(3 if tray["outcome"] in {"timeout", "unconfirmed"} else 1)
+            elif opts.tray and res.get("running") is not True:
+                raise SystemExit(1)
             return
         if action == "stop":
             res = stop_background_service()
@@ -315,6 +321,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             initialize_first_use_preferences(bridge_home())
             res = restart_background_service(host=opts.host, port=opts.port)
             print(res.get("message", ""))
+            if (tray := res.get("tray")) and not tray["ok"]:
+                print(tray["message"], file=sys.stderr)
             return
         if action == "status":
             print(json.dumps(service_status(), indent=2, ensure_ascii=False))
@@ -324,7 +332,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.add_argument("--stop", action="store_true")
             opts = parser.parse_args(rest)
             res = stop_tray() if opts.stop else start_tray()
-            print(res.get("message", ""))
+            if not res["ok"]:
+                print(res["message"], file=sys.stderr)
+                raise SystemExit(3 if res["outcome"] in {"timeout", "unconfirmed"} else 1)
+            print(res["message"])
             return
         if action == "update":
             parser = argparse.ArgumentParser(prog="agent-bridge dashboard update")

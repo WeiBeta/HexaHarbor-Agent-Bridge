@@ -80,7 +80,6 @@ from agent_bridge.dashboard_service import (
     dashboard_update_response,
     get_autostart_status,
     initialize_first_use_preferences,
-    is_tray_running,
     load_service_config,
     open_billing_folder,
     save_service_config,
@@ -934,16 +933,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 set_autostart(updated.auto_start, home=self.server.home)
                 notes.append("已开启开机自启" if updated.auto_start else "已关闭开机自启")
         save_service_config(updated, home=self.server.home)
+        tray_res = None
         if os.name == "nt" and "tray_enabled" in body:
-            tray_alive = is_tray_running(self.server.home)
-            if updated.tray_enabled and not tray_alive:
-                tray_res = start_tray(self.server.home, host=updated.host, port=updated.port)
-                if tray_res.get("message"):
-                    notes.append(str(tray_res["message"]))
-            elif not updated.tray_enabled and tray_alive:
-                tray_res = stop_tray(self.server.home)
-                if tray_res.get("message"):
-                    notes.append(str(tray_res["message"]))
+            tray_res = (
+                start_tray(self.server.home, host=updated.host, port=updated.port)
+                if updated.tray_enabled
+                else stop_tray(self.server.home)
+            )
+            if tray_res.get("ok") is False:
+                notes.append("已保存服务设置")
+            if tray_res.get("message"):
+                notes.append(str(tray_res["message"]))
 
         port_changed = updated.port != self.server.bound_port
         if port_changed:
@@ -952,6 +952,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._send_json(
             {
                 "ok": True,
+                "tray": tray_res,
                 "port_restart_required": port_changed,
                 "message": " · ".join(notes) if notes else "已保存服务设置",
                 "service": service_status(
@@ -1110,8 +1111,12 @@ def run_dashboard(
         prune_quarantine(resolved)
     except (OSError, ValueError, RuntimeError, KeyError):
         log.warning("AGY quarantine maintenance could not finish", exc_info=True)
-    if cfg.tray_enabled and os.name == "nt":
-        start_tray(resolved, host=server.bound_host, port=server.bound_port)
+    # Background launches have a parent waiting for health. Let that parent
+    # own the tray attempt and report its first outcome to its caller.
+    if cfg.tray_enabled and os.name == "nt" and not os.environ.get(DASHBOARD_LAUNCH_ID_ENV):
+        tray = start_tray(resolved, host=server.bound_host, port=server.bound_port)
+        if not tray["ok"]:
+            log.warning("%s", tray["message"])
     pid_record = write_pid_record(
         resolved, host=server.bound_host, port=server.bound_port, instance_id=server.instance_id
     )

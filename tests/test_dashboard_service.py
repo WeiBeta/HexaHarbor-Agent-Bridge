@@ -230,8 +230,8 @@ def _first_use_start_fixture(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: "powershell.exe")
     monkeypatch.setattr(dashboard_service, "bundled_tray_script", lambda: script)
 
-    def is_tray_running(_home):
-        return tray_state["running"]
+    def tray_process(_home):
+        return types.SimpleNamespace(pid=4567) if tray_state["running"] else None
 
     def start(command, *, env, **kwargs):
         spawned.append((command, kwargs))
@@ -252,12 +252,12 @@ def _first_use_start_fixture(tmp_path: Path, monkeypatch):
         tray_state["calls"] += 1
         tray_state["running"] = True
         spawned.append((command, kwargs))
-        return types.SimpleNamespace(pid=4567)
+        return types.SimpleNamespace(pid=4567, poll=lambda: None)
 
     def dispatch_popen(command, **kwargs):
         return tray_popen(command, **kwargs) if command[0] == "powershell.exe" else start(command, **kwargs)
 
-    monkeypatch.setattr(dashboard_service, "is_tray_running", is_tray_running)
+    monkeypatch.setattr(dashboard_service, "_tray_process", tray_process)
     monkeypatch.setattr(dashboard_service, "probe_health", health)
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", dispatch_popen)
     real_set_autostart = dashboard_service.set_autostart
@@ -357,6 +357,24 @@ def test_saved_tray_true_starts_tray_without_rewriting_autostart(tmp_path: Path,
     assert result["started"] is True and tray_state["calls"] == 1
     assert registry_writes == []
     assert not (tmp_path / "billing" / "dashboard-autostart.vbs").exists()
+
+
+def test_dashboard_remains_running_when_its_requested_tray_fails(tmp_path, monkeypatch, capsys):
+    from agent_bridge.cli import main
+
+    _first_use_start_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(tmp_path))
+    save_service_config(ServiceConfig(tray_enabled=True), tmp_path)
+    failed = {"ok": False, "outcome": "timeout", "stage": "start.confirm", "message": "start.confirm timed out"}
+    monkeypatch.setattr(dashboard_service, "start_tray", lambda *_args, **_kwargs: failed)
+    started = dashboard_service.start_background_service(tmp_path)
+    assert started["started"] and started["running"] and started["tray"] == failed
+    main(["dashboard", "start"])
+    streams = capsys.readouterr()
+    assert "看板服务已在运行" in streams.out and "start.confirm" in streams.err
+    with pytest.raises(SystemExit) as error:
+        main(["dashboard", "start", "--tray"])
+    assert error.value.code == 3
 
 
 def test_cli_dashboard_start_initializes_first_use_once(tmp_path: Path, monkeypatch):
@@ -526,7 +544,7 @@ def test_tray_start_uses_only_create_no_window_flags(tmp_path: Path, monkeypatch
     calls = []
     tray_state = {"running": False}
     monkeypatch.setattr(dashboard_service, "os", _OsNameProxy("nt"))
-    monkeypatch.setattr(dashboard_service, "is_tray_running", lambda _home: tray_state["running"])
+    monkeypatch.setattr(dashboard_service, "_tray_process", lambda _home: object() if tray_state["running"] else None)
     monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: "powershell.exe")
     monkeypatch.setattr(dashboard_service, "bundled_tray_script", lambda: script)
     monkeypatch.setattr(dashboard_service, "resolve_bridge_command", lambda: ("agent-bridge.exe", []))
@@ -534,11 +552,11 @@ def test_tray_start_uses_only_create_no_window_flags(tmp_path: Path, monkeypatch
     def popen(_cmd, **kwargs):
         calls.append(kwargs)
         tray_state["running"] = True
-        return types.SimpleNamespace(pid=4567)
+        return types.SimpleNamespace(pid=4567, poll=lambda: None)
 
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", popen)
     result = dashboard_service.start_tray(home)
-    assert result == {"ok": True, "supported": True, "running": True, "message": "系统托盘已启动"}
+    assert result == {"ok": True, "supported": True, "running": True, "message": "系统托盘已启动", "outcome": "started"}
     assert len(calls) == 1
     creationflags = calls[0]["creationflags"]
     assert creationflags == 0x08000000
@@ -552,7 +570,7 @@ def test_tray_start_does_not_spawn_when_already_running(tmp_path: Path, monkeypa
     script = tmp_path / "dashboard-tray.ps1"
     script.write_text("# stub", encoding="utf-8")
     monkeypatch.setattr(dashboard_service, "os", _OsNameProxy("nt"))
-    monkeypatch.setattr(dashboard_service, "is_tray_running", lambda _home: True)
+    monkeypatch.setattr(dashboard_service, "_tray_process", lambda _home: object())
     monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: "powershell.exe")
     monkeypatch.setattr(dashboard_service, "bundled_tray_script", lambda: script)
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn"))
@@ -561,7 +579,239 @@ def test_tray_start_does_not_spawn_when_already_running(tmp_path: Path, monkeypa
         "supported": True,
         "running": True,
         "message": "系统托盘已在运行",
+        "outcome": "already_running",
     }
+
+
+@pytest.fixture
+def tray_clock(monkeypatch):
+    """Run the production deadlines on a virtual clock, with no real subprocesses."""
+
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = Clock()
+    monkeypatch.setattr(dashboard_service, "time", clock)
+    monkeypatch.setattr(dashboard_service, "os", _OsNameProxy("nt"))
+    monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: "powershell.exe")
+    monkeypatch.setattr(dashboard_service, "resolve_bridge_command", lambda: ("agent-bridge.exe", []))
+    monkeypatch.setattr(dashboard_service.subprocess, "Popen", _unexpected_popen)
+    monkeypatch.setattr(dashboard_service.subprocess, "run", _unexpected_popen)
+    return clock
+
+
+def _legacy_tray(home, monkeypatch):
+    path = dashboard_service._tray_pid_path(home)
+    path.write_text('{"pid": 8077, "started_at": "2020-01-01T12:34:56Z"}', encoding="utf-8")
+    args = [
+        "powershell.exe",
+        "-File",
+        r"C:\older install\share\dashboard-tray.ps1",
+        "-BridgeHome",
+        str(home),
+        "-Mode",
+        "Run",
+    ]
+    proc = types.SimpleNamespace(
+        name=lambda: "PowerShell.EXE", is_running=lambda: True, status=lambda: "running", cmdline=lambda: args
+    )
+
+    def lookup(pid):
+        assert pid == 8077
+        return proc
+
+    monkeypatch.setattr(dashboard_service.psutil, "Process", lookup)
+    return proc, args, path
+
+
+@pytest.mark.parametrize("mismatch", ["mode", "home", "script", "shell", "inline"])
+def test_stale_or_foreign_tray_pid_stops_by_home_only(tmp_path, monkeypatch, tray_clock, mismatch):
+    proc, args, path = _legacy_tray(tmp_path, monkeypatch)
+    before = path.read_bytes()
+    if mismatch == "mode":
+        args[-1] = "Stop"
+    elif mismatch == "home":
+        args[4] = str(tmp_path / "other")
+    elif mismatch == "script":
+        args[2] = r"C:\unrelated\share\different.ps1"
+    elif mismatch == "shell":
+        proc.name = lambda: "fake-powershell.exe"
+    else:
+        args[1:1] = ["-Command", "Write-Output"]
+    assert not dashboard_service.is_tray_running(tmp_path)
+
+    def no_listener(cmd, **kwargs):
+        assert cmd[cmd.index("-BridgeHome") + 1] == str(tmp_path)
+        assert cmd[cmd.index("-Mode") + 1] == "Stop" and "8077" not in cmd
+        kwargs["stdout"].write(b"HH_TRAY no_listener\r\n")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dashboard_service.subprocess, "run", no_listener)
+    stopped = dashboard_service.stop_tray(tmp_path)
+    assert stopped["ok"] and stopped["outcome"] == "already_stopped"
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("report", [b"HH_TRAY signaled\r\n", b"PRIVATE unrecognized output"])
+def test_stop_still_signals_home_without_pid_but_cannot_confirm_exit(tmp_path, monkeypatch, tray_clock, report):
+    def signal(cmd, **kwargs):
+        assert cmd[cmd.index("-BridgeHome") + 1] == str(tmp_path)
+        kwargs["stdout"].write(report)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dashboard_service.subprocess, "run", signal)
+    result = dashboard_service.stop_tray(tmp_path)
+    assert (result["ok"], result["outcome"], result["stage"]) == (False, "unconfirmed", "stop.confirm")
+    assert result["exit_code"] == 0 and result["running"] is None
+    assert "PRIVATE" not in str(result)
+
+
+def test_unreadable_tray_identity_cannot_confirm_either_operation(tmp_path, monkeypatch, tray_clock):
+    proc, _args, path = _legacy_tray(tmp_path, monkeypatch)
+
+    def denied():
+        raise psutil.AccessDenied(pid=8077, msg="PRIVATE test marker")
+
+    proc.cmdline = denied
+    status = dashboard_service.service_status(tmp_path, registry=_FakeRegistry())
+    assert status["tray_running"] is False and status["tray_pid_check_failed"] is True
+    for action in (dashboard_service.start_tray, dashboard_service.stop_tray):
+        result = action(tmp_path)
+        assert result["ok"] is False and result["running"] is None and result["outcome"] == "failed"
+        assert result["stage"].endswith(".inspect") and result["reason"] == "AccessDenied"
+        assert "PRIVATE" not in str(result) and path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "outcome", "stage"),
+    [
+        (23, b"PRIVATE\nHH_TRAY controller -42\n", "failed", "start.controller"),
+        (5, b"PRIVATE arbitrary raw PowerShell diagnostic", "failed", "start.exit"),
+        (0, b"", "failed", "start.exit"),
+        (None, b"", "timeout", "start.confirm"),
+    ],
+)
+def test_tray_start_requires_confirmed_home_and_preserves_first_exit(
+    tmp_path, monkeypatch, tray_clock, code, stderr, outcome, stage
+):
+    def launch(cmd, **kwargs):
+        assert cmd[cmd.index("-Mode") + 1] == "Run"
+        assert cmd[cmd.index("-BridgeHome") + 1] == str(tmp_path)
+        assert kwargs["creationflags"] == 0x08000000 and kwargs["stdin"] == dashboard_service.subprocess.DEVNULL
+        kwargs["stderr"].write(stderr)
+        return types.SimpleNamespace(poll=lambda: code)
+
+    monkeypatch.setattr(dashboard_service.subprocess, "Popen", launch)
+    result = dashboard_service.start_tray(tmp_path)
+    assert result["ok"] is False and result["running"] is False
+    assert (result["outcome"], result["stage"], result["exit_code"]) == (outcome, stage, code)
+    assert "PRIVATE" not in str(result)
+    if code == 23:
+        assert result["reason"] == "HRESULT=-42" and tray_clock.now == 0
+
+
+def test_tray_spawn_error_reports_only_safe_os_detail(tmp_path, monkeypatch, tray_clock):
+    def denied(*_args, **_kwargs):
+        raise PermissionError(13, "PRIVATE error text", "PRIVATE path")
+
+    monkeypatch.setattr(dashboard_service.subprocess, "Popen", denied)
+    result = dashboard_service.start_tray(tmp_path)
+    assert (result["ok"], result["stage"], result["running"]) == (False, "start.launch", False)
+    assert result["reason"] == "PermissionError (errno=13)" and "PRIVATE" not in str(result)
+
+
+@pytest.mark.parametrize("missing", ["PowerShell", "dashboard-tray.ps1"])
+def test_missing_tray_prerequisite_is_distinct_from_a_deadline(tmp_path, monkeypatch, tray_clock, missing):
+    if missing == "PowerShell":
+        monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: None)
+    else:
+        monkeypatch.setattr(dashboard_service, "bundled_tray_script", lambda: tmp_path / "missing.ps1")
+    result = dashboard_service.start_tray(tmp_path)
+    assert result["stage"] == "start.prepare" and result["outcome"] == "failed"
+    assert missing in result["reason"] and tray_clock.now == 0
+
+
+def test_concurrent_tray_starter_can_publish_after_duplicate_helper_exits(tmp_path, monkeypatch, tray_clock):
+    def duplicate_exit():
+        if tray_clock.now >= 0.5:
+            _legacy_tray(tmp_path, monkeypatch)
+        return 0
+
+    monkeypatch.setattr(
+        dashboard_service.subprocess, "Popen", lambda *a, **kw: types.SimpleNamespace(poll=duplicate_exit)
+    )
+    result = dashboard_service.start_tray(tmp_path)
+    assert result["ok"] and result["running"] and result["outcome"] == "started"
+    assert 0.5 <= tray_clock.now < 1
+
+
+@pytest.mark.parametrize("exit_at", [5.5, None])
+def test_tray_stop_follows_original_process_after_pid_disappears(tmp_path, monkeypatch, tray_clock, exit_at):
+    proc, _args, pid_path = _legacy_tray(tmp_path, monkeypatch)
+    proc.is_running = lambda: exit_at is None or tray_clock.now < exit_at
+    assert dashboard_service.is_tray_running(tmp_path)
+
+    def signal(cmd, **kwargs):
+        assert cmd[cmd.index("-Mode") + 1] == "Stop"
+        assert cmd[cmd.index("-BridgeHome") + 1] == str(tmp_path)
+        assert kwargs["creationflags"] == 0x08000000
+        pid_path.unlink()
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(dashboard_service.subprocess, "run", signal)
+    result = dashboard_service.stop_tray(tmp_path)
+    if exit_at is None:
+        assert (result["ok"], result["outcome"], result["stage"], result["running"]) == (
+            False,
+            "timeout",
+            "stop.confirm",
+            True,
+        )
+    else:
+        assert (result["ok"], result["outcome"], result["running"]) == (True, "stopped", False)
+        assert tray_clock.now >= exit_at
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_stop_helper_failure_is_reported_while_tray_is_live(tmp_path, monkeypatch, tray_clock, timed_out):
+    _proc, _args, path = _legacy_tray(tmp_path, monkeypatch)
+
+    def signal(cmd, **kwargs):
+        if timed_out:
+            raise dashboard_service.subprocess.TimeoutExpired(["PRIVATE"], timeout=5)
+        kwargs["stderr"].write(b"HH_TRAY signal -123\nPRIVATE\n")
+        return types.SimpleNamespace(returncode=9)
+
+    monkeypatch.setattr(dashboard_service.subprocess, "run", signal)
+    result = dashboard_service.stop_tray(tmp_path)
+    assert result["ok"] is False and result["running"] is True and result["stage"] == "stop.signal"
+    assert result["exit_code"] == (None if timed_out else 9)
+    assert result["outcome"] == ("timeout" if timed_out else "failed")
+    assert "PRIVATE" not in str(result) and path.is_file()
+
+
+@pytest.mark.parametrize(("stop", "outcome", "code"), [(True, "failed", 1), (False, "timeout", 3)])
+def test_tray_cli_exposes_first_failure(tmp_path, monkeypatch, capsys, stop, outcome, code):
+    from agent_bridge.cli import main
+
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(tmp_path))
+    command = ["dashboard", "tray", "--stop"] if stop else ["dashboard", "tray"]
+    monkeypatch.setattr(
+        dashboard_service,
+        "stop_tray" if stop else "start_tray",
+        lambda: {"ok": False, "outcome": outcome, "message": "safe tray detail"},
+    )
+    with pytest.raises(SystemExit) as error:
+        main(command)
+    assert error.value.code == code
+    streams = capsys.readouterr()
+    assert not streams.out and "safe tray detail" in streams.err
 
 
 def test_detached_kwargs_keeps_original_flags_for_non_tray_children(monkeypatch):
@@ -675,7 +925,7 @@ def test_unconfirmed_stop_preserves_identity_and_blocks_restart(tmp_path, monkey
     assert read_pid_record(tmp_path) == original
 
 
-def test_detached_restart_waits_for_known_process_then_reuses_known_entry(tmp_path, monkeypatch):
+def test_detached_restart_waits_for_known_process_then_reuses_known_entry(tmp_path, monkeypatch, caplog):
     actions = []
     log_path = tmp_path / "dashboard.log"
     monkeypatch.setattr(
@@ -689,7 +939,7 @@ def test_detached_restart_waits_for_known_process_then_reuses_known_entry(tmp_pa
 
     def restart(home, *, host, port, with_tray, command):
         actions.append((home, host, port, with_tray, command))
-        return {"running": True}
+        return {"running": True, "tray": {"ok": False, "message": "start.controller failed"}}
 
     monkeypatch.setattr(dashboard_service, "start_background_service", restart)
     dashboard_service._run_detached_dashboard_restart(
@@ -702,7 +952,8 @@ def test_detached_restart_waits_for_known_process_then_reuses_known_entry(tmp_pa
             "target_address": ["127.0.0.1", 8765],
         }
     )
-    assert actions == [(77, 15.5, 15), (tmp_path, "127.0.0.1", 8765, False, command)]
+    assert actions == [(77, 15.5, 15), (tmp_path, "127.0.0.1", 8765, None, command)]
+    assert "start.controller failed" in caplog.text
     assert "看板已启动" in log_path.read_text(encoding="utf-8")
 
 
@@ -713,8 +964,7 @@ def test_dashboard_version_auto_backfills_new_receipts_and_service_endpoints(tmp
     monkeypatch.setattr("agent_bridge.dashboard_server.get_autostart_status", lambda h: get_autostart_status(h, platform_is_windows=True, registry=fake_reg))
     monkeypatch.setattr("agent_bridge.dashboard_server.set_autostart", lambda en, home=None: set_autostart(en, home or tmp_path, platform_is_windows=True, registry=fake_reg))
     monkeypatch.setattr("agent_bridge.dashboard_service.get_autostart_status", lambda h=None, **kw: get_autostart_status(h or tmp_path, platform_is_windows=True, registry=fake_reg))
-    monkeypatch.setattr("agent_bridge.dashboard_server.is_tray_running", lambda h=None: tray_state["running"])
-    monkeypatch.setattr("agent_bridge.dashboard_service.is_tray_running", lambda h=None: tray_state["running"])
+    monkeypatch.setattr(dashboard_service, "_tray_process", lambda h: object() if tray_state["running"] else None)
 
     def fake_start_tray(_home: Path | None = None, **_kw: Any) -> dict[str, Any]:
         tray_state["running"] = True
@@ -724,6 +974,8 @@ def test_dashboard_version_auto_backfills_new_receipts_and_service_endpoints(tmp
         tray_state["running"] = False
         return {"ok": True, "running": False, "message": "系统托盘已关闭"}
 
+    monkeypatch.setattr(dashboard_server, "os", _OsNameProxy("nt"))
+    monkeypatch.setattr(dashboard_service, "os", _OsNameProxy("nt"))
     monkeypatch.setattr("agent_bridge.dashboard_server.start_tray", fake_start_tray)
     monkeypatch.setattr("agent_bridge.dashboard_server.stop_tray", fake_stop_tray)
 
@@ -831,6 +1083,21 @@ def test_dashboard_version_auto_backfills_new_receipts_and_service_endpoints(tmp
         if os.name == "nt":
             assert tray_state["running"] is True
             assert fake_reg.read_value(AUTOSTART_REG_PATH, AUTOSTART_VALUE_NAME) is not None
+
+        tray_failure = {
+            "ok": False,
+            "supported": True,
+            "outcome": "timeout",
+            "stage": "stop.confirm",
+            "running": True,
+            "message": "stop.confirm timed out",
+        }
+        monkeypatch.setattr(dashboard_server, "stop_tray", lambda _home: tray_failure)
+        st, partial = _json_req(port, "PUT", "/api/service", csrf=csrf, payload={"tray_enabled": False})
+        assert st == 200 and partial["ok"] and partial["tray"] == tray_failure
+        assert partial["service"]["config"]["tray_enabled"] is False and partial["service"]["tray_running"]
+        assert "已保存服务设置" in partial["message"] and "stop.confirm" in partial["message"]
+        assert _json_req(port, "GET", "/api/health")[0] == 200
 
         # The compatibility update route has no service or package side effects.
         actions = []

@@ -563,20 +563,29 @@ function Invoke-TrayMain {
   $trayPidPath = Join-Path $billingDir "tray.pid"
 
   $hash = Get-StableHash $normHome
-  $stopCreated = $false
-  $stopEvent = New-Object System.Threading.EventWaitHandle(
-    $false,
-    [System.Threading.EventResetMode]::AutoReset,
-    "Local\HexaHarborBridgeTrayStop-$hash",
-    [ref]$stopCreated
-  )
-
+  $stopName = "Local\HexaHarborBridgeTrayStop-$hash"
   if ($Mode -eq "Stop") {
-    [void]$stopEvent.Set()
-    $stopEvent.Dispose()
+    $script:TrayFailureStage = "signal"
+    try {
+      $stopEvent = [System.Threading.EventWaitHandle]::OpenExisting($stopName)
+    } catch [System.Threading.WaitHandleCannotBeOpenedException] {
+      [Console]::Out.WriteLine("HH_TRAY no_listener")
+      exit 0
+    }
+    try {
+      if (-not $stopEvent.Set()) { throw "Could not signal the tray" }
+      [Console]::Out.WriteLine("HH_TRAY signaled")
+    } finally {
+      $stopEvent.Dispose()
+    }
     exit 0
   }
 
+  $stopEvent = New-Object System.Threading.EventWaitHandle(
+    $false,
+    [System.Threading.EventResetMode]::AutoReset,
+    $stopName
+  )
   $createdNew = $false
   $mutex = New-Object System.Threading.Mutex($true, "Local\HexaHarborBridgeTray-$hash", [ref]$createdNew)
   if (-not $createdNew) {
@@ -586,12 +595,7 @@ function Invoke-TrayMain {
   }
   [void]$stopEvent.Reset()
 
-  # Record tray PID so the web dashboard can show live tray status.
-  try {
-    $pidPayload = @{ pid = $PID; started_at = [DateTimeOffset]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($trayPidPath, $pidPayload, (New-Object System.Text.UTF8Encoding($false)))
-  } catch { $null = $_ }
-
+  $script:TrayFailureStage = "controller"
   $controller = New-TrayController -Exe $BridgeExe -PrefixArgs $prefixArgs -HomeDir $normHome -DefaultHost $HostAddr -DefaultPort $Port
 
   $timer = New-Object System.Windows.Forms.Timer
@@ -625,6 +629,19 @@ function Invoke-TrayMain {
   $timer.Start()
   $stopPoll.Start()
 
+  # Publish readiness only after initialization. A reader sees a complete PID
+  # record, even if the previous process left a stale one behind.
+  $script:TrayFailureStage = "publish"
+  $pidPayload = @{ pid = $PID; started_at = [DateTimeOffset]::UtcNow.ToString("o") } | ConvertTo-Json -Compress
+  $pendingPidPath = "$trayPidPath.$PID.tmp"
+  try {
+    [System.IO.File]::WriteAllText($pendingPidPath, $pidPayload, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::Delete($trayPidPath)
+    [System.IO.File]::Move($pendingPidPath, $trayPidPath)
+  } finally {
+    try { [System.IO.File]::Delete($pendingPidPath) } catch { $null = $_ }
+  }
+  $script:TrayFailureStage = "run"
   try {
     [System.Windows.Forms.Application]::Run()
   } finally {
@@ -643,5 +660,13 @@ function Invoke-TrayMain {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-  Invoke-TrayMain
+  $script:TrayFailureStage = "setup"
+  try {
+    Invoke-TrayMain
+  } catch {
+    # Only these fixed stages and a numeric HRESULT cross into Bridge.
+    $cause = $_.Exception.GetBaseException()
+    [Console]::Error.WriteLine(("HH_TRAY {0} {1}" -f $script:TrayFailureStage, $cause.HResult))
+    exit 1
+  }
 }

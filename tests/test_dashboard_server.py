@@ -234,21 +234,29 @@ def test_cli_dashboard_subcommand_parses_flags(monkeypatch, tmp_path):
     assert captured == {"host": "localhost", "port": 9123, "open_browser": False}
 
 
-def test_foreground_dashboard_initializes_first_use_tray_and_autostart(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+def test_dashboard_first_use_has_one_tray_launcher(tmp_path: Path, monkeypatch, caplog, background):
     from agent_bridge import dashboard_server, dashboard_service
 
     calls = []
-    monkeypatch.setattr(dashboard_server, "start_tray", lambda *a, **kw: calls.append(("tray", kw)))
+
+    def failed_tray(*_args, **kwargs):
+        calls.append(("tray", kwargs))
+        return {"ok": False, "message": "start.exit, exit=23"}
+
+    monkeypatch.setattr(dashboard_server, "start_tray", failed_tray)
     monkeypatch.setattr(dashboard_service, "get_autostart_status", lambda *a, **kw: {"occupied": False})
     monkeypatch.setattr(
         dashboard_service, "set_autostart", lambda enabled, home=None, **kw: calls.append((enabled, home))
     )
     monkeypatch.setattr(dashboard_service, "os", types.SimpleNamespace(name="nt"))
-    monkeypatch.setattr(dashboard_server, "os", types.SimpleNamespace(name="nt"))
+    env = {dashboard_server.DASHBOARD_LAUNCH_ID_ENV: "launch-1"} if background else {}
+    monkeypatch.setattr(dashboard_server, "os", types.SimpleNamespace(name="nt", environ=env))
     monkeypatch.setattr(dashboard_server, "write_pid_record", lambda *a, **kw: None)
     monkeypatch.setattr(dashboard_server, "webbrowser", types.SimpleNamespace(open=lambda *_a, **_kw: None))
 
     def stop_after_one(*_args):
+        calls.append(("serve", None))
         raise KeyboardInterrupt
 
     monkeypatch.setattr(
@@ -266,7 +274,9 @@ def test_foreground_dashboard_initializes_first_use_tray_and_autostart(tmp_path:
     monkeypatch.setattr(dashboard_server, "clear_pid_record", lambda *a, **kw: None)
     dashboard_server.run_dashboard(home=tmp_path, open_browser=False)
     assert [(kind, home) for kind, home in calls if kind is True] == [(True, tmp_path)]
-    assert any(kind == "tray" for kind, _payload in calls)
+    assert any(kind == "serve" for kind, _payload in calls)
+    assert [kind for kind, _payload in calls].count("tray") == (0 if background else 1)
+    assert ("start.exit, exit=23" in caplog.text) is (not background)
 
 
 @pytest.mark.asyncio

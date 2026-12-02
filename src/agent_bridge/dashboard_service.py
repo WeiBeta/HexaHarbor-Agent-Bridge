@@ -15,15 +15,18 @@ import http.client
 import importlib
 import json
 import logging
+import ntpath
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import psutil
@@ -38,7 +41,7 @@ from agent_bridge.paths import (
     dashboard_pid_path,
     service_config_path,
 )
-from agent_bridge.persist import atomic_write_json, atomic_write_text, file_lock, read_json
+from agent_bridge.persist import atomic_write_json, atomic_write_text, file_lock, read_json, read_json_strict
 from agent_bridge.processes import process_create_time
 
 log = logging.getLogger(__name__)
@@ -303,27 +306,62 @@ def _tray_pid_path(home: Path) -> Path:
     return billing_dir(home) / "tray.pid"
 
 
-def is_tray_running(home: Path | None = None) -> bool:
-    if os.name != "nt":
-        return False
-    resolved = home or bridge_home()
-    path = _tray_pid_path(resolved)
-    if not path.is_file():
-        return False
-    raw = read_json(path, None)
-    if not isinstance(raw, dict):
-        return False
-    pid = raw.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
-        return False
+def _tray_process(home: Path) -> psutil.Process | None:
+    # Older installations record the time of the PID *write*, not the process
+    # creation time. Identify their Run command without pinning the install root.
+    missing = object()
+    raw = read_json_strict(_tray_pid_path(home), missing)
+    if raw is missing:
+        return None
+    pid = raw.get("pid") if isinstance(raw, dict) else None
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("invalid tray PID record")
     try:
         proc = psutil.Process(pid)
         if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
-            return False
-        name = proc.name().lower()
-        return "powershell" in name or "pwsh" in name
-    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-        return False
+            return None
+        if proc.name().casefold() not in {"powershell.exe", "pwsh.exe", "pwsh"}:
+            return None
+        command = proc.cmdline()
+        if not command:
+            raise ValueError("tray command line unavailable")
+        args = command[1:]
+        flags = [arg.casefold() for arg in args]
+        if "-file" not in flags:
+            return None
+        index = flags.index("-file")
+        # Recognize options used by the launcher. A -File token inside a
+        # PowerShell command or an argument to another option is not a script.
+        pos = 0
+        while pos < index:
+            if flags[pos] in {"-windowstyle", "-executionpolicy"} and pos + 1 < index:
+                pos += 2
+            elif flags[pos] in {"-nologo", "-noprofile", "-noninteractive", "-sta", "-mta"}:
+                pos += 1
+            else:
+                return None
+        script_and_args = args[index + 1 :]
+        if not script_and_args or not ntpath.normcase(script_and_args[0]).endswith(r"\share\dashboard-tray.ps1"):
+            return None
+        keys = flags[index + 2 :: 2]
+        values = args[index + 3 :: 2]
+        if len(keys) != len(values) or len(set(keys)) != len(keys):
+            return None
+        params = dict(zip(keys, values, strict=True))
+        if params.get("-mode", "Run").casefold() != "run" or "-bridgehome" not in params:
+            return None
+        bound_home = params["-bridgehome"]
+        if not ntpath.isabs(bound_home):
+            bound_home = ntpath.join(proc.cwd(), bound_home)
+        if ntpath.normcase(ntpath.normpath(bound_home)) != ntpath.normcase(ntpath.normpath(str(home.absolute()))):
+            return None
+        return proc
+    except psutil.NoSuchProcess:
+        return None
+
+
+def is_tray_running(home: Path | None = None) -> bool:
+    return os.name == "nt" and _observed_tray_state(home or bridge_home(), None) is True
 
 
 def _powershell_executable() -> str | None:
@@ -360,112 +398,212 @@ def _dashboard_service_kwargs() -> dict[str, Any]:
     return {"start_new_session": True, "close_fds": True}
 
 
+def _tray_command(ps: str, script: Path, home: Path, *, start: bool, host: str | None, port: int | None) -> list[str]:
+    exe, prefix = resolve_bridge_command()
+    cmd = [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"]
+    if start:
+        cmd.append("-STA")
+    cmd.extend(["-ExecutionPolicy", "Bypass", "-File", str(script), "-BridgeExe", exe, "-BridgeHome", str(home)])
+    cmd.extend(["-Mode", "Run" if start else "Stop"])
+    if start:
+        cfg = load_service_config(home)
+        cmd.extend(["-HostAddr", host or cfg.host, "-Port", str(port or cfg.port)])
+        if prefix:
+            cmd.extend(["-BridgePrefixJson", json.dumps(prefix)])
+    return cmd
+
+
+def _tray_problem(
+    stage: str,
+    reason: str,
+    running: bool | None,
+    *,
+    exit_code: int | None = None,
+    outcome: Literal["failed", "timeout", "unconfirmed"] = "failed",
+) -> dict[str, Any]:
+    label = {"failed": "操作失败", "timeout": "操作超时", "unconfirmed": "状态未确认"}[outcome]
+    message = f"系统托盘{label} ({stage}, {reason}"
+    if exit_code is not None:
+        message += f", exit={exit_code}"
+    return {
+        "ok": False,
+        "supported": True,
+        "running": running,
+        "message": message + ")",
+        "outcome": outcome,
+        "stage": stage,
+        "reason": reason,
+        "exit_code": exit_code,
+    }
+
+
+def _tray_running_after_signal(home: Path, original: psutil.Process | None) -> bool:
+    # A tray removes its PID file during shutdown. Keep following the original
+    # process through exit, and check for a replacement registered for this home.
+    if original is not None:
+        try:
+            if original.is_running() and original.status() != psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            pass
+    return _tray_process(home) is not None
+
+
+def _observed_tray_state(home: Path, original: psutil.Process | None) -> bool | None:
+    try:
+        return _tray_running_after_signal(home, original)
+    except (psutil.Error, OSError, ValueError):
+        return None
+
+
+def _wait_for_tray(
+    home: Path, original: psutil.Process | None, starter: subprocess.Popen[Any] | None
+) -> tuple[bool | None, int | None]:
+    """Return the observed home state and the starter's available exit code."""
+    starting = starter is not None
+    # Allow the WinForms event loop, including its 5 s refresh tick, to consume
+    # the stop event. A duplicate starter can exit 0 before the mutex winner
+    # publishes its PID, so keep checking the home until its deadline.
+    deadline = time.monotonic() + (6.0 if starting else 7.0)
+    while True:
+        code = starter.poll() if starter is not None else None
+        if code not in (None, 0):
+            return _observed_tray_state(home, original), code
+        running = _tray_running_after_signal(home, original)
+        if running == starting or time.monotonic() >= deadline:
+            return running, code
+        time.sleep(0.15)
+
+
+def _change_tray(home: Path | None, *, start: bool, host: str | None = None, port: int | None = None) -> dict[str, Any]:
+    if os.name != "nt":
+        return {
+            "ok": not start,
+            "supported": False,
+            "running": False,
+            "message": "系统托盘仅支持 Windows" if start else "非 Windows 平台无托盘",
+            "outcome": "unsupported",
+        }
+    action = "start" if start else "stop"
+    stage = f"{action}.inspect"
+    running: bool | None = None
+    try:
+        resolved = (home or bridge_home()).absolute()
+        original = _tray_process(resolved)
+        running = original is not None
+        if start and running:
+            return {
+                "ok": True,
+                "supported": True,
+                "running": running,
+                "message": "系统托盘已在运行",
+                "outcome": "already_running",
+            }
+        stage = f"{action}.prepare"
+        ps = _powershell_executable()
+        if not ps:
+            return _tray_problem(stage, "未找到 PowerShell", running)
+        script = bundled_tray_script()
+        if not script.is_file():
+            return _tray_problem(stage, "未找到 dashboard-tray.ps1", running)
+        cmd = _tray_command(ps, script, resolved, start=start, host=host, port=port)
+        # Unlike a PIPE, a temporary file never needs a resident reader. It is
+        # automatically removed when both the parent and the child close it.
+        stage = f"{action}.launch"
+        with tempfile.TemporaryFile() as errors:
+            kwargs = _dashboard_service_kwargs()
+            kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+            child = None
+            code = 0
+            if start:
+                child = subprocess.Popen(cmd, **kwargs)
+            else:
+                # Bound only the short-lived helper that signals this home's
+                # event. A stuck tray remains under its own process's control.
+                kwargs["stdout"] = errors
+                try:
+                    signal = subprocess.run(cmd, timeout=5.0, check=False, **kwargs)
+                except subprocess.TimeoutExpired:
+                    return _tray_problem(
+                        "stop.signal", "停止信号未确认", _observed_tray_state(resolved, original), outcome="timeout"
+                    )
+                code = signal.returncode
+                if code == 0 and original is None:
+                    # The old tray could survive a failed PID write. Signal the
+                    # home even then, and distinguish absence from an untracked
+                    # listener whose process exit cannot be verified.
+                    stage = "stop.confirm"
+                    original = _tray_process(resolved)
+                    if original is None:
+                        errors.seek(0)
+                        report = errors.read(4096).splitlines()
+                        if b"HH_TRAY no_listener" in report:
+                            return {
+                                "ok": True,
+                                "supported": True,
+                                "running": False,
+                                "message": "系统托盘已关闭",
+                                "outcome": "already_stopped",
+                            }
+                        reason = (
+                            "已发送停止事件。缺少可核实的托盘 PID"
+                            if b"HH_TRAY signaled" in report
+                            else "缺少可核实的停止回执"
+                        )
+                        return _tray_problem(stage, reason, None, exit_code=0, outcome="unconfirmed")
+            if code:
+                running = _observed_tray_state(resolved, original)
+            else:
+                stage = f"{action}.confirm"
+                running, starter_code = _wait_for_tray(resolved, original, child)
+                if running == start and starter_code in (None, 0):
+                    return {
+                        "ok": True,
+                        "supported": True,
+                        "running": running,
+                        "message": "系统托盘已启动" if start else "系统托盘已关闭",
+                        "outcome": "started" if start else "stopped",
+                    }
+                if starter_code is None:
+                    return _tray_problem(
+                        stage, "未在期限内确认目标状态", running, exit_code=None if start else 0, outcome="timeout"
+                    )
+                code = starter_code
+            # PowerShell can emit paths and full arguments. Only the bundled
+            # helper's fixed stage and numeric HRESULT may refine its exit code.
+            marker = None
+            with contextlib.suppress(OSError):
+                errors.seek(0)
+                marker = re.search(
+                    rb"(?m)^HH_TRAY (setup|signal|controller|publish|run) (-?\d{1,10})\r?$", errors.read(4096)
+                )
+            if marker:
+                return _tray_problem(
+                    f"{action}.{marker[1].decode('ascii')}", f"HRESULT={int(marker[2])}", running, exit_code=code
+                )
+            return _tray_problem(f"{action}.exit", "PowerShell 已退出", running, exit_code=code)
+    except (OSError, psutil.Error, ValueError, subprocess.SubprocessError) as exc:
+        # OS exception text may contain the full command or personal paths.
+        reason = type(exc).__name__
+        if isinstance(exc, OSError):
+            if isinstance(winerror := getattr(exc, "winerror", None), int):
+                reason += f" (WinError {winerror})"
+            elif exc.errno is not None:
+                reason += f" (errno={exc.errno})"
+        return _tray_problem(stage, reason, None if stage.endswith((".inspect", ".confirm")) else running)
+
+
 def start_tray(
     home: Path | None = None,
     *,
     host: str | None = None,
     port: int | None = None,
 ) -> dict[str, Any]:
-    if os.name != "nt":
-        return {"ok": False, "supported": False, "running": False, "message": "系统托盘仅支持 Windows"}
-    resolved = home or bridge_home()
-    if is_tray_running(resolved):
-        return {"ok": True, "supported": True, "running": True, "message": "系统托盘已在运行"}
-    ps = _powershell_executable()
-    script = bundled_tray_script()
-    if not ps or not script.is_file():
-        return {
-            "ok": False,
-            "supported": True,
-            "running": False,
-            "message": "未找到 PowerShell 或托盘脚本",
-        }
-    cfg = load_service_config(resolved)
-    eff_host = host or cfg.host
-    eff_port = port or cfg.port
-    exe, prefix = resolve_bridge_command()
-    cmd = [
-        ps,
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-STA",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script),
-        "-BridgeExe",
-        exe,
-        "-BridgeHome",
-        str(resolved),
-        "-HostAddr",
-        eff_host,
-        "-Port",
-        str(eff_port),
-        "-Mode",
-        "Run",
-    ]
-    if prefix:
-        cmd.extend(["-BridgePrefixJson", json.dumps(prefix)])
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-        close_fds=True,
-    )
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        if is_tray_running(resolved):
-            return {"ok": True, "supported": True, "running": True, "message": "系统托盘已启动"}
-        time.sleep(0.15)
-    return {"ok": True, "supported": True, "running": is_tray_running(resolved), "message": "已拉起系统托盘"}
+    return _change_tray(home, start=True, host=host, port=port)
 
 
 def stop_tray(home: Path | None = None) -> dict[str, Any]:
-    if os.name != "nt":
-        return {"ok": True, "supported": False, "running": False, "message": "非 Windows 平台无托盘"}
-    resolved = home or bridge_home()
-    ps = _powershell_executable()
-    script = bundled_tray_script()
-    if ps and script.is_file():
-        exe, _prefix = resolve_bridge_command()
-        cmd = [
-            ps,
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-BridgeExe",
-            exe,
-            "-BridgeHome",
-            str(resolved),
-            "-Mode",
-            "Stop",
-        ]
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-            )
-    deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline and is_tray_running(resolved):
-        time.sleep(0.15)
-    if not is_tray_running(resolved):
-        with contextlib.suppress(OSError):
-            _tray_pid_path(resolved).unlink(missing_ok=True)
-    return {"ok": True, "supported": True, "running": is_tray_running(resolved), "message": "系统托盘已关闭"}
+    return _change_tray(home, start=False)
 
 
 def _autostart_vbs_path(home: Path) -> Path:
@@ -542,6 +680,22 @@ def set_autostart(
     return get_autostart_status(resolved, platform_is_windows=is_win, registry=backend)
 
 
+def _running_dashboard_result(
+    home: Path, record: DashboardPidRecord, *, started: bool, with_tray: bool
+) -> dict[str, Any]:
+    url = f"http://{record.host}:{record.port}"
+    result: dict[str, Any] = {
+        "started": started,
+        "running": True,
+        "pid": record.pid,
+        "url": url,
+        "message": f"看板服务已启动 ({url})" if started else "看板服务已在运行",
+    }
+    if with_tray and os.name == "nt":
+        result["tray"] = start_tray(home, host=record.host, port=record.port)
+    return result
+
+
 def start_background_service(
     home: Path | None = None,
     *,
@@ -557,22 +711,14 @@ def start_background_service(
     if eff_host not in LOOPBACK_HOSTS:
         raise ValueError(f"dashboard requires IPv4 loopback (127.0.0.1 or localhost); got {eff_host!r}")
     eff_port = cfg.port if port is None else int(port)
+    want_tray = cfg.tray_enabled if with_tray is None else with_tray
 
     try:
         existing = _tracked_record(resolved)
         if existing is not None and _recorded_process(existing) is not None:
             if not _health_matches(existing):
                 return {"started": False, "running": None, "message": "无法确认已记录看板的健康响应。已保留进程记录。"}
-            want_tray = cfg.tray_enabled if with_tray is None else with_tray
-            if want_tray and os.name == "nt":
-                start_tray(resolved, host=existing.host, port=existing.port)
-            return {
-                "started": False,
-                "running": True,
-                "pid": existing.pid,
-                "url": f"http://{existing.host}:{existing.port}",
-                "message": "看板服务已在运行",
-            }
+            return _running_dashboard_result(resolved, existing, started=False, with_tray=want_tray)
     except (psutil.Error, OSError, ValueError) as exc:
         return {"started": False, "running": None, "message": f"无法核实已记录看板进程 ({type(exc).__name__})"}
 
@@ -625,26 +771,21 @@ def start_background_service(
             break
         time.sleep(0.15)
 
-    want_tray = cfg.tray_enabled if with_tray is None else with_tray
     if started is not None:
-        url = f"http://{started.host}:{started.port}"
-        if want_tray and os.name == "nt":
-            start_tray(resolved, host=started.host, port=started.port)
+        result = _running_dashboard_result(resolved, started, started=True, with_tray=want_tray)
+        if open_browser:
+            import webbrowser
 
-    if started is not None and open_browser:
-        import webbrowser
-
-        with contextlib.suppress(Exception):
-            webbrowser.open(url)
+            with contextlib.suppress(Exception):
+                webbrowser.open(result["url"])
+        return result
 
     return {
-        "started": started is not None,
-        "running": started is not None,
-        "pid": started.pid if started is not None else None,
+        "started": False,
+        "running": False,
+        "pid": None,
         "url": url,
-        "message": (
-            f"看板服务已启动 ({url})" if started is not None else f"看板服务未能启动，请查看日志 {log_file}"  # noqa: RUF001
-        ),
+        "message": f"看板服务未能启动，请查看日志 {log_file}",  # noqa: RUF001
     }
 
 
@@ -698,9 +839,11 @@ def restart_background_service(
 def _relaunch_dashboard(home: Path, address: tuple[str, int], command: tuple[str, list[str]]) -> str | None:
     host, port = address
     try:
-        started = start_background_service(home, host=host, port=port, with_tray=False, command=command)
+        started = start_background_service(home, host=host, port=port, with_tray=None, command=command)
     except (OSError, ValueError) as exc:
         return f"看板启动失败 ({type(exc).__name__})"
+    if (tray := started.get("tray")) and not tray["ok"]:
+        log.warning("%s", tray["message"])
     return None if started.get("running") is True else str(started.get("message") or "无法确认看板已启动")
 
 
@@ -840,6 +983,7 @@ def service_status(
     exe, prefix = resolve_bridge_command()
     install_kind = detect_install()
     autostart = get_autostart_status(resolved, registry=registry)
+    tray_running = _observed_tray_state(resolved, None) if os.name == "nt" else False
     return {
         "running": running,
         "pid": pid,
@@ -853,7 +997,8 @@ def service_status(
         "platform": sys.platform,
         "windows_supported": os.name == "nt",
         "autostart": autostart,
-        "tray_running": is_tray_running(resolved),
+        "tray_running": tray_running is True,
+        "tray_pid_check_failed": tray_running is None,
         "billing_dir": str(billing_dir(resolved)),
         "log_path": str(dashboard_log_path(resolved)),
         "config": cfg.model_dump(mode="json"),

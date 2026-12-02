@@ -7,11 +7,15 @@
 这是源码检出。最终用户用 `uv tool install git+https://github.com/WeiBeta/HexaHarbor-Agent-Bridge.git` 安装，不需要这份仓库。
 
 ```powershell
-uv sync --extra dev
-uv run pytest
-uv run ruff check .
-uv run mypy
+uv sync --locked --extra dev
+uv run --no-sync ruff check .
+uv run --no-sync mypy
+uv run --no-sync pytest
 ```
+
+Windows 和 Ubuntu CI 将每条命令放在独立步骤中，首个失败步骤会标明出错的检查。
+
+`tests/test_dashboard_service.py` 使用临时 home 和模拟进程核验 Windows 托盘。`dashboard tray` 确认目标状态后退出码为 0，超时或无法核实停止时为 3，失败为 1。服务设置 PUT 的 `ok` 表示偏好已保存，`tray` 返回本次请求的实际启停结果。超时后进程状态仍可能变化。Bridge 核查托盘 PID 记录出错时，服务状态会返回 `tray_pid_check_failed=true`。
 
 真实协调者联调只用本机 `lab/`（不进 git）。先跑 `uv run --no-sync python scripts/setup_lab.py`，再用宿主打开那个文件夹——不要开仓库根，也不要开 `tests/`。
 
