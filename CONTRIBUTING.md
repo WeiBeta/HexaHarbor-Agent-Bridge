@@ -15,7 +15,7 @@ uv run --no-sync pytest
 
 CI runs each command in its own step on Windows and Ubuntu so the first failed command identifies the failing check.
 
-The Windows tray lifecycle tests in `tests/test_dashboard_service.py` use temporary homes and simulated processes. `dashboard tray` exits with 0 for a confirmed state, 3 for a timeout or an unconfirmed stop, and 1 for failure. A service settings PUT acknowledges the saved preferences with `ok`. Its `tray` result reports the outcome of the requested runtime change. A timeout can be followed by a later state change. The service status sets `tray_pid_check_failed` if Bridge encounters an error checking the recorded tray PID.
+The Windows tray lifecycle tests in `tests/test_dashboard_service.py` use temporary homes and simulated processes. `dashboard tray` exits with 0 for a confirmed state, 3 when a start or stop times out or remains unconfirmed, and 1 for failure. A service settings PUT acknowledges the saved preferences with `ok`. Its `tray` result reports the outcome of the requested runtime change. A timeout can be followed by a later state change. The service status sets `tray_pid_check_failed` if Bridge encounters an error checking the recorded tray PID.
 
 Live coordinator drills use a local `lab/` folder (not in git). Run `uv run --no-sync python scripts/setup_lab.py`, then open that folder in the host — not the repo root and not `tests/`.
 

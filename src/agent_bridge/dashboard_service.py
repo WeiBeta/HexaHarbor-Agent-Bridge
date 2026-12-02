@@ -564,6 +564,11 @@ def _change_tray(home: Path | None, *, start: bool, host: str | None = None, por
                         "message": "系统托盘已启动" if start else "系统托盘已关闭",
                         "outcome": "started" if start else "stopped",
                     }
+                if start and starter_code == 0:
+                    # A duplicate helper exits cleanly while the first tray owns the mutex.
+                    return _tray_problem(
+                        stage, "启动程序正常退出后仍未确认托盘就绪", None, exit_code=0, outcome="unconfirmed"
+                    )
                 if starter_code is None:
                     return _tray_problem(
                         stage, "未在期限内确认目标状态", running, exit_code=None if start else 0, outcome="timeout"

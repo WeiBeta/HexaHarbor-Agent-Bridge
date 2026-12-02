@@ -693,7 +693,7 @@ def test_unreadable_tray_identity_cannot_confirm_either_operation(tmp_path, monk
     [
         (23, b"PRIVATE\nHH_TRAY controller -42\n", "failed", "start.controller"),
         (5, b"PRIVATE arbitrary raw PowerShell diagnostic", "failed", "start.exit"),
-        (0, b"", "failed", "start.exit"),
+        (0, b"", "unconfirmed", "start.confirm"),
         (None, b"", "timeout", "start.confirm"),
     ],
 )
@@ -709,7 +709,8 @@ def test_tray_start_requires_confirmed_home_and_preserves_first_exit(
 
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", launch)
     result = dashboard_service.start_tray(tmp_path)
-    assert result["ok"] is False and result["running"] is False
+    assert result["ok"] is False
+    assert result["running"] is (None if code == 0 else False)
     assert (result["outcome"], result["stage"], result["exit_code"]) == (outcome, stage, code)
     assert "PRIVATE" not in str(result)
     if code == 23:
@@ -796,7 +797,9 @@ def test_stop_helper_failure_is_reported_while_tray_is_live(tmp_path, monkeypatc
     assert "PRIVATE" not in str(result) and path.is_file()
 
 
-@pytest.mark.parametrize(("stop", "outcome", "code"), [(True, "failed", 1), (False, "timeout", 3)])
+@pytest.mark.parametrize(
+    ("stop", "outcome", "code"), [(True, "failed", 1), (False, "timeout", 3), (False, "unconfirmed", 3)]
+)
 def test_tray_cli_exposes_first_failure(tmp_path, monkeypatch, capsys, stop, outcome, code):
     from agent_bridge.cli import main
 
