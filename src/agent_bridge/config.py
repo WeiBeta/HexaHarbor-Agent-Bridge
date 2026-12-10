@@ -133,7 +133,7 @@ _FIXED_IANA_OFFSETS: dict[str, int] = {
 }
 
 AGY_CLEANER_MODES = ("cli_run_command", "disabled")
-DEFAULT_AGY_CLEANER_MODEL = "gemini-3.8-flash-low"
+DEFAULT_AGY_CLEANER_MODEL = "gemini-4-hydrogen-low"
 
 
 def resolve_rotation_timezone(tz_name: str | None) -> tzinfo:

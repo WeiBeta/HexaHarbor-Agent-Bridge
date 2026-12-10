@@ -191,6 +191,7 @@ def test_default_config_keeps_agy_slots_disabled(tmp_path: Path):
     assert agy.agy_slots.enabled is False
     assert agy.agy_slots.slots == []
     assert agy.agy_slots.grace_hours == 24
+    assert agy.agy_slots.cleaner_model == "gemini-4-hydrogen-low"
     assert select_active_slot(agy.agy_slots) is None
 
 
@@ -1123,6 +1124,23 @@ def run_slot(home, spec, runner, *, dry_run=True):
         cleaner_runner=runner,
         projects_dir=agy_projects_dir(),
     )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_cleaner_model_rejection_releases_only_failed_preview(enabled_home, monkeypatch, dry_run):
+    spec = releasable_slot(enabled_home)
+    monkeypatch.setattr(agy_slots, "resolve_command", lambda *args, **kwargs: ["agy"])
+    stderr = b'Error: invalid model selection (--model "gemini-3.8-flash-low" --effort ""): private-detail'
+    process = SimpleNamespace(communicate=lambda **kw: (None, stderr), returncode=1)
+    monkeypatch.setattr(agy_slots.subprocess, "Popen", lambda *a, **kw: process)
+
+    receipt = run_slot(enabled_home, spec, None, dry_run=dry_run)
+    assert receipt["errors"] == ["agy rejected cleaner_model; check agy models and agents.toml"]
+    assert receipt["outcome"] == ("failed" if dry_run else "unknown")
+    row = next(r for r in overview(enabled_home)["slots"] if r["name"] == spec.name)
+    assert row["status"] == ("releasable" if dry_run else "unknown")
+    assert row["unconfirmed_operation_id"] == (None if dry_run else receipt["operation_id"])
+    assert "private-detail" not in str(row)
 
 
 def unexpected_runner(*args, **kwargs):

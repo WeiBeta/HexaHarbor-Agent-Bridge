@@ -522,6 +522,7 @@ def _safe_runner_error(value: str) -> str:
         in {
             "invalid cleanup target or mode",
             "failed to launch agy slot cleaner",
+            "agy rejected cleaner_model; check agy models and agents.toml",
             "could not prepare cleanup workspace",
             "cleanup operation already has a workspace",
             "agy executable not found on PATH or standard install locations",
@@ -1374,8 +1375,16 @@ def execute_tier3_cleanup(
             if receipt.worker_receipt_valid:
                 return replace(receipt, ok=False, errors=(*receipt.errors, reason), outcome_unknown=True)
             return CleanerExecutionResult(False, errors=(reason,), outcome_unknown=True)
+        result_path = runner_dir / "result.json"
         reason = f"no valid result.json (agy exit {proc.returncode}, stderr present={bool(stderr)})"
-        result = _read_worker_receipt(runner_dir / "result.json", request_payload, reason)
+        # A model rejected at startup cannot run a preview. Keep the hold for
+        # live deletes, timeouts and all other missing or malformed receipts.
+        rejection = f'invalid model selection (--model "{slot_cfg.cleaner_model}"'.encode()
+        if proc.returncode == 1 and rejection in (stderr or b"") and not result_path.exists():
+            reason = "agy rejected cleaner_model; check agy models and agents.toml"
+            if request.dry_run:
+                return CleanerExecutionResult(False, errors=(reason,), process_exited=True)
+        result = _read_worker_receipt(result_path, request_payload, reason)
         profile_env = {k.upper(): v for k, v in env.items()}
         profile_matches = (
             bool(profile_env.get("USERPROFILE"))
