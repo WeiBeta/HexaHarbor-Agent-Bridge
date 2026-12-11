@@ -1147,6 +1147,235 @@ def unexpected_runner(*args, **kwargs):
     pytest.fail("cleaner must not be invoked")
 
 
+def idle_binding(home, spec, cid):
+    return Session(
+        session_id=f"sess_{cid}",
+        agent="antigravity",
+        cwd=str(home),
+        agy_slot=spec.name,
+        agy_project_id=spec.project_id,
+        native_session_id=cid,
+        proc_state=ProcState.idle_unloaded,
+        last_active_at="2000-01-01T00:00:00Z",
+    ).model_dump(mode="json")
+
+
+def preview_one(request, **kwargs):
+    assert request.dry_run and request.target_ids is None
+    assert request.cutoff_utc == FIXED_NOW - timedelta(hours=24)
+    return CleanerExecutionResult(True, checked=1, would_delete=1, eligible_ids=("old",), would_delete_ids=("old",))
+
+
+async def test_confirmed_cleanup_ends_only_listed_bindings_and_blocks_stale_registry(enabled_home, monkeypatch):
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    spec = releasable_slot(home)
+    rows = [idle_binding(home, spec, cid) for cid in ("old", "recent_native")]
+    atomic_write_json(state_path(home), {"sessions": rows, "tasks": [], "requests": []})
+    monkeypatch.setattr(agy_slots, "resolve_command", lambda *a, **kw: ["agy"])
+    reg = Registry(home, load_config(home), runtime_context="coordinator")
+    await reg.start()
+    try:
+        before_cleanup = reg._own_rows()
+        preview = run_slot(home, spec, preview_one)
+        assert [s["session_id"] for s in preview["closing_sessions"]] == ["sess_old"]
+        assert overview(home)["last_cleanup"] == preview
+        for token in (None, str(uuid.uuid4())):
+            with pytest.raises(SlotCleanupConflictError, match="preview"):
+                cleanup_agy_slot(
+                    home,
+                    spec.name,
+                    dry_run=False,
+                    confirm=spec.name,
+                    preview_operation_id=token,
+                    now=FIXED_NOW,
+                    cleaner_runner=unexpected_runner,
+                )
+
+        def clean(request, **kwargs):
+            assert request.target_ids == ("old",)
+            assert all(
+                r["proc_state"] == "idle_unloaded" for r in json.loads(state_path(home).read_bytes())["sessions"]
+            )
+            return CleanerExecutionResult(True, checked=1, eligible_ids=("old",), deleted=1, deleted_ids=("old",))
+
+        result = cleanup_agy_slot(
+            home,
+            spec.name,
+            dry_run=False,
+            confirm=spec.name,
+            preview_operation_id=preview["operation_id"],
+            now=FIXED_NOW,
+            cleaner_runner=clean,
+        )
+        assert result["closed_session_ids"] == ["sess_old"]
+        assert overview(home)["last_cleanup"] == result
+        reg._write_state(before_cleanup)
+        disk = {r["session_id"]: r for r in json.loads(state_path(home).read_bytes())["sessions"]}
+        assert disk["sess_old"]["proc_state"] == "dead"
+        assert disk["sess_old"]["agy_cleanup_id"] == result["operation_id"]
+        assert disk["sess_recent_native"]["proc_state"] == "idle_unloaded"
+        with pytest.raises(agy_slots.SlotGuardError, match="ended by confirmed"):
+            await reg.dispatch_task("antigravity", "resume", str(home), session_id="sess_old", user_requested=True)
+        assert next(s for s in reg.list_sessions() if s["session_id"] == "sess_old")["proc_state"] == "dead"
+    finally:
+        await reg.stop()
+
+    restarted = Registry(home, load_config(home), runtime_context="coordinator")
+    await restarted.start()
+    try:
+        # The normal retention policy prunes the old dead row, including its marker.
+        assert set(restarted.sessions) == {"sess_recent_native"}
+        with pytest.raises(KeyError, match="unknown session"):
+            await restarted.dispatch_task(
+                "antigravity", "resume", str(home), session_id="sess_old", user_requested=True
+            )
+        with (
+            pytest.raises(agy_slots.SlotGuardError, match="missing"),
+            agy_slots.slot_admission(home, spec, agy_projects_dir(), resume_session_id="sess_old"),
+        ):
+            pytest.fail("a pruned binding was admitted")
+        with pytest.raises(agy_slots.SlotGuardError, match="missing"):
+            reg._write_state(before_cleanup)
+        persisted = json.loads(state_path(home).read_bytes())
+        assert [r["session_id"] for r in persisted["sessions"]] == ["sess_recent_native"]
+    finally:
+        await restarted.stop()
+
+
+def test_idle_confirmation_requires_latest_complete_preview(enabled_home):
+    home = enabled_home
+    spec = releasable_slot(home)
+    atomic_write_json(state_path(home), {"sessions": [idle_binding(home, spec, "old")], "tasks": []})
+    first = run_slot(home, spec, preview_one)
+    latest = run_slot(home, spec, preview_one)
+    for preview in (first, latest):
+        if preview is latest:
+            path = agy_slots.agy_slot_receipts_path(home)
+            store = json.loads(path.read_bytes())
+            store["last_cleanup"]["closing_sessions"] = []
+            store["by_slot"][spec.name]["closing_sessions"] = []
+            atomic_write_json(path, store)
+        with pytest.raises(SlotCleanupConflictError):
+            cleanup_agy_slot(
+                home,
+                spec.name,
+                dry_run=False,
+                confirm=spec.name,
+                preview_operation_id=preview["operation_id"],
+                now=FIXED_NOW,
+                cleaner_runner=unexpected_runner,
+            )
+
+
+def test_idle_cleanup_state_save_failure_retains_hold(enabled_home, monkeypatch):
+    home = enabled_home
+    spec = releasable_slot(home)
+    _write_slot_overlay(home, grace_hours=1)
+    atomic_write_json(state_path(home), {"sessions": [idle_binding(home, spec, "old")], "tasks": []})
+    preview = run_slot(home, spec, preview_one)
+    write = agy_slots.atomic_write_json
+
+    def fail_state(path, data):
+        if path == state_path(home):
+            raise OSError("mock state write failure")
+        write(path, data)
+
+    monkeypatch.setattr(agy_slots, "atomic_write_json", fail_state)
+    result = cleanup_agy_slot(
+        home,
+        spec.name,
+        dry_run=False,
+        confirm=spec.name,
+        preview_operation_id=preview["operation_id"],
+        now=FIXED_NOW,
+        cleaner_runner=lambda *a, **kw: CleanerExecutionResult(
+            True, checked=1, eligible_ids=("old",), deleted=1, deleted_ids=("old",)
+        ),
+    )
+    assert result["outcome"] == "unknown" and result["receipt_saved"]
+    assert result["errors"] == ["failed to persist closed Bridge sessions"]
+    assert overview(home)["last_cleanup"] == result
+    assert next(s for s in overview(home)["slots"] if s["name"] == spec.name)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("grace_hours", [1, 36])
+def test_idle_binding_and_completed_task_must_both_exceed_cutoff(enabled_home, grace_hours):
+    home = enabled_home
+    _write_slot_overlay(home, grace_hours=grace_hours)
+    spec = releasable_slot(home)
+    row = idle_binding(home, spec, "old")
+    cutoff = FIXED_NOW - timedelta(hours=max(24, grace_hours))
+    before = (cutoff - timedelta(microseconds=1)).isoformat()
+    task = Task(
+        task_id="task_old",
+        session_id=row["session_id"],
+        agent="antigravity",
+        message="old",
+        cwd=str(home),
+        status=TaskStatus.completed,
+        finished_at=before,
+    ).model_dump(mode="json")
+    for last, finished, status in (
+        (cutoff.isoformat(), before, "blocked"),
+        (before, cutoff.isoformat(), "blocked"),
+        (before, before, "releasable"),
+    ):
+        row["last_active_at"] = last
+        task["finished_at"] = finished
+        atomic_write_json(state_path(home), {"sessions": [row], "tasks": [task]})
+        slot = next(s for s in overview(home)["slots"] if s["name"] == spec.name)
+        assert slot["status"] == status
+        assert bool(slot["idle_sessions"]) == (status == "releasable")
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["running", "queued", "recent", "unknown_end", "boundary", "new_binding", "native", "pid"],
+)
+def test_stale_preview_rejected_before_cleanup(enabled_home, change):
+    home = enabled_home
+    spec = releasable_slot(home)
+    row = idle_binding(home, spec, "old")
+    atomic_write_json(state_path(home), {"sessions": [row], "tasks": []})
+    preview = run_slot(home, spec, preview_one)
+    state = json.loads(state_path(home).read_bytes())
+    row = state["sessions"][0]
+    if change in {"running", "queued", "recent", "unknown_end"}:
+        state["tasks"].append(
+            Task(
+                task_id="task_new",
+                agent="antigravity",
+                message="new",
+                cwd=str(home),
+                session_id=row["session_id"],
+                status=change if change in {"running", "queued"} else "completed",
+                finished_at=FIXED_NOW.isoformat() if change == "recent" else None,
+            ).model_dump(mode="json")
+        )
+    elif change == "boundary":
+        row["last_active_at"] = (FIXED_NOW - timedelta(hours=24)).isoformat()
+    elif change == "new_binding":
+        state["sessions"].append(idle_binding(home, spec, "added"))
+    elif change == "native":
+        row["native_session_id"] = "changed"
+    else:
+        row["pid"] = 100
+    atomic_write_json(state_path(home), state)
+    with pytest.raises(SlotCleanupConflictError):
+        cleanup_agy_slot(
+            home,
+            spec.name,
+            dry_run=False,
+            confirm=spec.name,
+            preview_operation_id=preview["operation_id"],
+            now=FIXED_NOW,
+            cleaner_runner=unexpected_runner,
+        )
+    assert json.loads(state_path(home).read_bytes()) == state
+
+
 @pytest.fixture
 def claimed_home(enabled_home):
     for spec in (SLOT_A, SLOT_B, SLOT_C):
@@ -1530,7 +1759,23 @@ def test_slot_becomes_active_before_admission(enabled_home, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["cli", "list_failure", "name_denied", "desktop", "none", "preview", "partial", "failed", "unknown"]
+    "scenario",
+    [
+        "cli",
+        "list_failure",
+        "name_denied",
+        "desktop",
+        "none",
+        "preview",
+        "partial",
+        "failed",
+        "unknown",
+        "confirmed_idle",
+        "native_resumed",
+        "partial_idle",
+        "unconfirmed_idle",
+        "residual_idle",
+    ],
 )
 def test_production_cleanup_http_process_guard_and_service_receipts(enabled_home, monkeypatch, scenario):
     home = enabled_home
@@ -1581,7 +1826,15 @@ def test_production_cleanup_http_process_guard_and_service_receipts(enabled_home
     )
     monkeypatch.setattr(agy_slots, "resolve_command", lambda *args: ["fixture-agy"])
     ids = [str(uuid.uuid4()) for _ in range(3)]
-    _synthetic_cli_profile()
+    profile = _synthetic_cli_profile()
+    if scenario == "residual_idle":
+        monkeypatch.setattr(agy_slots, "_WINDOWS_RESIDUALS", True)
+        db = sqlite3.connect(profile / "conversation_summaries.db")
+        try:
+            db.execute("INSERT INTO conversation_summaries (conversation_id) VALUES (?)", (ids[0],))
+            db.commit()
+        finally:
+            db.close()
 
     def service_response(method, payload):
         if method == "ListConversations":
@@ -1595,14 +1848,16 @@ def test_production_cleanup_http_process_guard_and_service_receipts(enabled_home
                 for cid in [*ids, "fixture-control", ids[0], "changed"]
             ]
             items.append({**items[-1], "state": {"runState": "RUN_STATE_RUNNING"}})
+            if len(launches) == 2 and scenario == "native_resumed":
+                items[1]["state"]["runState"] = "RUN_STATE_RUNNING"
             return 200, {"conversations": items}
         assert method == "DeleteConversation" and set(payload) == {"conversationId"}
         cid = payload["conversationId"]
         calls.append(cid)
         if scenario == "failed":
             return 403, {}
-        if cid == ids[1] and scenario in {"partial", "unknown"}:
-            if scenario == "unknown":
+        if cid == ids[1] and scenario in {"partial", "unknown", "partial_idle", "unconfirmed_idle"}:
+            if scenario in {"unknown", "unconfirmed_idle"}:
                 raise TimeoutError("fixture acknowledgement unavailable")
             return 404, {}
         return 200, {}
@@ -1650,6 +1905,51 @@ def test_production_cleanup_http_process_guard_and_service_receipts(enabled_home
         agy_projects_dir_override=agy_projects_dir(),
         agy_cleaner_runner=None,
     )
+    if scenario in {"confirmed_idle", "native_resumed", "partial_idle", "unconfirmed_idle", "residual_idle"}:
+        rows = [idle_binding(home, spec, cid) for cid in ids]
+        atomic_write_json(state_path(home), {"sessions": rows, "tasks": []})
+        path = "/api/agy/slots/cleanup"
+        status, preview = _json_req(
+            server, "POST", path, csrf=server.csrf_token, payload={"slot": spec.name, "dry_run": True}
+        )
+        assert status == 200 and len(preview["closing_sessions"]) == 3 and not calls
+        expected = ids.copy()
+        ids.append(str(uuid.uuid4()))  # This new conversation was never previewed.
+        status, result = _json_req(
+            server,
+            "POST",
+            path,
+            csrf=server.csrf_token,
+            payload={
+                "slot": spec.name,
+                "confirm": spec.name,
+                "dry_run": False,
+                "preview_operation_id": preview["operation_id"],
+            },
+        )
+        assert result["receipt_saved"] and result["target_ids"] == expected
+        assert result["ok"] == (scenario == "confirmed_idle")
+        if scenario == "native_resumed":
+            assert not calls and result["stop_reason"] == "targets_changed"
+            expected = []
+        elif scenario == "unconfirmed_idle":
+            assert status == 502 and result["outcome"] == "unknown"
+            assert calls == expected[:2] and result["unconfirmed_delete_ids"] == [expected[1]]
+            expected = expected[:1]
+        else:
+            assert calls == expected
+            if scenario == "partial_idle":
+                expected.pop(1)
+            if scenario == "residual_idle":
+                assert result["stop_reason"] == "residual_locked" and result["residual_locked"] >= 1
+        assert result["closed_session_ids"] == sorted(f"sess_{cid}" for cid in expected)
+        assert overview(home)["last_cleanup"] == result
+        assert [
+            r["native_session_id"]
+            for r in json.loads(state_path(home).read_bytes())["sessions"]
+            if r["proc_state"] == "dead"
+        ] == expected
+        return
     state = _json_req(server, "GET", "/api/agy/slots")[1]
     assert state["cleaner"]["live_cleanup_available"] and state["cleaner"]["conditional_delete_available"] is False
     assert state["cleaner"]["live_block_reason"] is None and not scans
@@ -1747,6 +2047,31 @@ def test_worker_receipt_must_match_operation_and_account_for_counts(field, value
     assert agy_slots.parse_worker_receipt(raw, request.identity).eligible_ids == ("fixture-id",)
     bad = agy_slots.parse_worker_receipt({**raw, field: value}, request.identity)
     assert not bad.ok and bad.outcome_unknown and "unstructured-fixture-marker" not in str(bad)
+
+
+def test_first_batch_success_must_account_for_all_preview_targets():
+    request = CleanerRequest(SLOT_A.name, SLOT_A.project_id, (SLOT_A.project_id,), FIXED_NOW, False)
+    expected = {**request.identity, "target_ids": ["old", "missing"]}
+    row = {
+        **request.identity,
+        **_batch_fields(request.identity),
+        "ok": True,
+        "checked": 1,
+        "would_delete": 0,
+        "deleted": 1,
+        "eligible_ids": ["old"],
+        "deleted_ids": ["old"],
+        "http_200_ids": ["old"],
+        "rejected_delete_ids": [],
+        "unconfirmed_delete_ids": [],
+        "would_delete_ids": [],
+        "skipped_running": 0,
+        "skipped_recent": 0,
+        "skipped_unverified": 0,
+        "errors": [],
+    }
+    assert agy_slots.parse_worker_receipt(row, expected).outcome_unknown
+    assert agy_slots.parse_worker_receipt(row, {**expected, "target_ids": ["old"]}).ok
 
 
 def test_two_slots_finishing_concurrently_preserve_both_receipts(enabled_home):

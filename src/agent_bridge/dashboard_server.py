@@ -1040,6 +1040,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 dry_run=raw_dry_run,
                 confirm=raw_confirm,
                 requested_project_id=raw_project_id,
+                preview_operation_id=body.get("preview_operation_id"),
                 now=now,
                 projects_dir=projects_dir,
                 cleaner_runner=self.server.agy_cleaner_runner,

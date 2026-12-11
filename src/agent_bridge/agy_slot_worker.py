@@ -37,6 +37,7 @@ WORKER_ERRORS = frozenset(
         "list_failed",
         "invalid_list",
         "pagination_limit",
+        "targets_changed",
         "unexpected_project",
         "delete_rejected",
         "delete_unconfirmed",
@@ -201,7 +202,8 @@ def run_cleanup_request(
     if (
         type(batch_number) is not int
         or not 1 <= batch_number <= MAX_CLEANUP_BATCHES
-        or (batch_number == 1) != (target_ids is None)
+        or (batch_number > 1 and target_ids is None)
+        or (dry_run and target_ids is not None)
     ):
         return fail("invalid_request")
     if target_ids is not None and (
@@ -282,6 +284,8 @@ def run_cleanup_request(
         return fail("pagination_limit")
 
     # Finish paging before mutating the collection used by the page tokens.
+    if batch_number == 1 and targets is not None and targets != set(eligible):
+        return fail("targets_changed")
     if not dry_run:
         for cid in list(eligible)[:MAX_DELETES_PER_BATCH]:
             reply = _call_rpc(address, token, "DeleteConversation", {"conversationId": cid}, timeout_sec=timeout_sec)

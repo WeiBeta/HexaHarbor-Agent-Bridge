@@ -250,14 +250,25 @@ class Registry:
         id_key: str,
     ) -> list[dict]:
         merged: dict[str, dict] = {}
+        # A bound AGY worker cannot acquire a native ID until its queued row is
+        # durable. A missing row can therefore be a closure pruned after restart.
+        bound_ids = (
+            {sid for sid, row in mine.items() if row.get("agy_project_id") and row.get("native_session_id")}
+            if id_key == "session_id"
+            else set()
+        )
         for raw in disk_rows:
             if not isinstance(raw, dict):
                 continue
             key = raw.get(id_key)
             if not isinstance(key, str):
                 continue
+            bound_ids.discard(key)
             owner_pid = raw.get("owner_pid")
             owner_create_time = raw.get("owner_create_time")
+            # A dashboard cleanup may have closed a binding held by this long-lived process.
+            if id_key == "session_id" and raw.get("agy_cleanup_id") and key in mine:
+                mine[key] = {**mine[key], "proc_state": "dead", "agy_cleanup_id": raw["agy_cleanup_id"]}
             if self._is_mine(owner_pid, owner_create_time):
                 continue
             foreign = self._foreign_live(owner_pid, owner_create_time)
@@ -265,6 +276,8 @@ class Registry:
                 raise SlotGuardError("slot session is owned by a different running Registry")
             if foreign or key not in mine:
                 merged[key] = raw
+        if bound_ids:
+            raise SlotGuardError("bound AGY session is missing from persisted state")
         merged.update(mine)
         return list(merged.values())
 
@@ -829,6 +842,7 @@ class Registry:
                     self.home,
                     target,
                     agy_projects_dir(),
+                    resume_session_id=session.session_id if slot and prepared.native_session_id else None,
                     resume_id_after_opt_out=(
                         prepared.native_session_id
                         if not agent.agy_slots.enabled or target not in agent.agy_slots.slots
@@ -907,6 +921,8 @@ class Registry:
                     raise KeyError(f"unknown session {session_id}")
                 if session.agent != agent:
                     raise ValueError(f"session {session_id} belongs to agent {session.agent}, not {agent}")
+                if session.agy_cleanup_id:
+                    raise SlotGuardError("AGY session ended by confirmed slot cleanup")
                 if Path(session.cwd).resolve() != cwd_path.resolve():
                     raise ValueError(
                         f"session {session.session_id} is bound to {session.cwd}; "
@@ -1848,6 +1864,20 @@ class Registry:
         return await self._with_persisted(task, self._task_snapshot(task))
 
     def list_sessions(self, active_only: bool = False) -> list[dict]:
+        # A separate dashboard process can close unloaded sessions between turns.
+        if not active_only and any(
+            s.agy_project_id and s.proc_state == ProcState.idle_unloaded for s in self.sessions.values()
+        ):
+            try:
+                disk = read_json_strict(state_path(self.home), {})
+                for raw in disk.get("sessions", []) if isinstance(disk, dict) else []:
+                    if isinstance(raw, dict) and raw.get("agy_cleanup_id"):
+                        current = self.sessions.get(raw["session_id"])
+                        if current and current.proc_state == ProcState.idle_unloaded:
+                            current.proc_state = ProcState.dead
+                            current.agy_cleanup_id = raw["agy_cleanup_id"]
+            except (OSError, ValueError, KeyError, TypeError):
+                log.warning("could not refresh AGY cleanup status for session list")
         rows = []
         for session in self.sessions.values():
             if active_only and session.proc_state in {ProcState.dead, ProcState.idle_unloaded}:

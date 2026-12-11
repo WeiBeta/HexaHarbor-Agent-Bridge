@@ -405,6 +405,7 @@ function allFiveSlotsPayload(overrides = {}) {
 function validPreviewPayload(slot = "slotB", projectId = "22222222-2222-4222-8222-222222222222") {
   return {
     ok: true,
+    operation_id: "preview-42",
     slot,
     project_id: projectId,
     dry_run: true,
@@ -836,6 +837,10 @@ async function runScenario() {
       api.agyIsFullRoundCompleted({ dry_run: false, ok: true, outcome: "completed", counts_confirmed: true, stop_reason: "completed", remaining_ids: [], unconfirmed_delete_ids: [], has_more: false, pending_batch_number: null, errors: [] }),
       true
     );
+    assert.strictEqual(
+      api.agyIsFullRoundCompleted({ dry_run: false, ok: true, outcome: "completed", receipt_saved: false }),
+      false
+    );
   }
 
   else if (scenarioName === "preview_evidence") {
@@ -844,6 +849,8 @@ async function runScenario() {
     api.selectAgySlot("slotB");
     for (const invalid of [
       { eligible_ids: [], would_delete_ids: [], would_delete: 0 },
+      { operation_id: null },
+      { receipt_saved: false },
       { project_id: "11111111-1111-4111-8111-111111111111" },
       { slot: "slotA" },
       { counts_confirmed: null },
@@ -984,8 +991,12 @@ async function runScenario() {
     assert.strictEqual(doc.getElementById("btn-agy-live-open").disabled, true);
 
     // J. Confirmed live cleanup path: satisfy all 4 conditions -> cancel once -> reopen & confirm -> exactly ONE live POST!
-    nextPostResp = { status: 200, data: validPreviewPayload("slotB") };
+    const binding = { session_id: "sess_old", native_session_id: "conv-1", last_active_at: "2026-11-23T05:00:00Z" };
+    nextPostResp = { status: 200, data: {
+      ...validPreviewPayload("slotB"), idle_sessions: [binding], closing_sessions: [binding],
+    }};
     await api.runAgyDryRunPreview();
+    assert.ok(doc.getElementById("agy-slots-root").textContent.includes("sess_old"));
     inp = doc.getElementById("agy-confirm-input");
     inp.value = "slotB";
     inp.dispatch("input", { target: inp });
@@ -995,6 +1006,7 @@ async function runScenario() {
 
     // Open modal then cancel -> still 0 live POSTs
     api.openAgyCleanupModal();
+    assert.ok(doc.getElementById("agy-modal-body").textContent.includes("sess_old"));
     assert.strictEqual(api.getState().modalOpen, true);
     api.closeAgyCleanupModal();
     assert.strictEqual(api.getState().modalOpen, false);
@@ -1048,6 +1060,7 @@ async function runScenario() {
     assert.strictEqual(livePosts[0].body.slot, "slotB");
     assert.strictEqual(livePosts[0].body.dry_run, false);
     assert.strictEqual(livePosts[0].body.confirm, "slotB");
+    assert.strictEqual(livePosts[0].body.preview_operation_id, "preview-42");
     assert.strictEqual(livePosts[0].body.project_id, "22222222-2222-4222-8222-222222222222");
     assert.ok(doc.getElementById("agy-slots-root").textContent.includes("整轮清理已完成"));
   }
@@ -1525,6 +1538,7 @@ async function main() {
     next_cleanup_status: 200,
     next_cleanup_response: {
       ok: true, slot: "slotB", project_id: "22222222-2222-4222-8222-222222222222", dry_run: true,
+      operation_id: "preview-1",
       slot_status: "releasable", outcome: "completed", executed_at: "2026-11-27T14:01:00+08:00",
       counts_confirmed: true, receipt_saved: true, eligible_ids: ["c1", "c2"], deleted_ids: [],
       would_delete_ids: ["c1", "c2"], rejected_delete_ids: [], unconfirmed_delete_ids: [],
@@ -1617,6 +1631,7 @@ async function main() {
     next_cleanup_status: 200,
     next_cleanup_response: {
       ok: true, slot: "slotB", project_id: "22222222-2222-4222-8222-222222222222", dry_run: true,
+      operation_id: "preview-2",
       slot_status: "releasable", outcome: "completed", executed_at: "2026-11-27T14:04:00+08:00",
       counts_confirmed: true, receipt_saved: true, eligible_ids: ["c1"], deleted_ids: [],
       would_delete_ids: ["c1"], rejected_delete_ids: [], unconfirmed_delete_ids: [],

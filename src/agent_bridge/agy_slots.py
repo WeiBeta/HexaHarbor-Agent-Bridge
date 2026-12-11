@@ -314,6 +314,74 @@ def find_blocking_sessions(
     return blocked
 
 
+def _cleanup_sessions(
+    spec: AgySlotSpec,
+    sessions: Sequence[Session],
+    tasks: Sequence[Task],
+    agents: frozenset[str],
+    now: datetime,
+    grace_hours: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate stale, identifiable bindings from blockers only for confirmed cleanup."""
+    cutoff = now.astimezone(UTC) - timedelta(hours=max(24, grace_hours))
+    by_id = {s.session_id: s for s in sessions}
+    recent_tasks = {
+        task.session_id
+        for task in tasks
+        if (finished := agy_slot_worker.parse_rfc3339(task.finished_at)) is None or finished >= cutoff
+    }
+    blocked, idle = [], []
+    for item in find_blocking_sessions(spec, sessions, tasks, agents):
+        session = by_id[item["session_id"]]
+        last = agy_slot_worker.parse_rfc3339(session.last_active_at)
+        if (
+            item["reason"] == "unclosed_session"
+            and session.agent in agents
+            and session.agy_slot == spec.name
+            and session.agy_project_id == spec.project_id
+            and session.pid is None
+            and session.session_id not in recent_tasks
+            and _valid_receipt_ids([session.session_id])
+            and _valid_receipt_ids([session.native_session_id])
+            and "last_active_at" in session.model_fields_set
+            and last is not None
+            and last < cutoff
+        ):
+            idle.append(item)
+        else:
+            blocked.append(item)
+    return blocked, idle
+
+
+def _close_deleted_sessions(home: Path, spec: AgySlotSpec, receipt: dict[str, Any]) -> list[str]:
+    """Commit only acknowledged deletions while the project admission lock is held."""
+    deleted = set(receipt["deleted_ids"])
+    # Acknowledged native deletes end the binding even if Windows file recovery is partial.
+    targets = {item["session_id"]: item for item in receipt["closing_sessions"] if item["native_session_id"] in deleted}
+    if not targets:
+        return []
+    path = state_path(home)
+    with file_lock(path.with_name("state.json.lock")):
+        state = _read_slot_state(home)
+        _, tasks = validate_slot_state(state)
+        if any(t.session_id in targets and t.status in {TaskStatus.queued, TaskStatus.running} for t in tasks):
+            raise SlotGuardError("session resumed during cleanup")
+        rows = {row["session_id"]: row for row in state["sessions"]}
+        for sid, expected in targets.items():
+            row = rows.get(sid)
+            if (
+                not row
+                or row.get("agy_project_id") != spec.project_id
+                or row.get("agy_slot") != spec.name
+                or row.get("pid") is not None
+                or any(row.get(k) != expected[k] for k in ("native_session_id", "proc_state", "last_active_at"))
+            ):
+                raise SlotGuardError("session changed during cleanup")
+            row.update(proc_state="dead", agy_cleanup_id=receipt["operation_id"])
+        atomic_write_json(path, state)
+    return sorted(targets)
+
+
 def inspect_slot_project_file(
     project_id: str, projects_dir: Path | None
 ) -> tuple[bool | None, bool | None, str | None]:
@@ -412,13 +480,25 @@ def _display_receipt(home: Path, row: dict[str, Any] | None) -> dict[str, Any] |
             *_COUNT_FIELDS,
         )
         public = {key: row[key] for key in fields}
-        for key in ("rejected_delete_ids", "unconfirmed_delete_ids", *_BATCH_FIELDS):
+        for key in (
+            "rejected_delete_ids",
+            "unconfirmed_delete_ids",
+            "closed_session_ids",
+            "preview_operation_id",
+            "target_ids",
+            *_BATCH_FIELDS,
+        ):
             if key in row:
                 public[key] = row[key]
-        public["blocked_sessions"] = [
-            {k: item.get(k) for k in ("session_id", "native_session_id", "proc_state", "last_active_at", "reason")}
-            for item in row["blocked_sessions"]
-        ]
+        for key in ("blocked_sessions", "idle_sessions", "closing_sessions"):
+            if key in row:
+                public[key] = [
+                    {
+                        k: item.get(k)
+                        for k in ("session_id", "native_session_id", "proc_state", "last_active_at", "reason")
+                    }
+                    for item in row[key]
+                ]
         if "batches" in row:
             number = row["pending_batch_number"]
             if row["outcome"] not in {"unconfirmed", "unknown"} or number is None:
@@ -426,7 +506,7 @@ def _display_receipt(home: Path, row: dict[str, Any] | None) -> dict[str, Any] |
             batches = row["batches"]
             if len(batches) == number and batches[-1]["worker_receipt_valid"]:
                 return public
-            targets = row["remaining_ids"] if number > 1 else None
+            targets = row["remaining_ids"] if number > 1 else row.get("target_ids")
             expected = {**row, "batch_number": number, "target_ids": targets}
             path = _batch_workspace(home, row["operation_id"], number) / "result.json"
             result = _read_worker_receipt(path, expected, "no terminal worker receipt")
@@ -529,6 +609,7 @@ def _safe_runner_error(value: str) -> str:
             "invalid or mismatched cleaner receipt",
             "cleaner timed out; execution unconfirmed",
             "cleaner completion unconfirmed",
+            "failed to persist closed Bridge sessions",
             "cleaner_failed",
             *_BATCH_STOPS,
             "conditional_delete_unavailable",  # historical inventory-only receipts
@@ -601,7 +682,7 @@ def _valid_cleanup_counts(raw: dict[str, Any], *, legacy_preview: bool) -> bool:
             and not set(accounted).intersection(remaining)
             and set(accounted).union(remaining) == set(eligible)
         )
-    if {"invalid_list", "list_failed", "pagination_limit"}.intersection(errors):
+    if {"invalid_list", "list_failed", "pagination_limit", "targets_changed"}.intersection(errors):
         return not accounted  # Live mutation begins after the final page.
     if unconfirmed:
         # A lost acknowledgement terminates deletion at this candidate.
@@ -770,7 +851,21 @@ def _valid_stored_receipt(name: str, row: Any) -> bool:
         or row.get("slot_status") not in ("active", "cooling", "blocked", "unknown", "releasable")
         or agy_slot_worker.parse_rfc3339(row.get("executed_at")) is None
         or not isinstance(row.get("blocked_sessions"), list)
-        or not all(isinstance(item, dict) for item in row["blocked_sessions"])
+        or any(
+            not isinstance(row.get(key, []), list) or not all(isinstance(item, dict) for item in row.get(key, []))
+            for key in ("blocked_sessions", "idle_sessions", "closing_sessions")
+        )
+        or not _valid_receipt_ids(row.get("closed_session_ids", []))
+        or (
+            "target_ids" in row
+            and (
+                not _valid_receipt_ids(row["target_ids"])
+                or not agy_slot_worker.is_canonical_uuid(row.get("preview_operation_id"))
+                or not _valid_receipt_ids(row.get("eligible_ids"))
+                or not set(row["eligible_ids"]).issubset(row["target_ids"])
+                or (row["ok"] and set(row["eligible_ids"]) != set(row["target_ids"]))
+            )
+        )
         or (row["outcome"] == "completed") != row["ok"]
         or row.get("receipt_saved") is not True
         or not isinstance(row.get("errors"), list)
@@ -903,6 +998,7 @@ async def admit_slot_turn(
     projects_dir: Path,
     *,
     resume_id_after_opt_out: str | None = None,
+    resume_session_id: str | None = None,
 ) -> None:
     # Queuing concurrent turns is legitimate. Retry briefly on a busy admission lock
     # without blocking this Registry's state flusher. An admitted cleanup wins.
@@ -910,7 +1006,13 @@ async def admit_slot_turn(
     while True:
         try:
             admissions.enter_context(
-                slot_admission(home, spec, projects_dir, resume_id_after_opt_out=resume_id_after_opt_out)
+                slot_admission(
+                    home,
+                    spec,
+                    projects_dir,
+                    resume_id_after_opt_out=resume_id_after_opt_out,
+                    resume_session_id=resume_session_id,
+                )
             )
             return
         except FileLockTimeout:
@@ -928,6 +1030,7 @@ def slot_admission(
     projects_dir: Path,
     *,
     claim_on_entry: bool = True,
+    resume_session_id: str | None = None,
     resume_id_after_opt_out: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Serialize dispatch admission and cleanup for this registration, across Bridge homes."""
@@ -942,7 +1045,13 @@ def slot_admission(
             state_file.with_name("state.json.lock"), timeout_sec=0 if claim_on_entry else CLEANUP_LOCK_TIMEOUT_SEC
         ):
             state = _read_slot_state(home)
-            validate_slot_state(state)
+            sessions, _ = validate_slot_state(state)
+            if resume_session_id is not None:
+                saved = next((s for s in sessions if s.session_id == resume_session_id), None)
+                if saved is None:
+                    raise SlotGuardError("bound AGY session is missing from persisted state")
+                if saved.agy_cleanup_id:
+                    raise SlotGuardError("AGY session ended by confirmed slot cleanup")
             owner = _read_owner(spec, home, state)
             if owner is None:
                 if "agy_slot_epoch" not in state:
@@ -1036,7 +1145,7 @@ def describe_slots(
     slot_rows: list[dict[str, Any]] = []
     for timing in timings:
         spec = timing.spec
-        blocked = find_blocking_sessions(spec, sessions, tasks, agy_agents)
+        blocked, idle = _cleanup_sessions(spec, sessions, tasks, agy_agents, local_now, slot_cfg.grace_hours)
         if timing.is_active:
             status = "active"
             active_slot_name = spec.name
@@ -1076,10 +1185,11 @@ def describe_slots(
                 "last_active_end": timing.last_active_end.isoformat() if timing.last_active_end else None,
                 "cooling_elapsed_hours": timing.cooling_elapsed_hours,
                 "grace_remaining_hours": round(timing.grace_remaining_hours, 3),
-                "bound_sessions_count": None if state_error else len(blocked),
+                "bound_sessions_count": None if state_error else len(blocked) + len(idle),
                 "guard_error": guard_error,
                 "unconfirmed_operation_id": operation_id,
                 "blocked_sessions": blocked,
+                "idle_sessions": idle,
                 "project_file_exists": exists,
                 "project_is_empty": is_empty,
                 "last_cleanup": _display_receipt(home, last_cleanup),
@@ -1202,6 +1312,7 @@ def parse_worker_receipt(raw: Any, expected: dict[str, Any]) -> CleanerExecution
         own_id = raw.get("self_conversation_id")
         elapsed = raw.get("worker_elapsed_ms")
         eligible = raw["eligible_ids"]
+        targets = expected.get("target_ids")
         attempts = raw["deleted"] + len(raw.get("rejected_delete_ids", [])) + len(raw.get("unconfirmed_delete_ids", []))
         if (
             type(number) is not int
@@ -1215,7 +1326,9 @@ def parse_worker_receipt(raw: Any, expected: dict[str, Any]) -> CleanerExecution
             or raw.get("has_more") is not (not raw["dry_run"] and len(eligible) > attempts)
             or (own_id is not None and not _valid_receipt_ids([own_id]))
             or (own_id is not None and own_id in eligible)
-            or (expected.get("target_ids") is not None and not set(eligible).issubset(expected["target_ids"]))
+            or (targets is not None and not set(eligible).issubset(targets))
+            # Before any first-batch deletion the entire preview must still qualify.
+            or (number == 1 and targets is not None and (raw["ok"] or attempts) and set(eligible) != set(targets))
         ):
             return invalid
     return CleanerExecutionResult(
@@ -1273,7 +1386,8 @@ def execute_tier3_cleanup(
         or not agy_slot_worker.is_canonical_uuid(request.operation_id)
         or type(request.batch_number) is not int
         or not 1 <= request.batch_number <= MAX_CLEANUP_BATCHES
-        or (request.batch_number == 1) != (request.target_ids is None)
+        or (request.batch_number > 1 and request.target_ids is None)
+        or (request.dry_run and request.target_ids is not None)
         or set(request.allowed_project_ids) != {s.project_id for s in slots.slots}
     ):
         return CleanerExecutionResult(False, errors=("invalid cleanup target or mode",))
@@ -1788,7 +1902,7 @@ def _continuation_allowed(
     if (
         not owner
         or owner.get("operation_id") != operation_id
-        or find_blocking_sessions(spec, sessions, tasks, agy_agents)
+        or _cleanup_sessions(spec, sessions, tasks, agy_agents, _ensure_aware(now), config.grace_hours)[0]
     ):
         return False
     local_now, timings = compute_slot_schedule(config, now=now)
@@ -1859,6 +1973,9 @@ def _execute_batches(
         if request.dry_run:
             stop = "preview" if result.ok else "worker_failed"
             break
+        if "targets_changed" in result.errors:
+            stop = "targets_changed"
+            break
         if not payload["remaining_ids"]:
             stop = "worker_failed" if payload["errors"] else "completed"
             break
@@ -1888,6 +2005,7 @@ def cleanup_agy_slot(
     dry_run: bool = True,
     confirm: str | None = None,
     requested_project_id: str | None = None,
+    preview_operation_id: str | None = None,
     agent_cfg: AgentConfig | None = None,
     env_config: EnvConfig | None = None,
     now: datetime | None = None,
@@ -1971,6 +2089,32 @@ def cleanup_agy_slot(
             payload.update(slot_status=status, blocked_sessions=info["blocked_sessions"], executed_at=iso(current_utc))
             if info["guard_error"] or (not dry_run and status != "releasable"):
                 raise SlotGuardError(info["guard_error"] or f"slot is {status}")
+            idle = info["idle_sessions"]
+            targets = None
+            if dry_run:
+                payload["idle_sessions"] = idle
+            elif idle or preview_operation_id is not None:
+                preview = _load_cleanup_receipts(home)["by_slot"].get(target_spec.name)
+                if (
+                    not preview
+                    or not preview_operation_id
+                    or preview.get("operation_id") != preview_operation_id
+                    or preview["project_id"] != target_spec.project_id
+                    or not preview["dry_run"]
+                    or not preview["ok"]
+                    or preview["errors"]
+                    or preview.get("outcome") != "completed"
+                    or preview.get("slot_status") != "releasable"
+                    or preview.get("idle_sessions") != idle
+                    or not preview.get("eligible_ids")
+                ):
+                    raise SlotGuardError("slot sessions changed or preview expired; preview again")
+                targets = tuple(preview["eligible_ids"])
+                closing = [item for item in idle if item["native_session_id"] in targets]
+                if preview.get("closing_sessions") != closing:
+                    raise SlotGuardError("slot bindings differ from the preview; preview again")
+                payload.update(preview_operation_id=preview_operation_id, target_ids=list(targets))
+                payload["closing_sessions"] = closing
             if not dry_run:
                 matches, complete = _running_agy_cli_processes()
                 if matches or not complete:
@@ -1980,9 +2124,10 @@ def cleanup_agy_slot(
                 target_spec.name,
                 target_spec.project_id,
                 allowed_project_ids,
-                current_utc - timedelta(hours=slot_cfg.grace_hours),
+                current_utc - timedelta(hours=max(24, slot_cfg.grace_hours) if idle else slot_cfg.grace_hours),
                 dry_run,
                 request_id,
+                target_ids=targets,
             )
             payload.update(
                 cutoff_utc=request.identity["cutoff_utc"],
@@ -2017,6 +2162,17 @@ def cleanup_agy_slot(
                 lambda: _continuation_allowed(home, target_spec, slot_cfg, agent_cfg, request_id, projects_dir, now),
                 cleaner_runner,
             )
+            if dry_run and payload["ok"] and status == "releasable":
+                payload["closing_sessions"] = [
+                    item for item in idle if item["native_session_id"] in payload["eligible_ids"]
+                ]
+            elif not dry_run and payload.get("closing_sessions"):
+                try:
+                    payload["closed_session_ids"] = _close_deleted_sessions(home, target_spec, payload)
+                except (OSError, SlotGuardError):
+                    payload["errors"].append("failed to persist closed Bridge sessions")
+                    payload.update(ok=False, outcome="unknown")
+                    unknown = True
             try:
                 _save_cleanup_receipt(home, target_spec.name, {**payload, "receipt_saved": True})
                 payload["receipt_saved"] = True

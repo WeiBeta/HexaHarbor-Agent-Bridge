@@ -1887,6 +1887,7 @@
     if (p.slot !== slot.name || p.project_id !== slot.project_id) return false;
     if (preview.httpStatus !== 200) return false;
     if (p.dry_run !== true || p.ok !== true) return false;
+    if (p.receipt_saved !== true || typeof p.operation_id !== "string" || !p.operation_id.trim()) return false;
     if (p.outcome !== "completed") return false;
     if (p.counts_confirmed !== true) return false;
     if (p.stop_reason !== undefined && p.stop_reason !== null && p.stop_reason !== "preview" && p.stop_reason !== "completed") {
@@ -1916,6 +1917,7 @@
   function agyEvaluateLiveConditions(data, slot, confirmText, preview) {
     const cleanerOk = agyLiveCleanupAvailable(data);
     const hasPreview = agyIsValidPreviewForSlot(slot, preview) &&
+      preview.payload.slot_status === "releasable" &&
       Array.isArray(preview.payload.eligible_ids) && preview.payload.eligible_ids.length > 0;
     const status = slot ? agyNormalizeStatus(slot.status) : "unknown";
     const isReleasable = Boolean(slot && status === "releasable" && !slot.guard_error);
@@ -1936,7 +1938,7 @@
     if (receipt.dry_run !== false) return false;
     if (receipt.ok !== true) return false;
     if (receipt.outcome !== "completed") return false;
-    if (receipt.counts_confirmed === false) return false;
+    if (receipt.counts_confirmed === false || receipt.receipt_saved === false || receipt.guard_error) return false;
     if (receipt.stop_reason !== undefined && receipt.stop_reason !== null && receipt.stop_reason !== "completed") {
       return false;
     }
@@ -2241,6 +2243,8 @@
       )
     );
     body.appendChild(agyEl("div", { className: "agy-notice agy-notice-danger", text: t("agySlots.modalWarnIrreversible") }));
+    const closing = renderAgyClosingSessions(previewPayload);
+    if (closing) body.appendChild(closing);
     body.appendChild(agyEl("div", { className: "agy-notice agy-notice-warn", text: t("agySlots.modalWarnNoCli") }));
   }
 
@@ -2291,6 +2295,7 @@
       return;
     }
 
+    const previewId = state.agyValidPreview.payload.operation_id;
     closeAgyCleanupModal();
     state.agyBusyMode = "live";
     state.agyMissingNotice = null;
@@ -2301,6 +2306,7 @@
       slot: targetSlotName,
       dry_run: false,
       confirm: confirmWord,
+      preview_operation_id: previewId,
     };
     if (typeof targetProjectId === "string" && targetProjectId.trim()) {
       reqBody.project_id = targetProjectId;
@@ -2360,6 +2366,22 @@
       // Best-effort status refresh after live cleanup while preserving structured action receipt.
       await loadAgySlots({ showToastOnSuccess: false }).catch(() => {});
     }
+  }
+
+  function renderAgyClosingSessions(receipt) {
+    const sessions = receipt?.closing_sessions;
+    if (!Array.isArray(sessions) || !sessions.length) return null;
+    const closed = new Set(receipt.closed_session_ids || []);
+    const rows = receipt.dry_run ? sessions : sessions.filter(item => closed.has(item.session_id));
+    if (!rows.length) return null;
+    const label = receipt.dry_run ? "agySlots.sessionsToClose" : "agySlots.sessionsClosed";
+    const list = agyEl("div", { className: "agy-list-box" },
+      agyEl("div", { className: "agy-list-title", text: t(label, { count: fmtInt(rows.length) }) }));
+    for (const row of rows) {
+      list.appendChild(agyEl("div", { className: "agy-row-card mono",
+        text: [row.session_id, row.native_session_id, fmtTime(row.last_active_at)].join(" · ") }));
+    }
+    return list;
   }
 
   function renderAgyBlockedSessionsList(sessions) {
@@ -2587,6 +2609,8 @@
     // Blocking sessions attached to receipt (409 or saved receipt)
     const sessList = renderAgyBlockedSessionsList(receipt.blocked_sessions);
     if (sessList) card.appendChild(sessList);
+    const closing = renderAgyClosingSessions(receipt);
+    if (closing) card.appendChild(closing);
 
     // Core structured metadata
     const hasMoreText =

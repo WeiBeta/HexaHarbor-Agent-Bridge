@@ -120,6 +120,7 @@ class Session(BaseModel):
     owner_create_time: float | None = None
     agy_slot: str | None = None
     agy_project_id: str | None = None
+    agy_cleanup_id: str | None = None
 
 
 class TaskFailure(BaseModel):
