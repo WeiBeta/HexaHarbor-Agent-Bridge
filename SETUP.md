@@ -28,6 +28,25 @@ Terminal receipts are written atomically to `$AGENT_BRIDGE_HOME/receipts/<task_i
 
 For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags; they do not impose a filesystem boundary. The worker's own settings can still allow automatic execution. Inspect `observed_permission_mode` when reported; a missing value means unknown. The task `cwd` and changed-file tracking are not a sandbox. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers; an empty list exposes all configured workers.
 
+### Antigravity terminal sandbox
+
+The ordinary worker can request native Shell isolation with
+`agy_sandbox = true`, `agy_mode = "accept-edits"`, and
+`skip_permissions = false`. Antigravity's `proceed-in-sandbox` tool
+permission lets sandboxed commands run headlessly. If a command needs
+approval, a headless run can deny the tool call and still complete with a
+successful response. Check tool outcomes separately.
+
+The effective Antigravity policy still applies. Existing `command` or
+organization `unsandboxed` allow rules can permit execution outside
+the sandbox. Project folders and `write_file` grants can add writable
+roots alongside temporary directories and build caches. Preserve existing
+deny and ask rules when supplying session settings. An isolated Windows
+R2 test verified Shell file operations in the requested linked worktree
+and OS rejection in an adjacent sample directory on both the first turn
+and the native continuation. The sandbox flag and permission label alone
+leave actual isolation unknown. [CLI sandbox and permissions](https://antigravity.google/docs/sandbox/?tab=cli)
+
 ### Require verified protection for Antigravity turns
 
 Set `agy_require_sandbox = true` under `[agents.antigravity]` and restart
