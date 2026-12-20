@@ -19,7 +19,8 @@ import psutil
 
 from agent_bridge.adapters import build_adapter
 from agent_bridge.adapters.acp import AcpError
-from agent_bridge.adapters.antigravity import AgyProtectionError, agy_projects_dir, agy_protection_error
+from agent_bridge.adapters.agy_shell import AgyShellConfigError, agy_shell_config_issue, agy_shell_config_status
+from agent_bridge.adapters.antigravity import agy_projects_dir
 from agent_bridge.adapters.base import Adapter
 from agent_bridge.agy_slots import (
     SlotGuardError,
@@ -44,6 +45,7 @@ from agent_bridge.kimi_observe import observe_kimi_session
 from agent_bridge.models import (
     DEFAULT_WAIT_SEC,
     TERMINAL_STATUSES,
+    AgyShellSandboxStatus,
     FilesChangedState,
     ProcState,
     Session,
@@ -679,14 +681,7 @@ class Registry:
         async def describe(cfg: AgentConfig) -> dict:
             row = await probe_agent(cfg, self.config.env, include_models=include_models)
             if cfg.protocol == "agy":
-                error = agy_protection_error(cfg)
-                row["agy_protection"] = {
-                    "required": cfg.agy_require_sandbox,
-                    "sandbox_flag_configured": cfg.agy_sandbox,
-                    "status": "blocked" if error else "not_required",
-                    "code": error.failure.kind if error else None,
-                    "detail": str(error) if error else None,
-                }
+                row["agy_shell_sandbox"] = agy_shell_config_status(cfg).model_dump(mode="json")
             row["quota"] = await self._quota_for(cfg, available=bool(row.get("available")))
             return row
 
@@ -901,8 +896,8 @@ class Registry:
         if self.config.server.enabled_agents and agent not in self._active_agents():
             enabled = ", ".join(sorted(self._active_agents())) or "(none)"
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
-        if protection_error := agy_protection_error(agent_cfg):
-            raise protection_error
+        if agent_cfg.protocol == "agy" and (issue := agy_shell_config_issue(agent_cfg)):
+            raise AgyShellConfigError(issue)
         # 仅 agy 协议允许显式 xhigh, 避免扩大其他 harness 支持或静默降级
         allow_xhigh = agent_cfg.protocol == "agy"
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)
@@ -976,6 +971,7 @@ class Registry:
                 model=model or session.model,
                 effort=effort or session.effort,
                 status=TaskStatus.queued,
+                agy_shell_sandbox=agy_shell_config_status(agent_cfg) if agent_cfg.protocol == "agy" else None,
             )
             self._stamp_owner(task)
             self.tasks[task.task_id] = task
@@ -1057,6 +1053,8 @@ class Registry:
                 session.native_session_id = result.native_session_id
             if result.observed_permission_mode:
                 task.observed_permission_mode = result.observed_permission_mode
+            if result.agy_shell_sandbox is not None:
+                task.agy_shell_sandbox = result.agy_shell_sandbox
             task.result_chars = len(result.text)
             # Worker-derived text crosses the trust boundary here: scrub
             # before it lands in state.json/transcripts/MCP replies.
@@ -1116,7 +1114,7 @@ class Registry:
                 task.status = TaskStatus.cancelled
                 task.stop_reason = "cancelled"
         except Exception as exc:
-            if isinstance(exc, (AcpError, AgyProtectionError)):
+            if isinstance(exc, (AcpError, AgyShellConfigError)):
                 log.warning("task %s failed: %s; failure=%s", task_id, exc, exc.failure.model_dump())
             else:
                 log.exception("task %s failed", task_id)
@@ -1129,7 +1127,9 @@ class Registry:
                 else:
                     task.status = TaskStatus.failed
                     task.error = redact_diagnostic(str(exc))
-                    task.failure = exc.failure if isinstance(exc, (AcpError, AgyProtectionError)) else None
+                    task.failure = exc.failure if isinstance(exc, (AcpError, AgyShellConfigError)) else None
+                    if isinstance(exc, AgyShellConfigError):
+                        task.agy_shell_sandbox = AgyShellSandboxStatus(state="configuration_conflict", detail=str(exc))
                     task.stop_reason = "error"
         finally:
             self._cancel_requested.discard(task_id)
@@ -1336,6 +1336,7 @@ class Registry:
             "observed_model": task.observed_model,
             "observed_effort": task.observed_effort,
             "observed_permission_mode": task.observed_permission_mode,
+            **({"agy_shell_sandbox": task.agy_shell_sandbox.model_dump(mode="json")} if task.agy_shell_sandbox else {}),
             "files_changed": list(task.files_changed),
             "files_changed_total": task.files_changed_total,
             "files_outside_cwd": list(task.files_outside_cwd),
@@ -1653,6 +1654,8 @@ class Registry:
             "finished_at": task.finished_at,
             "recent_activity": recent_activity(events),
         }
+        if task.agy_shell_sandbox:
+            payload["agy_shell_sandbox"] = task.agy_shell_sandbox.model_dump(mode="json")
         if task.task_id not in self.tasks:
             # Read via the disk fallback: values are the other instance's
             # last-persisted state, not live data.

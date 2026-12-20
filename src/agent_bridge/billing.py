@@ -7,10 +7,11 @@ never prompt messages, worker output text, or conversation transcripts.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from agent_bridge.billing_pricing import (
     DEFAULT_MODEL_BUCKET,
@@ -19,6 +20,7 @@ from agent_bridge.billing_pricing import (
     resolve_harness_discount,
     resolve_model_rate,
 )
+from agent_bridge.models import AgyShellSandboxStatus
 
 UsageScope = Literal["turn", "conversation", "unknown"]
 
@@ -144,6 +146,7 @@ class LedgerRecord(BaseModel):
     effort: str | None = None
     observed_effort: str | None = None
     observed_permission_mode: str | None = None
+    agy_shell_sandbox: AgyShellSandboxStatus | None = None
     status: str = "completed"
     stop_reason: str | None = None
     error: str | None = None
@@ -411,6 +414,10 @@ def build_ledger_record(
     usage_dict = _metering_usage(payload.get("usage"))
     scope, tokens, next_cum = normalize_usage(agent, usage_dict, previous_cumulative=previous_cumulative)
     raw_warnings = payload.get("warnings")
+    shell_status = None
+    if isinstance(payload.get("agy_shell_sandbox"), dict):
+        with suppress(ValidationError):
+            shell_status = AgyShellSandboxStatus.model_validate(payload["agy_shell_sandbox"])
 
     started_at = payload.get("started_at") if isinstance(payload.get("started_at"), str) else None
     finished_at = payload.get("finished_at") if isinstance(payload.get("finished_at"), str) else None
@@ -447,6 +454,7 @@ def build_ledger_record(
         effort=effort,
         observed_effort=observed_effort,
         observed_permission_mode=observed_pm,
+        agy_shell_sandbox=shell_status,
         status=str(payload.get("status") or "completed"),
         stop_reason=str(payload["stop_reason"]) if isinstance(payload.get("stop_reason"), str) else None,
         error=payload.get("error"),
@@ -673,6 +681,7 @@ def enrich_record_summary(record: LedgerRecord, pricing: PricingConfig) -> dict[
         "effort": record.effort,
         "observed_effort": record.observed_effort,
         "observed_permission_mode": record.observed_permission_mode,
+        **({"agy_shell_sandbox": record.agy_shell_sandbox.model_dump(mode="json")} if record.agy_shell_sandbox else {}),
         "status": record.status,
         "stop_reason": record.stop_reason,
         "error": record.error,

@@ -26,61 +26,50 @@ the Carbon orchestrator, not a Neon alias. Catalog availability is not a complet
 
 Terminal receipts are written atomically to `$AGENT_BRIDGE_HOME/receipts/<task_id>.json` (default `~/.agent-bridge/receipts/`). A missing `receipt_path` is not evidence that the worker failed or never ran. Results, transcripts, and receipts are **plaintext local files**, not encrypted shadow storage; keep this runtime home outside Git and review any material before sharing it.
 
-For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags; they do not impose a filesystem boundary. The worker's own settings can still allow automatic execution. Inspect `observed_permission_mode` when reported; a missing value means unknown. The task `cwd` and changed-file tracking are not a sandbox. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers; an empty list exposes all configured workers.
+For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers. An empty list exposes all configured workers.
 
 ### Antigravity terminal sandbox
 
-The ordinary worker can request native Shell isolation with
-`agy_sandbox = true`, `agy_mode = "accept-edits"`, and
-`skip_permissions = false`. Antigravity's `proceed-in-sandbox` tool
-permission lets sandboxed commands run headlessly. If a command needs
-approval, a headless run can deny the tool call and still complete with a
-successful response. Check tool outcomes separately.
+Add this under the Antigravity worker configuration in `agents.toml` and
+restart Bridge.
 
-The effective Antigravity policy still applies. Existing `command` or
-organization `unsandboxed` allow rules can permit execution outside
-the sandbox. Project folders and `write_file` grants can add writable
-roots alongside temporary directories and build caches. Preserve existing
-deny and ask rules when supplying session settings. An isolated Windows
-R2 test verified Shell file operations in the requested linked worktree
-and OS rejection in an adjacent sample directory on both the first turn
-and the native continuation. The sandbox flag and permission label alone
-leave actual isolation unknown. [CLI sandbox and permissions](https://antigravity.google/docs/sandbox/?tab=cli)
+```toml
+[agents.antigravity]
+agy_shell_sandbox = true
+agy_mode = "accept-edits"
+```
 
-### Require verified protection for Antigravity turns
+Keep `skip_permissions = false`, the default. Bridge requests `--sandbox`
+and the session-specific `proceed-in-sandbox` approval policy on both new
+turns and continuations. R2 still uses its selected empty project and the
+requested worktree. Ordinary file creation, editing, and deletion in a
+writable workspace remain available. With `agy_shell_sandbox` omitted or
+false, the existing `agy_sandbox` option still only supplies the CLI flag.
 
-Set `agy_require_sandbox = true` under `[agents.antigravity]` and restart
-Bridge to require protection before an Antigravity turn can start. The default
-is `false`, which preserves the ordinary worker route. A running Bridge reads
-this option at startup. When protection is required, `agy_mode = "auto"` and
-`skip_permissions = true` are conflicts, including equivalent arguments in
-configured worker commands.
+The effective AGY policy still applies. Bridge preserves existing deny,
+ask, and allow rules. Explicit `command` or organization `unsandboxed`
+allow rules can permit execution outside the terminal sandbox. Project
+folders, `--add-dir`, and `write_file` grants can provide additional
+writable roots alongside temporary directories and build caches. Built-in
+editing, MCP, and plugins run under their own controls. [CLI sandbox](https://antigravity.google/docs/sandbox/?tab=cli) [CLI permissions](https://antigravity.google/docs/permissions/?tab=cli)
 
-The supported headless CLI can currently request a terminal sandbox but can
-continue when it is unavailable. The startup event reports the working
-directory and permission mode but does not report active isolation or the
-effective write roots. Terminal isolation covers Shell commands. Built-in
-edits, MCP calls, and extensions have separate controls whose effective write
-limits Bridge cannot verify through this interface. See the
-[Antigravity terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli)
-and [headless stream](https://antigravity.google/docs/cli/headless/).
+An inline `--settings` object keeps its other keys when Bridge adds the
+tool permission. An existing `--settings` file can be used directly when
+it declares `"toolPermission": "proceed-in-sandbox"`. Bridge leaves that
+file in place. Conflicting settings, duplicate settings arguments, an
+explicit permission bypass, or a CLI profile with `strict` approval produce
+an `agy_shell_sandbox_conflict` before the prompt is sent. [CLI settings](https://antigravity.google/docs/settings/?tab=cli)
 
-With protection required, both new tasks and continuations are currently
-rejected before starting AGY or sending a prompt. The API reports
-`failure.operation = "agy_protection_admission"`, `failure.kind =
-"agy_protection_conflict"` for conflicting settings or
-`"agy_protection_unsupported"` for missing CLI guarantees, and
-`failure.prompt_may_have_been_sent = false`. No task or receipt is created on
-rejected admission. The submission does not switch to the ordinary route.
-
-`list_agents` exposes `agy_protection.status` (`not_required` or `blocked`),
-`required`, `sandbox_flag_configured`, and a problem `code` and `detail` when
-blocked. The flag field describes the Bridge configuration. The existing
-`available` field still describes whether the worker executable is available.
-Ordinary task results can carry warnings about a different reported cwd,
-missing init after a sandbox request, or reported tool failure and notices on
-stderr. A successful response or an empty warning list leaves actual
-isolation unverified.
+`list_agents`, `check_task`, `get_result`, and completed task receipts expose
+`agy_shell_sandbox`. The dashboard can read the same field from
+`GET /api/records` and `GET /api/records/<task_id>`. Historical records may
+omit it. `state` is `off`, `requested`, or `configuration_conflict`.
+`actual` is `unknown` for a request unless AGY reports unavailability
+(`reported_unavailable`). `notices` records observations such as changed
+approval mode, missing init, or a tool denial. Inspect
+`observed_permission_mode` for the CLI's reported label. A successful
+headless response can accompany a denied tool action, and the exit code or
+init label alone leaves actual isolation unknown. [Headless CLI](https://antigravity.google/docs/cli/headless/)
 
 ### Antigravity empty-project slots
 

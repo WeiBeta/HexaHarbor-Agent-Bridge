@@ -66,6 +66,13 @@ def test_dashboard_refuses_non_loopback_bind(tmp_path: Path):
 
 
 def test_dashboard_end_to_end_and_security_guards(tmp_path: Path):
+    sandbox = {
+        "state": "requested",
+        "actual": "unknown",
+        "requested_tool_permission": "proceed-in-sandbox",
+        "notices": ["tool_denied"],
+        "detail": None,
+    }
     append_receipt_record(
         tmp_path,
         {
@@ -76,6 +83,7 @@ def test_dashboard_end_to_end_and_security_guards(tmp_path: Path):
             "title": "Audit PR",
             "status": "completed",
             "model": "custom-preview-unpriced-x",
+            "agy_shell_sandbox": sandbox,
             "message": "SECRET USER MESSAGE",
             "result_preview": "SECRET OUTPUT",
             "usage": {
@@ -194,6 +202,9 @@ def test_dashboard_end_to_end_and_security_guards(tmp_path: Path):
         assert "SECRET OUTPUT" not in json.dumps(recs)
 
         st, detail = _json_req(port, "GET", "/api/records/task_zcode_1")
+        assert "agy_shell_sandbox" not in detail["record"]
+        shell_st, shell_detail = _json_req(port, "GET", "/api/records/task_agy_1")
+        assert shell_st == 200 and shell_detail["record"]["agy_shell_sandbox"] == sandbox
         assert st == 200
         assert detail["record"]["cost"]["discount_quota_boost_pct"] == 150.0
         assert detail["record"]["cost"]["priced"] is True

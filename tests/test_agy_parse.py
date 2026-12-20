@@ -6,9 +6,9 @@ from urllib.parse import quote
 import pytest
 from pydantic import ValidationError
 
+from agent_bridge.adapters.agy_shell import AgyShellConfigError
 from agent_bridge.adapters.antigravity import (
     AgyAdapter,
-    AgyProtectionError,
     _scoped_usage,
     collect_tool_paths,
     conversation_id_of,
@@ -211,6 +211,7 @@ def test_agy_sandbox_and_skip_permissions_flags(tmp_path, monkeypatch):
     assert "--mode" not in cmd
     assert cmd.index("--sandbox") < cmd.index("-p")
     assert "--dangerously-skip-permissions" in cmd
+    assert "--settings" not in cmd
 
 
 def test_agy_effort_preserves_xhigh_and_max():
@@ -499,18 +500,22 @@ async def test_run_turn_early_exit_reports_stderr(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("scenario", "expected"),
+    ("scenario", "expected", "notices"),
     [
-        ("clean", []),
-        ("no_init", ["did not report init"]),
-        ("wrong_cwd", ["cwd different"]),
-        ("downgrade", ["sandbox unavailability", "auto mode was unavailable"]),
-        ("soft_denial", ["possible tool permission denial"]),
-        ("tool_failure", ["failed tool step"]),
+        ("clean", [], []),
+        ("no_init", ["did not report init"], ["missing_init"]),
+        ("wrong_cwd", ["cwd different"], ["cwd_mismatch"]),
+        (
+            "downgrade",
+            ["sandbox unavailability", "auto mode was unavailable"],
+            ["sandbox_unavailable", "auto_mode_unavailable"],
+        ),
+        ("soft_denial", ["tool permission denial"], ["tool_denied"]),
+        ("tool_failure", ["failed tool step"], ["tool_failed"]),
     ],
 )
 async def test_agy_reports_worker_diagnostics_without_equating_them_to_turn_failure(
-    tmp_path, monkeypatch, scenario, expected
+    tmp_path, monkeypatch, scenario, expected, notices
 ):
     adapter = _agy_adapter(tmp_path, monkeypatch)
     adapter.agent.agy_sandbox = True
@@ -560,45 +565,170 @@ async def test_agy_reports_worker_diagnostics_without_equating_them_to_turn_fail
     assert result.stop_reason == "end_turn" and not result.error
     assert result.text == response
     assert result.observed_permission_mode == (None if scenario == "no_init" else "request-review")
+    assert result.agy_shell_sandbox.state == "requested"
+    assert result.agy_shell_sandbox.actual == ("reported_unavailable" if scenario == "downgrade" else "unknown")
+    assert result.agy_shell_sandbox.notices == notices
     assert len(result.warnings) == len(expected)
     assert all(fragment in warning for fragment, warning in zip(expected, result.warnings, strict=True))
     assert diagnostic_marker not in str(result.warnings)
     assert diagnostic_marker not in transcript_path(session.session_id, tmp_path).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("native_id", [None, "fixture-native"])
-async def test_agy_protected_adapter_refuses_before_command_resolution_or_prompt_logging(
-    tmp_path, monkeypatch, native_id
-):
+@pytest.mark.parametrize(
+    ("extra_args", "issue"),
+    [
+        (["--mode=auto"], "--mode conflicts"),
+        (["--mode", "plan"], "--mode conflicts"),
+        (["--sandbox=false"], "--sandbox conflicts"),
+        (["--dangerously-skip-permissions"], "conflicts with --dangerously"),
+        (["--settings", '{"toolPermission":"strict"}'], "conflicts with toolPermission"),
+        (["--settings", '{"enableTerminalSandbox":false}'], "disables the requested terminal sandbox"),
+        (["--settings", '{"agentMode":"auto"}'], "conflicts with agentMode"),
+        (["--settings", "{}", "--settings={}"], "single --settings"),
+        (["--settings", '{"permissions":{"deny":[],"deny":["command(*)"]}}'], "unique keys"),
+        (["--project", "fixture-other-project"], "select the local project"),
+        (["--remote-agent"], "select the local project"),
+    ],
+)
+def test_agy_shell_rejects_conflicting_settings_and_native_flags(tmp_path, monkeypatch, extra_args, issue):
     adapter = _agy_adapter(tmp_path, monkeypatch)
     adapter.agent.agy_mode = "accept-edits"
-    adapter.agent.agy_require_sandbox = True
-    adapter.agent.agy_sandbox = True
+    adapter.agent.agy_shell_sandbox = True
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["agy", *extra_args])
+    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path))
+    task = Task(
+        task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
+    )
+    with pytest.raises(AgyShellConfigError, match=issue):
+        adapter._build_cmd(session, task)
+
+
+@pytest.mark.parametrize("native_id", [None, "fixture-native"])
+async def test_agy_shell_preserves_strict_profile_approval_before_prompt_logging(tmp_path, monkeypatch, native_id):
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.agent.agy_mode = "accept-edits"
+    adapter.agent.agy_shell_sandbox = True
+    profile = tmp_path / "profile"
+    settings = profile / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    original = '{"toolPermission":"strict","permissions":{"deny":["command(*)"]}}'
+    settings.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(
+        "agent_bridge.adapters.antigravity.build_worker_env",
+        lambda *args, **kwargs: {"HOME": str(profile), "USERPROFILE": str(profile)},
+    )
 
     def forbidden(*args, **kwargs):
-        pytest.fail("protected adapter tried to resolve or launch the worker")
+        pytest.fail("AGY tried to start despite the profile's strict approval policy")
 
-    monkeypatch.setattr(adapter, "_build_cmd", forbidden)
     monkeypatch.setattr("agent_bridge.adapters.antigravity.asyncio.create_subprocess_exec", forbidden)
-    session = Session(session_id="sess_protected", agent="antigravity", cwd=str(tmp_path), native_session_id=native_id)
+    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path), native_session_id=native_id)
     task = Task(
-        task_id="task_protected", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
+        task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
     )
-    with pytest.raises(AgyProtectionError) as rejected:
+    with pytest.raises(AgyShellConfigError, match="strict approval") as rejected:
         await adapter.run_turn(session, task)
-    assert rejected.value.failure.kind == "agy_protection_unsupported"
+    assert rejected.value.failure.kind == "agy_shell_sandbox_conflict"
     assert rejected.value.failure.prompt_may_have_been_sent is False
     assert session.native_session_id == native_id
+    assert settings.read_text(encoding="utf-8") == original
     assert not transcript_path(session.session_id, tmp_path).exists()
 
 
-def test_agy_protection_config_rejects_a_malformed_boolean(tmp_path):
+@pytest.mark.parametrize("field, value", [("agy_shell_sandbox", '"false"'), ("agy_require_sandbox", "true")])
+def test_agy_shell_config_rejects_malformed_or_retired_opt_in(tmp_path, field, value):
     (tmp_path / "agents.toml").write_text(
-        '[agents.antigravity]\nagy_require_sandbox = "false"\n',
+        f"[agents.antigravity]\n{field} = {value}\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValidationError, match="agy_require_sandbox"):
+    with pytest.raises(ValidationError, match=field):
         load_config(tmp_path)
+
+
+@pytest.mark.parametrize("setting_source", ["default", "inline", "file"])
+def test_agy_shell_builds_matching_fresh_and_resume_argv_and_preserves_settings(tmp_path, monkeypatch, setting_source):
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.agent.agy_mode = "accept-edits"
+    adapter.agent.agy_shell_sandbox = True
+    rules = {"deny": ["command(git push)"], "ask": ["command(git fetch)"], "allow": ["write_file(/fixture-cache)"]}
+    custom = {"permissions": rules, "showThinking": True}
+    expected = {"toolPermission": "proceed-in-sandbox"}
+    settings_file = tmp_path / "agy-settings.json"
+    extra = []
+    if setting_source == "inline":
+        extra = ["--settings=" + json.dumps(custom), "--sandbox", "--mode=accept-edits"]
+        expected.update(custom)
+    elif setting_source == "file":
+        expected.update(custom)
+        settings_file.write_text(json.dumps(expected, indent=2), encoding="utf-8")
+        extra = ["--settings", settings_file.name]
+        original = settings_file.read_bytes()
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["agy", *extra])
+    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path))
+    task = Task(
+        task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
+    )
+    first = adapter._build_cmd(session, task)
+    assert "--new-project" in first and "--conversation" not in first
+    session.native_session_id = "fixture-native"
+    resumed = adapter._build_cmd(session, task)
+    assert resumed[resumed.index("--conversation") + 1] == "fixture-native"
+    assert "--new-project" not in resumed and "--project" not in resumed
+    for argv in (first, resumed):
+        assert argv.count("--settings") == argv.count("--sandbox") == argv.count("--mode") == 1
+        assert argv.index("--sandbox") < argv.index("-p")
+        assert argv[argv.index("--mode") + 1] == "accept-edits"
+        assert argv[argv.index("--add-dir") + 1] == str(tmp_path)
+        assert "--dangerously-skip-permissions" not in argv
+        setting = argv[argv.index("--settings") + 1]
+        if setting_source == "file":
+            assert setting == settings_file.name and settings_file.read_bytes() == original
+        else:
+            assert json.loads(setting) == expected
+    if setting_source == "file":
+        settings_file.write_text(json.dumps(custom), encoding="utf-8")
+        with pytest.raises(AgyShellConfigError, match="in the supplied AGY --settings file"):
+            adapter._build_cmd(session, task)
+        assert json.loads(settings_file.read_text(encoding="utf-8")) == custom
+
+
+@pytest.mark.parametrize("permission_mode", ["proceed-in-sandbox", "request-review"])
+async def test_agy_managed_shell_observes_reported_approval_without_claiming_isolation(
+    tmp_path, monkeypatch, permission_mode
+):
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.agent.agy_mode = "accept-edits"
+    adapter.agent.agy_shell_sandbox = True
+    script = tmp_path / "shell.py"
+    script.write_text(
+        "import json, sys\n"
+        "settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])\n"
+        "assert settings['toolPermission'] == 'proceed-in-sandbox'\n"
+        "sys.stdin.readline()\n"
+        f"print(json.dumps({{'event':'init','init':{{'permission_mode':{permission_mode!r}}}}}))\n"
+        "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'fixture complete'}}))\n",
+        encoding="utf-8",
+    )
+    original = '{"permissions":{"deny":["command(secret-fixture-label)"]}}'
+    monkeypatch.setattr(
+        "agent_bridge.adapters.antigravity.resolve_command",
+        lambda *a: [sys.executable, str(script), "--settings", original],
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path))
+    task = Task(
+        task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
+    )
+    result = await adapter.run_turn(session, task)
+    assert result.error is None and result.stop_reason == "end_turn"
+    assert result.agy_shell_sandbox.state == "requested"
+    assert result.agy_shell_sandbox.actual == "unknown"
+    assert result.agy_shell_sandbox.requested_tool_permission == "proceed-in-sandbox"
+    assert result.agy_shell_sandbox.notices == (
+        [] if permission_mode == "proceed-in-sandbox" else ["permission_mode_changed"]
+    )
+    assert "secret-fixture-label" not in transcript_path(session.session_id, tmp_path).read_text(encoding="utf-8")
 
 
 def test_agy_build_cmd_distinguishes_xhigh_max_off_and_none(tmp_path, monkeypatch):

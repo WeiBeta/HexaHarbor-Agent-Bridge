@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -131,6 +131,16 @@ class TaskFailure(BaseModel):
     stderr_summary: str | None = None
 
 
+class AgyShellSandboxStatus(BaseModel):
+    """Bridge's Shell request and CLI observations, without a claim of OS isolation."""
+
+    state: Literal["off", "requested", "configuration_conflict"]
+    actual: Literal["unknown", "reported_unavailable"] | None = None
+    requested_tool_permission: Literal["proceed-in-sandbox"] | None = None
+    notices: list[str] = Field(default_factory=list)
+    detail: str | None = None
+
+
 class Task(BaseModel):
     task_id: str
     session_id: str
@@ -142,6 +152,7 @@ class Task(BaseModel):
     observed_model: str | None = None
     observed_effort: str | None = None
     observed_permission_mode: str | None = None
+    agy_shell_sandbox: AgyShellSandboxStatus | None = None
     status: TaskStatus = TaskStatus.queued
     stop_reason: str | None = None
     result_text: str = ""
@@ -184,3 +195,4 @@ class TurnResult(BaseModel):
     observed_model: str | None = None
     observed_effort: str | None = None
     observed_permission_mode: str | None = None
+    agy_shell_sandbox: AgyShellSandboxStatus | None = None

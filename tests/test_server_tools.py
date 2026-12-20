@@ -55,26 +55,17 @@ def test_error_exposes_exception_type():
 
 
 @pytest.mark.parametrize(
-    ("overlay", "expected_kind"),
+    ("overlay", "detail"),
     [
-        ('agy_mode = "accept-edits"\nagy_sandbox = true\n', "agy_protection_unsupported"),
-        ("", "agy_protection_conflict"),
-        ('agy_mode = "accept-edits"\nskip_permissions = true\n', "agy_protection_conflict"),
-        ('agy_mode = "accept-edits"\ncommand = ["fixture", "--mode=auto"]\n', "agy_protection_conflict"),
-        ('agy_mode = "accept-edits"\ncommand = ["fixture", "--mode", "auto"]\n', "agy_protection_conflict"),
-        (
-            'agy_mode = "accept-edits"\nfallback_commands = [["fixture", "--dangerously-skip-permissions"]]\n',
-            "agy_protection_conflict",
-        ),
+        ("", 'agy_mode = "accept-edits"'),
+        ('agy_mode = "accept-edits"\nskip_permissions = true\n', "skip_permissions = false"),
     ],
 )
-async def test_agy_protection_rejection_is_visible_at_both_mcp_entry_points(
-    bridge_home, monkeypatch, overlay, expected_kind
-):
+async def test_agy_shell_conflicts_are_visible_at_both_mcp_entry_points(bridge_home, monkeypatch, overlay, detail):
     bridge_home.mkdir()
     (bridge_home / "agents.toml").write_text(
         '[server]\nenabled_agents = ["antigravity"]\n[quota]\nenabled = false\n'
-        "[agents.antigravity]\nagy_require_sandbox = true\n" + overlay,
+        "[agents.antigravity]\nagy_shell_sandbox = true\n" + overlay,
         encoding="utf-8",
     )
 
@@ -90,11 +81,10 @@ async def test_agy_protection_rejection_is_visible_at_both_mcp_entry_points(
     ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(lifespan_context=registry))
     rows = {row["agent"]: row for row in await registry.list_agents()}
     assert rows["antigravity"]["available"] is True
-    status = rows["antigravity"]["agy_protection"]
-    assert status["required"] is True
-    assert status["sandbox_flag_configured"] == ("agy_sandbox = true" in overlay)
-    assert status["status"] == "blocked" and status["code"] == expected_kind
-    assert "agy_protection" not in rows["fake"]
+    status = rows["antigravity"]["agy_shell_sandbox"]
+    assert status["state"] == "configuration_conflict"
+    assert detail in status["detail"]
+    assert "agy_shell_sandbox" not in rows["fake"]
     for entry in (dispatch_task, dispatch_ticket):
         result = await entry(
             ctx,
@@ -105,9 +95,10 @@ async def test_agy_protection_rejection_is_visible_at_both_mcp_entry_points(
             request_id=str(uuid.uuid4()),
         )
         assert result["ok"] is False and "task_id" not in result
+        assert detail in result["error"]
         assert result["failure"] == {
-            "operation": "agy_protection_admission",
-            "kind": expected_kind,
+            "operation": "agy_shell_sandbox_admission",
+            "kind": "agy_shell_sandbox_conflict",
             "prompt_may_have_been_sent": False,
             "exit_code": None,
             "stderr_summary": None,
@@ -306,8 +297,8 @@ async def test_enabled_agents_filters_list_and_blocks_disabled_dispatch(bridge_h
         rows = {row["agent"]: row for row in await registry.list_agents()}
         names = list(rows)
         assert "antigravity" in names
-        assert rows["antigravity"]["agy_protection"]["status"] == "not_required"
-        assert rows["antigravity"]["agy_protection"]["required"] is False
+        assert rows["antigravity"]["agy_shell_sandbox"]["state"] == "off"
+        assert rows["antigravity"]["agy_shell_sandbox"]["actual"] is None
         assert "codex" in names
         assert "grok" not in names
         assert set(probed) == {"antigravity", "codex", "fake"}

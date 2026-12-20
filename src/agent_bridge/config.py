@@ -277,11 +277,23 @@ class AgentConfig(BaseModel):
     # empty-project slot rotation.
     agy_mode: str | None = "auto"
     agy_sandbox: bool = False
-    # Require a verifiable boundary before dispatch, independently of the CLI
-    # sandbox request above.
-    agy_require_sandbox: StrictBool = False
+    # Apply Bridge's non-auto Shell approval policy as well as the sandbox request.
+    agy_shell_sandbox: StrictBool = False
     skip_permissions: bool = False
     agy_slots: AgySlotConfig = Field(default_factory=AgySlotConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_agy_protection(cls, data: Any) -> Any:
+        if (
+            isinstance(data, dict)
+            and data.get("protocol") == "agy"
+            and data.get("agy_require_sandbox", False) is not False
+        ):
+            raise ValueError(
+                "agy_require_sandbox was removed. Remove this setting before starting Antigravity workers."
+            )
+        return data
 
 
 class EnvConfig(BaseModel):
