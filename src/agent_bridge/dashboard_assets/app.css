@@ -1021,6 +1021,11 @@ input[type="checkbox"] {
   gap: 10px;
 }
 
+.drawer-head > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .drawer-title {
   font-weight: 600;
   font-size: 15px;
@@ -1072,6 +1077,62 @@ input[type="checkbox"] {
 
 .cost-term {
   white-space: nowrap;
+}
+
+.sandbox-status-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  padding: 2px 8px;
+  max-width: 100%;
+}
+
+.sandbox-status-desc {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sandbox-notice-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sandbox-notice-item {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sandbox-notice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 6px;
+}
+
+.sandbox-notice-code {
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.sandbox-detail-val {
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sandbox-boundary-note {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .json-pre {
@@ -1820,5 +1881,24 @@ input[type="checkbox"] {
   .modal-body,
   .modal-foot {
     padding: 12px;
+  }
+
+  .drawer-head {
+    padding: 12px 14px;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .drawer-body {
+    padding: 12px 14px 24px;
+  }
+
+  .drawer .kv-grid {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .drawer .kv-k:not(:first-child) {
+    margin-top: 6px;
   }
 }

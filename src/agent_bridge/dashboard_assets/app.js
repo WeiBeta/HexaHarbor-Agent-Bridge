@@ -1204,6 +1204,182 @@
     $("detail-drawer").classList.add("hidden");
   }
 
+  function agyShellNoticeText(code) {
+    switch (code) {
+      case "sandbox_unavailable":
+        return t("drawer.sandboxNoticeSandboxUnavailable");
+      case "auto_mode_unavailable":
+        return t("drawer.sandboxNoticeAutoModeUnavailable");
+      case "permission_mode_changed":
+        return t("drawer.sandboxNoticePermissionModeChanged");
+      case "tool_denied":
+        return t("drawer.sandboxNoticeToolDenied");
+      case "missing_init":
+        return t("drawer.sandboxNoticeMissingInit");
+      case "cwd_mismatch":
+        return t("drawer.sandboxNoticeCwdMismatch");
+      case "tool_failed":
+        return t("drawer.sandboxNoticeToolFailed");
+      default:
+        return t("drawer.sandboxNoticeUnknown", { code });
+    }
+  }
+
+  function renderAgyShellSandboxSection(r) {
+    const rawSandbox = r.agy_shell_sandbox;
+    const hasSandboxField = rawSandbox !== undefined && rawSandbox !== null;
+    const isAgyAgent = String(r.agent || "").trim().toLowerCase() === "antigravity";
+    if (!hasSandboxField && !isAgyAgent) return "";
+
+    const observedPerm =
+      typeof r.observed_permission_mode === "string" && r.observed_permission_mode.trim()
+        ? r.observed_permission_mode.trim()
+        : null;
+
+    if (!hasSandboxField) {
+      return `
+      <div class="detail-sec sandbox-sec" data-agy-shell-sandbox="missing">
+        <h4>${esc(t("drawer.secAgyShellSandbox"))}</h4>
+        <div class="kv-grid">
+          <div class="kv-k">${esc(t("drawer.sandboxStatusLabel"))}</div>
+          <div class="kv-v">
+            <span class="badge sandbox-status-badge">${esc(t("drawer.sandboxStateNotRecorded"))}</span>
+            <div class="sandbox-status-desc muted">${esc(t("drawer.sandboxDescNotRecorded"))}</div>
+          </div>
+          ${
+            observedPerm
+              ? `<div class="kv-k">${esc(t("drawer.sandboxObservedPermission"))}</div><div class="kv-v mono">${esc(observedPerm)}</div>`
+              : ""
+          }
+        </div>
+        <div class="sandbox-boundary-note muted">${esc(t("drawer.sandboxBoundaryNote"))}</div>
+      </div>`;
+    }
+
+    const isObj = typeof rawSandbox === "object" && !Array.isArray(rawSandbox);
+    const sb = isObj ? rawSandbox : {};
+    const rawState = typeof sb.state === "string" ? sb.state.trim() : "";
+    const hasActual = sb.actual !== undefined && sb.actual !== null && String(sb.actual).trim() !== "";
+    const rawActual = hasActual ? String(sb.actual).trim() : "";
+    const requestedPerm =
+      sb.requested_tool_permission !== undefined &&
+      sb.requested_tool_permission !== null &&
+      String(sb.requested_tool_permission).trim() !== ""
+        ? String(sb.requested_tool_permission).trim()
+        : null;
+    const rawNotices = Array.isArray(sb.notices) ? sb.notices : [];
+    const notices = [];
+    const seenNotices = new Set();
+    for (const entry of rawNotices) {
+      const code = entry === undefined || entry === null ? "" : String(entry).trim();
+      if (!code || seenNotices.has(code)) continue;
+      seenNotices.add(code);
+      notices.push(code);
+    }
+    const detailText =
+      sb.detail !== undefined && sb.detail !== null && String(sb.detail).trim() !== ""
+        ? typeof sb.detail === "string"
+          ? sb.detail.trim()
+          : JSON.stringify(sb.detail)
+        : null;
+
+    let badgeCls = "badge";
+    let badgeText = "";
+    let statusDesc = "";
+    let stateAttr = "unknown";
+    let actualAttr = rawActual || "none";
+
+    if (!isObj || !rawState) {
+      badgeCls = "badge badge-warn";
+      badgeText = t("drawer.sandboxStateInvalid");
+      statusDesc = t("drawer.sandboxDescUnknownState");
+      stateAttr = "invalid";
+    } else if (rawState === "requested") {
+      stateAttr = "requested";
+      if (!rawActual || rawActual === "unknown") {
+        actualAttr = "unknown";
+        badgeCls = notices.length > 0 ? "badge badge-warn" : "badge badge-accent";
+        badgeText = t("drawer.sandboxStateRequestedUnverified");
+        statusDesc = requestedPerm
+          ? t("drawer.sandboxDescRequestedWithPerm", { permission: requestedPerm })
+          : t("drawer.sandboxDescRequestedFlagOnly");
+      } else if (rawActual === "reported_unavailable") {
+        actualAttr = "reported_unavailable";
+        badgeCls = "badge badge-warn";
+        badgeText = t("drawer.sandboxStateReportedUnavailable");
+        statusDesc = t("drawer.sandboxDescReportedUnavailable");
+      } else {
+        actualAttr = "unknown_value";
+        badgeCls = "badge badge-warn";
+        badgeText = t("drawer.sandboxStateRequestedUnknownActual", { actual: rawActual });
+        statusDesc = t("drawer.sandboxDescUnknownActual");
+      }
+    } else if (rawState === "off") {
+      stateAttr = "off";
+      badgeCls = notices.length > 0 ? "badge badge-warn" : "badge";
+      badgeText = t("drawer.sandboxStateOff");
+      statusDesc = t("drawer.sandboxDescOff");
+    } else if (rawState === "configuration_conflict") {
+      stateAttr = "configuration_conflict";
+      badgeCls = "badge badge-danger";
+      badgeText = t("drawer.sandboxStateConflict");
+      statusDesc = t("drawer.sandboxDescConflict");
+    } else {
+      stateAttr = "unknown";
+      badgeCls = "badge badge-warn";
+      badgeText = t("drawer.sandboxStateUnknownValue", { state: rawState });
+      statusDesc = t("drawer.sandboxDescUnknownState");
+    }
+
+    const rows = [
+      `<div class="kv-k">${esc(t("drawer.sandboxStatusLabel"))}</div>
+       <div class="kv-v">
+         <span class="${badgeCls} sandbox-status-badge">${esc(badgeText)}</span>
+         <div class="sandbox-status-desc muted">${esc(statusDesc)}</div>
+       </div>`,
+    ];
+
+    if (requestedPerm) {
+      rows.push(
+        `<div class="kv-k">${esc(t("drawer.sandboxRequestedPermission"))}</div><div class="kv-v mono">${esc(requestedPerm)}</div>`
+      );
+    }
+
+    if (observedPerm || rawState === "requested") {
+      rows.push(
+        `<div class="kv-k">${esc(t("drawer.sandboxObservedPermission"))}</div><div class="kv-v${observedPerm ? " mono" : " muted"}">${esc(observedPerm || t("common.unreported"))}</div>`
+      );
+    }
+
+    if (notices.length > 0) {
+      const itemsHtml = notices
+        .map(
+          (code) =>
+            `<li class="sandbox-notice-item" data-sandbox-notice="${esc(code)}"><div class="sandbox-notice-row"><span class="sandbox-notice-text">${esc(agyShellNoticeText(code))}</span><span class="badge mono sandbox-notice-code">${esc(code)}</span></div></li>`
+        )
+        .join("");
+      rows.push(
+        `<div class="kv-k">${esc(t("drawer.sandboxNoticesLabel"))}</div><div class="kv-v"><ul class="sandbox-notice-list">${itemsHtml}</ul></div>`
+      );
+    }
+
+    if (detailText) {
+      const detailCls = rawState === "configuration_conflict" ? "kv-v mono danger-text sandbox-detail-val" : "kv-v mono sandbox-detail-val";
+      rows.push(
+        `<div class="kv-k">${esc(t("drawer.sandboxDetailLabel"))}</div><div class="${detailCls}">${esc(detailText)}</div>`
+      );
+    }
+
+    return `
+      <div class="detail-sec sandbox-sec" data-agy-shell-sandbox="${esc(stateAttr)}" data-agy-shell-actual="${esc(actualAttr)}">
+        <h4>${esc(t("drawer.secAgyShellSandbox"))}</h4>
+        <div class="kv-grid">
+          ${rows.join("\n          ")}
+        </div>
+        <div class="sandbox-boundary-note muted">${esc(t("drawer.sandboxBoundaryNote"))}</div>
+      </div>`;
+  }
+
   function renderDrawer(r) {
     $("drawer-task-id").textContent = r.task_id;
     const tok = r.tokens;
@@ -1257,6 +1433,8 @@
           </div>`
         : "";
 
+    const sandboxHtml = renderAgyShellSandboxSection(r);
+
     $("drawer-body").innerHTML = `
       <div class="detail-sec">
         <h4>${esc(t("drawer.secBasic"))}</h4>
@@ -1272,6 +1450,8 @@
           <div class="kv-k">${esc(t("drawer.filesChanged"))}</div><div class="kv-v mono">${fmtInt(r.files_changed_total)}${r.files_outside_cwd_total > 0 ? esc(t("drawer.outsideCwd", { count: r.files_outside_cwd_total })) : ""}</div>
         </div>
       </div>
+
+      ${sandboxHtml}
 
       <div class="detail-sec">
         <h4>${esc(t("drawer.secPerf"))}</h4>
