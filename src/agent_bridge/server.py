@@ -7,6 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import ToolAnnotations
 
+from agent_bridge.adapters.antigravity import AgyProtectionError
 from agent_bridge.logging_setup import setup_logging
 from agent_bridge.models import DEFAULT_WAIT_SEC
 from agent_bridge.paths import ensure_home
@@ -69,7 +70,10 @@ def _registry(ctx: Context) -> Registry:
 
 
 def _error(exc: Exception) -> dict[str, Any]:
-    return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "error_type": type(exc).__name__}
+    result: dict[str, Any] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "error_type": type(exc).__name__}
+    if isinstance(exc, AgyProtectionError):
+        result["failure"] = exc.failure.model_dump(mode="json")
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY)

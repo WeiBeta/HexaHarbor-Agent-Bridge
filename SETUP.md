@@ -28,6 +28,41 @@ Terminal receipts are written atomically to `$AGENT_BRIDGE_HOME/receipts/<task_i
 
 For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags; they do not impose a filesystem boundary. The worker's own settings can still allow automatic execution. Inspect `observed_permission_mode` when reported; a missing value means unknown. The task `cwd` and changed-file tracking are not a sandbox. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers; an empty list exposes all configured workers.
 
+### Require verified protection for Antigravity turns
+
+Set `agy_require_sandbox = true` under `[agents.antigravity]` and restart
+Bridge to require protection before an Antigravity turn can start. The default
+is `false`, which preserves the ordinary worker route. A running Bridge reads
+this option at startup. When protection is required, `agy_mode = "auto"` and
+`skip_permissions = true` are conflicts, including equivalent arguments in
+configured worker commands.
+
+The supported headless CLI can currently request a terminal sandbox but can
+continue when it is unavailable. The startup event reports the working
+directory and permission mode but does not report active isolation or the
+effective write roots. Terminal isolation covers Shell commands. Built-in
+edits, MCP calls, and extensions have separate controls whose effective write
+limits Bridge cannot verify through this interface. See the
+[Antigravity terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli)
+and [headless stream](https://antigravity.google/docs/cli/headless/).
+
+With protection required, both new tasks and continuations are currently
+rejected before starting AGY or sending a prompt. The API reports
+`failure.operation = "agy_protection_admission"`, `failure.kind =
+"agy_protection_conflict"` for conflicting settings or
+`"agy_protection_unsupported"` for missing CLI guarantees, and
+`failure.prompt_may_have_been_sent = false`. No task or receipt is created on
+rejected admission. The submission does not switch to the ordinary route.
+
+`list_agents` exposes `agy_protection.status` (`not_required` or `blocked`),
+`required`, `sandbox_flag_configured`, and a problem `code` and `detail` when
+blocked. The flag field describes the Bridge configuration. The existing
+`available` field still describes whether the worker executable is available.
+Ordinary task results can carry warnings about a different reported cwd,
+missing init after a sandbox request, or reported tool failure and notices on
+stderr. A successful response or an empty warning list leaves actual
+isolation unverified.
+
 ### Antigravity empty-project slots
 
 Slot rotation is off by default. When enabled through `[agents.antigravity.agy_slots]`, the first turn selects today's configured project in `rotation_tz`. Each slot needs its own UUID and a registration with the matching document ID. Bridge accepts the explicit empty resource forms `{}` and `{"resources": []}`. Resuming a native conversation keeps its existing identity. An attempt that fails before obtaining a native ID selects the current slot again on retry. Before each AGY admission, a running Bridge checks agents.toml for changes to the slot settings. New conversations use the updated slot mapping. After a slot is reassigned or rotation is disabled, a previously bound conversation can resume by its stored native ID even if its former registration is gone. Its historical binding and the ownership and cleanup guards still apply.

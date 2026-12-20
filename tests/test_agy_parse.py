@@ -4,9 +4,11 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
+from pydantic import ValidationError
 
 from agent_bridge.adapters.antigravity import (
     AgyAdapter,
+    AgyProtectionError,
     _scoped_usage,
     collect_tool_paths,
     conversation_id_of,
@@ -20,8 +22,9 @@ from agent_bridge.adapters.antigravity import (
     result_text_of,
     text_delta_of,
 )
-from agent_bridge.config import AgentConfig
+from agent_bridge.config import AgentConfig, load_config
 from agent_bridge.models import Session, Task, agy_effort
+from agent_bridge.paths import transcript_path
 
 FAKE_AGY = Path(__file__).resolve().parent / "fake_agy.py"
 
@@ -493,6 +496,109 @@ async def test_run_turn_early_exit_reports_stderr(tmp_path, monkeypatch):
     assert result.error is not None
     assert "agy exit 3" in result.error
     assert "fake agy refused to start" in result.error
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("clean", []),
+        ("no_init", ["did not report init"]),
+        ("wrong_cwd", ["cwd different"]),
+        ("downgrade", ["sandbox unavailability", "auto mode was unavailable"]),
+        ("soft_denial", ["possible tool permission denial"]),
+        ("tool_failure", ["failed tool step"]),
+    ],
+)
+async def test_agy_reports_worker_diagnostics_without_equating_them_to_turn_failure(
+    tmp_path, monkeypatch, scenario, expected
+):
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.agent.agy_sandbox = True
+    reported_cwd = tmp_path / "other" if scenario == "wrong_cwd" else tmp_path
+    init = {"event": "init", "init": {"cwd": str(reported_cwd), "permission_mode": "request-review"}}
+    events = [] if scenario == "no_init" else [init]
+    diagnostic_marker = "synthetic-marker-must-not-appear-in-diagnostics"
+    if scenario == "tool_failure":
+        events.append(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "tool_info": {"name": "run_command", "error": {"message": f"Authorization: {diagnostic_marker}"}},
+                },
+            }
+        )
+    # Worker text must never be used as evidence of a downgrade or tool denial.
+    response = "fixture response mentions sandbox unavailable and command denied"
+    events.append({"event": "result", "result": {"status": "SUCCESS", "response": response}})
+    stderr = {
+        "downgrade": f"sandbox is unavailable\nauto mode is unavailable: {diagnostic_marker}",
+        "soft_denial": f"tool was soft-denied; see permissions.allow: {diagnostic_marker}",
+    }.get(scenario, "")
+    script = tmp_path / "emit.py"
+    script.write_text(
+        "import json, sys\n"
+        "assert '--sandbox' in sys.argv\n"
+        "sys.stdin.readline()\n"
+        f"print({stderr!r}, file=sys.stderr)\n"
+        f"for event in {events!r}: print(json.dumps(event))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "agent_bridge.adapters.antigravity.resolve_command", lambda *args: [sys.executable, str(script)]
+    )
+    session = Session(session_id="sess_diagnostics", agent="antigravity", cwd=str(tmp_path))
+    task = Task(
+        task_id="task_diagnostics",
+        session_id=session.session_id,
+        agent=session.agent,
+        message="fixture",
+        cwd=session.cwd,
+    )
+    result = await adapter.run_turn(session, task)
+
+    assert result.stop_reason == "end_turn" and not result.error
+    assert result.text == response
+    assert result.observed_permission_mode == (None if scenario == "no_init" else "request-review")
+    assert len(result.warnings) == len(expected)
+    assert all(fragment in warning for fragment, warning in zip(expected, result.warnings, strict=True))
+    assert diagnostic_marker not in str(result.warnings)
+    assert diagnostic_marker not in transcript_path(session.session_id, tmp_path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("native_id", [None, "fixture-native"])
+async def test_agy_protected_adapter_refuses_before_command_resolution_or_prompt_logging(
+    tmp_path, monkeypatch, native_id
+):
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.agent.agy_mode = "accept-edits"
+    adapter.agent.agy_require_sandbox = True
+    adapter.agent.agy_sandbox = True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("protected adapter tried to resolve or launch the worker")
+
+    monkeypatch.setattr(adapter, "_build_cmd", forbidden)
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.asyncio.create_subprocess_exec", forbidden)
+    session = Session(session_id="sess_protected", agent="antigravity", cwd=str(tmp_path), native_session_id=native_id)
+    task = Task(
+        task_id="task_protected", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
+    )
+    with pytest.raises(AgyProtectionError) as rejected:
+        await adapter.run_turn(session, task)
+    assert rejected.value.failure.kind == "agy_protection_unsupported"
+    assert rejected.value.failure.prompt_may_have_been_sent is False
+    assert session.native_session_id == native_id
+    assert not transcript_path(session.session_id, tmp_path).exists()
+
+
+def test_agy_protection_config_rejects_a_malformed_boolean(tmp_path):
+    (tmp_path / "agents.toml").write_text(
+        '[agents.antigravity]\nagy_require_sandbox = "false"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="agy_require_sandbox"):
+        load_config(tmp_path)
 
 
 def test_agy_build_cmd_distinguishes_xhigh_max_off_and_none(tmp_path, monkeypatch):

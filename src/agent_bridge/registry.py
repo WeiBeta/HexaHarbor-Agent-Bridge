@@ -19,7 +19,7 @@ import psutil
 
 from agent_bridge.adapters import build_adapter
 from agent_bridge.adapters.acp import AcpError
-from agent_bridge.adapters.antigravity import agy_projects_dir
+from agent_bridge.adapters.antigravity import AgyProtectionError, agy_projects_dir, agy_protection_error
 from agent_bridge.adapters.base import Adapter
 from agent_bridge.agy_slots import (
     SlotGuardError,
@@ -678,6 +678,15 @@ class Registry:
     async def list_agents(self, *, include_models: bool = False) -> list[dict]:
         async def describe(cfg: AgentConfig) -> dict:
             row = await probe_agent(cfg, self.config.env, include_models=include_models)
+            if cfg.protocol == "agy":
+                error = agy_protection_error(cfg)
+                row["agy_protection"] = {
+                    "required": cfg.agy_require_sandbox,
+                    "sandbox_flag_configured": cfg.agy_sandbox,
+                    "status": "blocked" if error else "not_required",
+                    "code": error.failure.kind if error else None,
+                    "detail": str(error) if error else None,
+                }
             row["quota"] = await self._quota_for(cfg, available=bool(row.get("available")))
             return row
 
@@ -892,6 +901,8 @@ class Registry:
         if self.config.server.enabled_agents and agent not in self._active_agents():
             enabled = ", ".join(sorted(self._active_agents())) or "(none)"
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
+        if protection_error := agy_protection_error(agent_cfg):
+            raise protection_error
         # 仅 agy 协议允许显式 xhigh, 避免扩大其他 harness 支持或静默降级
         allow_xhigh = agent_cfg.protocol == "agy"
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)
@@ -1105,7 +1116,7 @@ class Registry:
                 task.status = TaskStatus.cancelled
                 task.stop_reason = "cancelled"
         except Exception as exc:
-            if isinstance(exc, AcpError):
+            if isinstance(exc, (AcpError, AgyProtectionError)):
                 log.warning("task %s failed: %s; failure=%s", task_id, exc, exc.failure.model_dump())
             else:
                 log.exception("task %s failed", task_id)
@@ -1118,7 +1129,7 @@ class Registry:
                 else:
                     task.status = TaskStatus.failed
                     task.error = redact_diagnostic(str(exc))
-                    task.failure = exc.failure if isinstance(exc, AcpError) else None
+                    task.failure = exc.failure if isinstance(exc, (AcpError, AgyProtectionError)) else None
                     task.stop_reason = "error"
         finally:
             self._cancel_requested.discard(task_id)

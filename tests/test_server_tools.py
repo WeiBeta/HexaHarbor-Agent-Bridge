@@ -12,7 +12,7 @@ import pytest
 from agent_bridge.paths import receipt_path
 from agent_bridge.processes import reap_subprocess
 from agent_bridge.registry import Registry
-from agent_bridge.server import INSTRUCTIONS, _error, _registry, dispatch_ticket, list_sessions, mcp
+from agent_bridge.server import INSTRUCTIONS, _error, _registry, dispatch_task, dispatch_ticket, list_sessions, mcp
 
 
 def test_eleven_tools_registered():
@@ -52,6 +52,68 @@ def test_error_exposes_exception_type():
         "error": "ValueError: bad cwd",
         "error_type": "ValueError",
     }
+
+
+@pytest.mark.parametrize(
+    ("overlay", "expected_kind"),
+    [
+        ('agy_mode = "accept-edits"\nagy_sandbox = true\n', "agy_protection_unsupported"),
+        ("", "agy_protection_conflict"),
+        ('agy_mode = "accept-edits"\nskip_permissions = true\n', "agy_protection_conflict"),
+        ('agy_mode = "accept-edits"\ncommand = ["fixture", "--mode=auto"]\n', "agy_protection_conflict"),
+        ('agy_mode = "accept-edits"\ncommand = ["fixture", "--mode", "auto"]\n', "agy_protection_conflict"),
+        (
+            'agy_mode = "accept-edits"\nfallback_commands = [["fixture", "--dangerously-skip-permissions"]]\n',
+            "agy_protection_conflict",
+        ),
+    ],
+)
+async def test_agy_protection_rejection_is_visible_at_both_mcp_entry_points(
+    bridge_home, monkeypatch, overlay, expected_kind
+):
+    bridge_home.mkdir()
+    (bridge_home / "agents.toml").write_text(
+        '[server]\nenabled_agents = ["antigravity"]\n[quota]\nenabled = false\n'
+        "[agents.antigravity]\nagy_require_sandbox = true\n" + overlay,
+        encoding="utf-8",
+    )
+
+    async def fake_probe(cfg, env_config, *, include_models):
+        return {"agent": cfg.name, "available": True}
+
+    async def forbidden_admission(*args, **kwargs):
+        pytest.fail("protected task reached slot admission")
+
+    monkeypatch.setattr("agent_bridge.registry.probe_agent", fake_probe)
+    registry = Registry.create(bridge_home)
+    monkeypatch.setattr(registry, "_admit_agy_turn", forbidden_admission)
+    ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(lifespan_context=registry))
+    rows = {row["agent"]: row for row in await registry.list_agents()}
+    assert rows["antigravity"]["available"] is True
+    status = rows["antigravity"]["agy_protection"]
+    assert status["required"] is True
+    assert status["sandbox_flag_configured"] == ("agy_sandbox = true" in overlay)
+    assert status["status"] == "blocked" and status["code"] == expected_kind
+    assert "agy_protection" not in rows["fake"]
+    for entry in (dispatch_task, dispatch_ticket):
+        result = await entry(
+            ctx,
+            agent="antigravity",
+            message="fixture",
+            cwd=str(bridge_home),
+            user_requested=True,
+            request_id=str(uuid.uuid4()),
+        )
+        assert result["ok"] is False and "task_id" not in result
+        assert result["failure"] == {
+            "operation": "agy_protection_admission",
+            "kind": expected_kind,
+            "prompt_may_have_been_sent": False,
+            "exit_code": None,
+            "stderr_summary": None,
+        }
+    assert not registry.sessions and not registry.tasks and not registry._requests
+    assert not list(bridge_home.glob("receipts/*.json"))
 
 
 def test_registry_from_lifespan_context_touches_activity(bridge_home):
@@ -241,8 +303,11 @@ async def test_enabled_agents_filters_list_and_blocks_disabled_dispatch(bridge_h
     registry = Registry.create(bridge_home)
     await registry.start()
     try:
-        names = [row["agent"] for row in await registry.list_agents()]
+        rows = {row["agent"]: row for row in await registry.list_agents()}
+        names = list(rows)
         assert "antigravity" in names
+        assert rows["antigravity"]["agy_protection"]["status"] == "not_required"
+        assert rows["antigravity"]["agy_protection"]["required"] is False
         assert "codex" in names
         assert "grok" not in names
         assert set(probed) == {"antigravity", "codex", "fake"}

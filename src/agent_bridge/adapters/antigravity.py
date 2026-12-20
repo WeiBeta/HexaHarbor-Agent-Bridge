@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -17,7 +18,7 @@ from agent_bridge.adapters.base import STDIO_LIMIT, Adapter
 from agent_bridge.agy_slots import bound_slot, require_empty_project, select_active_slot
 from agent_bridge.config import AgentConfig
 from agent_bridge.diagnostics import redact_diagnostic
-from agent_bridge.models import Session, Task, TurnResult, agy_effort
+from agent_bridge.models import Session, Task, TaskFailure, TurnResult, agy_effort
 from agent_bridge.processes import (
     drop_pid,
     interrupt_then_reap,
@@ -40,6 +41,59 @@ _TOOL_SCHEMA_MARKERS = (
     "codecontent is a required parameter",
     "convert tool call for permissions",
 )
+
+
+class AgyProtectionError(RuntimeError):
+    def __init__(self, kind: str, detail: str) -> None:
+        super().__init__(detail)
+        self.failure = TaskFailure(
+            operation="agy_protection_admission",
+            kind=kind,
+            prompt_may_have_been_sent=False,
+        )
+
+
+def agy_protection_error(agent: AgentConfig) -> AgyProtectionError | None:
+    if agent.protocol != "agy" or not agent.agy_require_sandbox:
+        return None
+    for command in (agent.command, *agent.fallback_commands):
+        args = command[1:]
+        if (
+            any(arg.split("=", 1)[0] == "--dangerously-skip-permissions" for arg in args)
+            or "--mode=auto" in args
+            or ("--mode", "auto") in pairwise(args)
+        ):
+            return AgyProtectionError(
+                "agy_protection_conflict",
+                "Required AGY protection conflicts with auto mode or permission bypass in the worker command.",
+            )
+    if agent.skip_permissions or agent.agy_mode == "auto":
+        return AgyProtectionError(
+            "agy_protection_conflict",
+            "Required AGY protection conflicts with agy_mode=auto or skip_permissions=true.",
+        )
+    # Headless --sandbox is best effort, and init does not attest active
+    # sandboxing or the effective write roots. The terminal sandbox only
+    # covers shell tools. No CLI admission contract currently covers the
+    # native editor and MCP or extension write paths as well.
+    return AgyProtectionError(
+        "agy_protection_unsupported",
+        "Protected AGY turns require enforced workspace limits before the prompt and controls "
+        "for native editing, MCP, and extensions. The supported headless CLI contract "
+        "does not establish these guarantees.",
+    )
+
+
+def _agy_stderr_warnings(tail: str, *, sandbox_requested: bool) -> list[str]:
+    diagnostic = tail.casefold()
+    warnings = []
+    if sandbox_requested and ("sandbox unavailable" in diagnostic or "sandbox is unavailable" in diagnostic):
+        warnings.append("agy stderr indicated sandbox unavailability. The sandbox request is unverified")
+    if "auto unavailable" in diagnostic or "auto mode is unavailable" in diagnostic:
+        warnings.append("agy stderr indicated that auto mode was unavailable")
+    if "soft-denied" in diagnostic or "command denied" in diagnostic or "permissions.allow" in diagnostic:
+        warnings.append("agy stderr indicated a possible tool permission denial")
+    return warnings
 
 
 def _scoped_usage(usage: dict[str, Any], resumed: bool) -> dict[str, Any]:
@@ -395,6 +449,8 @@ class AgyAdapter(Adapter):
         ``usage.scope`` is ``conversation`` when this turn resumes an existing
         conversation (those counters cover every turn so far); otherwise ``turn``.
         """
+        if protection_error := agy_protection_error(self.agent):
+            raise protection_error
         cmd = self._build_cmd(session, task)
         env = self._enforce_spawn_env(
             build_worker_env(self.agent.env, config=self.env_config, worker_context=True, home=self.home)
@@ -428,6 +484,11 @@ class AgyAdapter(Adapter):
         text_parts: list[str] = []
         conversation_id = session.native_session_id
         observed_permission_mode: str | None = None
+        sandbox_requested = "--sandbox" in cmd
+        saw_init = False
+        reported_other_cwd = False
+        saw_tool_failure = False
+        expected_cwd = os.path.normcase(os.path.normpath(task.cwd or session.cwd))
         resumed = bool(session.native_session_id)
         usage: dict[str, Any] = {}
         files: set[str] = set()
@@ -470,14 +531,30 @@ class AgyAdapter(Adapter):
                 chunk = text_delta_of(obj)
                 event_type = "raw"
                 if event == "init":
-                    event_type = "raw"
+                    init = obj.get("init")
+                    if isinstance(init, dict):
+                        saw_init = True
+                        cwd = init.get("cwd")
+                        if isinstance(cwd, str) and cwd and os.path.normcase(os.path.normpath(cwd)) != expected_cwd:
+                            reported_other_cwd = True
                 elif step_type == "agent_response" or chunk:
                     event_type = "message_chunk"
                     if chunk:
                         text_parts.append(chunk)
-                elif step_type in {"tool"} or event in {"tool", "tool_call"}:
+                elif step_type == "tool" or event in {"tool", "tool_call"}:
                     event_type = "tool_call"
                     collect_tool_paths(obj, files)
+                    info = (step or obj).get("tool_info")
+                    if isinstance(info, dict) and info.get("error"):
+                        saw_tool_failure = True
+                        tool_error = info["error"]
+                        if isinstance(tool_error, dict):
+                            info["error"] = {
+                                key: redact_diagnostic(value) if isinstance(value, str) else value
+                                for key, value in tool_error.items()
+                            }
+                        elif isinstance(tool_error, str):
+                            info["error"] = redact_diagnostic(tool_error)
                 elif step_type == "checkpoint" or event in {"thought", "reasoning"}:
                     event_type = "thought_chunk"
                 append_event(
@@ -508,7 +585,13 @@ class AgyAdapter(Adapter):
                     native_session_id=conversation_id,
                     observed_permission_mode=observed_permission_mode,
                 )
-            exit_warnings: list[str] = []
+            exit_warnings = _agy_stderr_warnings(stderr_tail, sandbox_requested=sandbox_requested)
+            if not saw_init and sandbox_requested:
+                exit_warnings.append("agy did not report init. The sandbox request is unverified")
+            if reported_other_cwd:
+                exit_warnings.append("agy init reported a cwd different from the requested task directory")
+            if saw_tool_failure:
+                exit_warnings.append("agy reported at least one failed tool step")
             if proc.returncode not in (0, None):
                 exit_warnings.append(f"agy exited with code {proc.returncode}")
             if last_result is not None:
@@ -523,7 +606,11 @@ class AgyAdapter(Adapter):
                         append_event(
                             session.session_id,
                             "warning",
-                            {"error": err, "code": proc.returncode, "treated_as": "recovered_tool_schema"},
+                            {
+                                "error": redact_diagnostic(err),
+                                "code": proc.returncode,
+                                "treated_as": "recovered_tool_schema",
+                            },
                             self.home,
                         )
                         append_event(session.session_id, "turn_end", {"stop_reason": "end_turn"}, self.home)
@@ -549,6 +636,7 @@ class AgyAdapter(Adapter):
                         error=err,
                         usage=_scoped_usage(usage, resumed),
                         native_session_id=cid,
+                        warnings=exit_warnings,
                         observed_permission_mode=observed_permission_mode,
                     )
                 append_event(session.session_id, "turn_end", {"stop_reason": "end_turn"}, self.home)
@@ -570,6 +658,7 @@ class AgyAdapter(Adapter):
                     text="",
                     stop_reason="error",
                     error=error,
+                    warnings=exit_warnings,
                     observed_permission_mode=observed_permission_mode,
                 )
             session.native_session_id = conversation_id

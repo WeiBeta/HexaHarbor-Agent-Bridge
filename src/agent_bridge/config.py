@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from agent_bridge.paths import bridge_home, bundled_agents_toml
 from agent_bridge.persist import atomic_write_text
@@ -277,6 +277,9 @@ class AgentConfig(BaseModel):
     # empty-project slot rotation.
     agy_mode: str | None = "auto"
     agy_sandbox: bool = False
+    # Require a verifiable boundary before dispatch, independently of the CLI
+    # sandbox request above.
+    agy_require_sandbox: StrictBool = False
     skip_permissions: bool = False
     agy_slots: AgySlotConfig = Field(default_factory=AgySlotConfig)
 

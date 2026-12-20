@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from agent_bridge import agy_slot_worker, agy_slots
-from agent_bridge.adapters.antigravity import AgyAdapter, agy_projects_dir
+from agent_bridge.adapters.antigravity import AgyAdapter, AgyProtectionError, agy_projects_dir
 from agent_bridge.agy_quarantine import prune_quarantine, quarantine_stats
 from agent_bridge.agy_slot_recovery import inspect_or_reconcile
 from agent_bridge.agy_slot_worker import parse_rfc3339, run_cleanup_request, validate_loopback_address
@@ -2390,7 +2390,9 @@ async def bound_native_turn(enabled_home, monkeypatch):
     reg = Registry(home, load_config(home), runtime_context="coordinator")
     await reg.start()
     try:
-        first = await reg.dispatch_task("antigravity", "first", str(home), user_requested=True)
+        first = await reg.dispatch_task(
+            "antigravity", "first", str(home), user_requested=True, request_id=str(uuid.uuid4())
+        )
         await reg.wait_task(first["task_id"], timeout_sec=5)
         assert reg.tasks[first["task_id"]].status == TaskStatus.completed
         (argv,) = commands
@@ -2398,6 +2400,46 @@ async def bound_native_turn(enabled_home, monkeypatch):
     finally:
         await reg.stop()
     return home, first, commands
+
+
+async def test_protected_admission_after_restart_preserves_existing_slot_binding_and_receipt(bound_native_turn):
+    from agent_bridge.registry import Registry
+
+    home, first, commands = bound_native_turn
+    config = home / "agents.toml"
+    config.write_text(
+        '[agents.antigravity]\nagy_require_sandbox = true\nagy_mode = "accept-edits"\n'
+        + config.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    registration = agy_projects_dir() / f"{SLOT_A.project_id}.json"
+    registration.unlink()
+    reg = Registry(home, load_config(home), runtime_context="coordinator")
+    await reg.start()
+    try:
+        session = reg.sessions[first["session_id"]]
+        saved = session.model_dump()
+        owner = agy_slots._owner_path(SLOT_A)
+        owner_before = owner.read_bytes()
+        first_receipt = home / "receipts" / f"{first['task_id']}.json"
+        receipt_before = first_receipt.read_bytes()
+        with pytest.raises(AgyProtectionError) as resumed:
+            await reg.dispatch_task(
+                "antigravity", "protected continuation", str(home), session_id=session.session_id, user_requested=True
+            )
+        with pytest.raises(AgyProtectionError) as replayed:
+            await reg.dispatch_task(
+                "antigravity", "first", str(home), user_requested=True, request_id=first["request_id"]
+            )
+        assert resumed.value.failure.kind == replayed.value.failure.kind == "agy_protection_unsupported"
+        assert len(commands) == 1
+        assert list(reg.tasks) == [first["task_id"]]
+        assert session.model_dump() == saved
+        assert session.native_session_id == "fixture-original-conversation"
+        assert owner.read_bytes() == owner_before and first_receipt.read_bytes() == receipt_before
+        assert not registration.exists()
+    finally:
+        await reg.stop()
 
 
 @pytest.mark.parametrize("remove_section", [False, True])
