@@ -13,6 +13,7 @@ import pytest
 
 from agent_bridge.billing_store import append_receipt_record
 from agent_bridge.dashboard_server import DashboardHTTPServer, create_dashboard_server
+from agent_bridge.paths import usage_ledger_path
 
 
 def _request(
@@ -223,6 +224,87 @@ def test_dashboard_end_to_end_and_security_guards(tmp_path: Path):
         st, cleared = _json_req(port, "POST", "/api/storage/clear", csrf=csrf, payload={"confirm": "CLEAR"})
         assert st == 200 and cleared["result"]["cleared_records"] == 2
         assert cleared["storage"]["record_count"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_dashboard_keeps_metering_when_saved_agy_shell_status_is_unknown(tmp_path: Path):
+    known_status = {"state": "requested", "actual": "unknown", "requested_tool_permission": "proceed-in-sandbox"}
+    base = {
+        "session_id": "sess_fixture",
+        "agent": "antigravity",
+        "status": "completed",
+        "finished_at": "2026-12-20T02:00:00+00:00",
+        "usage": {"input_tokens": 11, "output_tokens": 3, "total_tokens": 14, "scope": "turn"},
+    }
+    known = append_receipt_record(tmp_path, {**base, "task_id": "known", "agy_shell_sandbox": known_status})
+    assert known is not None
+    future_receipt = append_receipt_record(
+        tmp_path,
+        {**base, "task_id": "future_receipt", "agy_shell_sandbox": {"state": "verified", "actual": "verified"}},
+    )
+    assert future_receipt is not None and future_receipt.agy_shell_sandbox is not None
+    assert future_receipt.agy_shell_sandbox.state == "unknown"
+    partial_receipt = append_receipt_record(
+        tmp_path, {**base, "task_id": "partial_receipt", "agy_shell_sandbox": {"actual": "unknown"}}
+    )
+    assert partial_receipt is not None and partial_receipt.agy_shell_sandbox is not None
+    assert partial_receipt.agy_shell_sandbox.state == "unknown"
+
+    persisted = known.model_dump(mode="json")
+    legacy = {**persisted, "task_id": "legacy"}
+    del legacy["agy_shell_sandbox"]
+    future_state = {**persisted, "task_id": "future_state", "agy_shell_sandbox": {"state": "new-state"}}
+    future_actual = {
+        **persisted,
+        "task_id": "future_actual",
+        "agy_shell_sandbox": {**known_status, "actual": "future-result"},
+    }
+    damaged = {**persisted, "task_id": "damaged_core", "tokens": []}
+    ledger = usage_ledger_path(tmp_path)
+    with ledger.open("a", encoding="utf-8", newline="\n") as out:
+        for row in (legacy, future_state, future_actual, damaged):
+            out.write(json.dumps(row) + "\n")
+    original = ledger.read_bytes()
+
+    server = create_dashboard_server(home=tmp_path, host="127.0.0.1", port=0, backfill=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        status, records = _json_req(port, "GET", "/api/records")
+        assert status == 200 and records["total"] == 6
+        assert records["scope_totals"]["total_tokens"] == 84
+        items = {item["task_id"]: item for item in records["items"]}
+        expected = {"known", "legacy", "future_receipt", "partial_receipt", "future_state", "future_actual"}
+        assert items.keys() == expected
+        for task_id, item in items.items():
+            status, detail = _json_req(port, "GET", f"/api/records/{task_id}")
+            assert status == 200
+            assert item["tokens"]["total_tokens"] == detail["record"]["tokens"]["total_tokens"] == 14
+            assert item.get("agy_shell_sandbox") == detail["record"].get("agy_shell_sandbox")
+            if task_id == "legacy":
+                assert "agy_shell_sandbox" not in item
+            elif task_id == "known":
+                assert item["agy_shell_sandbox"]["state"] == "requested"
+                assert item["agy_shell_sandbox"]["requested_tool_permission"] == "proceed-in-sandbox"
+            else:
+                shell = item["agy_shell_sandbox"]
+                assert (shell["state"], shell["actual"], shell["requested_tool_permission"]) == (
+                    "unknown",
+                    "unknown",
+                    None,
+                )
+
+        status, summary = _json_req(port, "GET", "/api/summary")
+        assert status == 200
+        assert summary["total_ledger_records"] == summary["overview"]["tasks"] == 6
+        assert summary["overview"]["total_tokens"] == 84
+        assert summary["corrupt_lines"] == 1
+        assert _json_req(port, "GET", "/api/records/damaged_core")[0] == 404
+        assert ledger.read_bytes() == original
     finally:
         server.shutdown()
         server.server_close()

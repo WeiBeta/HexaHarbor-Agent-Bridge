@@ -7,7 +7,6 @@ never prompt messages, worker output text, or conversation transcripts.
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -160,6 +159,18 @@ class LedgerRecord(BaseModel):
     usage_scope: UsageScope = "unknown"
     usage_raw: dict[str, Any] = Field(default_factory=dict)
     tokens: NormalizedTokens = Field(default_factory=NormalizedTokens)
+
+    @field_validator("agy_shell_sandbox", mode="before")
+    @classmethod
+    def _compatible_agy_shell_status(cls, value: Any) -> AgyShellSandboxStatus | None:
+        if value is None:
+            return None
+        try:
+            return AgyShellSandboxStatus.model_validate(value)
+        except ValidationError:
+            # Optional presentation metadata may come from a newer Bridge.
+            # Preserve the metering record without claiming a known state.
+            return AgyShellSandboxStatus(state="unknown", actual="unknown")
 
     @field_validator("usage_raw", mode="before")
     @classmethod
@@ -414,10 +425,6 @@ def build_ledger_record(
     usage_dict = _metering_usage(payload.get("usage"))
     scope, tokens, next_cum = normalize_usage(agent, usage_dict, previous_cumulative=previous_cumulative)
     raw_warnings = payload.get("warnings")
-    shell_status = None
-    if isinstance(payload.get("agy_shell_sandbox"), dict):
-        with suppress(ValidationError):
-            shell_status = AgyShellSandboxStatus.model_validate(payload["agy_shell_sandbox"])
 
     started_at = payload.get("started_at") if isinstance(payload.get("started_at"), str) else None
     finished_at = payload.get("finished_at") if isinstance(payload.get("finished_at"), str) else None
@@ -454,7 +461,7 @@ def build_ledger_record(
         effort=effort,
         observed_effort=observed_effort,
         observed_permission_mode=observed_pm,
-        agy_shell_sandbox=shell_status,
+        agy_shell_sandbox=payload.get("agy_shell_sandbox"),
         status=str(payload.get("status") or "completed"),
         stop_reason=str(payload["stop_reason"]) if isinstance(payload.get("stop_reason"), str) else None,
         error=payload.get("error"),

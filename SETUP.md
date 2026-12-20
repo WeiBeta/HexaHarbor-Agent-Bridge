@@ -57,13 +57,16 @@ An inline `--settings` object keeps its other keys when Bridge adds the
 tool permission. An existing `--settings` file can be used directly when
 it declares `"toolPermission": "proceed-in-sandbox"`. Bridge leaves that
 file in place. Conflicting settings, duplicate settings arguments, an
-explicit permission bypass, or a CLI profile with `strict` approval produce
-an `agy_shell_sandbox_conflict` before the prompt is sent. [CLI settings](https://antigravity.google/docs/settings/?tab=cli)
+explicit permission bypass, or a CLI profile set to `request-review` or
+`strict` produce an `agy_shell_sandbox_conflict` before the prompt is sent. [CLI settings](https://antigravity.google/docs/settings/?tab=cli)
 
 `list_agents`, `check_task`, `get_result`, and completed task receipts expose
 `agy_shell_sandbox`. The dashboard can read the same field from
 `GET /api/records` and `GET /api/records/<task_id>`. Historical records may
-omit it. `state` is `off`, `requested`, or `configuration_conflict`.
+omit it. Live task states are `off`, `requested`, and
+`configuration_conflict`. If a saved status uses an unrecognized format,
+the records API reports `state: "unknown"` and `actual: "unknown"` while
+preserving the task and its usage totals.
 `actual` is `unknown` for a request unless AGY reports unavailability
 (`reported_unavailable`). `notices` records observations such as changed
 approval mode, missing init, or a tool denial. Inspect

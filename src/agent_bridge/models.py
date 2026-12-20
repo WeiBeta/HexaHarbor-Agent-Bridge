@@ -134,7 +134,7 @@ class TaskFailure(BaseModel):
 class AgyShellSandboxStatus(BaseModel):
     """Bridge's Shell request and CLI observations, without a claim of OS isolation."""
 
-    state: Literal["off", "requested", "configuration_conflict"]
+    state: Literal["off", "requested", "configuration_conflict", "unknown"]
     actual: Literal["unknown", "reported_unavailable"] | None = None
     requested_tool_permission: Literal["proceed-in-sandbox"] | None = None
     notices: list[str] = Field(default_factory=list)

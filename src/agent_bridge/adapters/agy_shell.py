@@ -167,8 +167,9 @@ def check_agy_shell_approval_profile(env: Mapping[str, str], *, windows: bool) -
         return
     except (OSError, ValueError, RecursionError):
         raise AgyShellConfigError("AGY profile settings could not be checked for stricter approval rules.") from None
-    if preferences.get("toolPermission") == "strict":
-        raise AgyShellConfigError("AGY Shell sandbox cannot override the CLI profile's strict approval policy.")
+    permission = preferences.get("toolPermission")
+    if permission in ("request-review", "strict"):
+        raise AgyShellConfigError(f"AGY Shell sandbox cannot override the CLI profile's {permission} approval policy.")
 
 
 def agy_command_for_transcript(argv: list[str]) -> list[str]:

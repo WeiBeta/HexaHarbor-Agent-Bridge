@@ -3,12 +3,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
-import time
-import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,21 +17,6 @@ import pytest
 from agent_bridge.billing_store import append_receipt_record
 from agent_bridge.dashboard_server import create_dashboard_server
 from agent_bridge.paths import dashboard_assets_dir
-
-
-def _find_chromium_binary() -> str | None:
-    candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        shutil.which("google-chrome"),
-        shutil.which("chromium"),
-        shutil.which("msedge"),
-    ]
-    for path in candidates:
-        if path and Path(path).is_file():
-            return str(path)
-    return None
 
 
 def _base_record(
@@ -185,7 +167,9 @@ def _start_synthetic_records_server(
                 self._send_json(200, {"ok": True, "revision": "rev-1", "locale": locale, "imported_receipts": 0})
                 return
             if path == "/api/pricing":
-                self._send_json(200, {"ok": True, "config": {"models": {}, "harness_discounts": []}, "observed": [], "presets": {}})
+                self._send_json(
+                    200, {"ok": True, "config": {"models": {}, "harness_discounts": []}, "observed": [], "presets": {}}
+                )
                 return
             if path == "/api/service":
                 self._send_json(
@@ -201,7 +185,11 @@ def _start_synthetic_records_server(
                             "tray_running": False,
                             "is_checkout": True,
                             "log_path": "synthetic/dashboard.log",
-                            "config": {"auto_start": False, "tray_enabled": False, "port": self.server.server_address[1]},
+                            "config": {
+                                "auto_start": False,
+                                "tray_enabled": False,
+                                "port": self.server.server_address[1],
+                            },
                             "autostart": {"enabled": False, "matches_current": True},
                         },
                     },
@@ -1203,11 +1191,8 @@ main().catch((err) => {
 """
 
 
-def test_agy_shell_sandbox_real_browser_desktop_and_375px_bilingual():
-    browser = _find_chromium_binary()
-    node = shutil.which("node")
-    if not browser or not node:
-        pytest.skip("Chromium/Edge and Node are required for real browser layout E2E test")
+def test_agy_shell_sandbox_real_browser_desktop_and_375px_bilingual(tmp_path, chromium_layout):
+    node, ws_url = chromium_layout
 
     records = [
         _base_record(
@@ -1281,71 +1266,32 @@ def test_agy_shell_sandbox_real_browser_desktop_and_375px_bilingual():
         ),
     ]
 
-    server, thread, _state = _start_synthetic_records_server(records)
-    port = server.server_address[1]
-    base_url = f"http://127.0.0.1:{port}"
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        cdp_port = s.getsockname()[1]
-
     evidence_dir = os.environ.get("AB_AGY_SHELL_SCREENSHOT_DIR", "")
     if evidence_dir:
         Path(evidence_dir).mkdir(parents=True, exist_ok=True)
 
-    user_data_dir = tempfile.mkdtemp(prefix="ab-shell-cdp-")
-    chrome_proc = subprocess.Popen(
-        [
-            browser,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--remote-debugging-port={cdp_port}",
-            f"--user-data-dir={user_data_dir}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-    )
+    server, thread, _state = _start_synthetic_records_server(records)
     try:
-        ws_url = None
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                page_target = next(
-                    (t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None
-                )
-                if page_target:
-                    ws_url = page_target["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                time.sleep(0.15)
-        assert ws_url is not None, "Headless Chromium did not expose CDP page target in time"
-
-        with tempfile.TemporaryDirectory(prefix="ab-shell-cdp-js-") as td:
-            cdp_script = Path(td) / "cdp_shell_e2e.cjs"
-            cdp_script.write_text(_NODE_SANDBOX_CDP_E2E, encoding="utf-8")
-            completed = subprocess.run(
-                [node, str(cdp_script), ws_url, base_url, evidence_dir],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=45,
-                check=False,
-            )
-        assert completed.returncode == 0, f"Browser E2E failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        cdp_script = tmp_path / "layout.cjs"
+        cdp_script.write_text(_NODE_SANDBOX_CDP_E2E, encoding="utf-8")
+        completed = subprocess.run(
+            [node, str(cdp_script), ws_url, base_url, evidence_dir],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=45,
+            check=False,
+        )
+        assert completed.returncode == 0, (
+            f"Browser E2E failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+        )
         parsed = json.loads(completed.stdout)
         assert parsed["ok"] is True
         assert len(parsed["viewports"]) == 5
     finally:
-        chrome_proc.terminate()
-        try:
-            chrome_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            chrome_proc.kill()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-        shutil.rmtree(user_data_dir, ignore_errors=True)
+        assert not thread.is_alive()

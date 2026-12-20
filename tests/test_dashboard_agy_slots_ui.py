@@ -3,12 +3,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
-import time
-import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1137,21 +1134,6 @@ def test_agy_slots_refresh_get_only():
 # ==================== Isolated Synthetic Loopback Server + Real Headless Browser E2E ====================
 
 
-def _find_chromium_binary() -> str | None:
-    candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        shutil.which("google-chrome"),
-        shutil.which("chromium"),
-        shutil.which("msedge"),
-    ]
-    for path in candidates:
-        if path and Path(path).is_file():
-            return str(path)
-    return None
-
-
 class _SyntheticDashboardState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -1705,67 +1687,27 @@ main().catch((err) => {
 """
 
 
-def test_agy_slots_real_browser_e2e_bilingual_and_375px_viewport():
-    browser = _find_chromium_binary()
-    node = shutil.which("node")
-    if not browser or not node:
-        pytest.skip("Chromium/Edge and Node are required for real browser E2E test")
-
-    server, thread, _shared = _start_synthetic_server()
-    port = server.server_address[1]
-    base_url = f"http://127.0.0.1:{port}"
-
-    # Reserve a free localhost port for CDP
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        cdp_port = s.getsockname()[1]
+def test_agy_slots_real_browser_e2e_bilingual_and_375px_viewport(tmp_path, chromium_layout):
+    node, ws_url = chromium_layout
 
     screenshot_dir = os.environ.get("AB_AGY_SLOTS_SCREENSHOT_DIR", "")
     if screenshot_dir:
         Path(screenshot_dir).mkdir(parents=True, exist_ok=True)
 
-    user_data_dir = tempfile.mkdtemp(prefix="ab-agy-cdp-")
-    chrome_proc = subprocess.Popen(
-        [
-            browser,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--remote-debugging-port={cdp_port}",
-            f"--user-data-dir={user_data_dir}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-    )
+    server, thread, _shared = _start_synthetic_server()
     try:
-        ws_url = None
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                page_target = next(
-                    (t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), None
-                )
-                if page_target:
-                    ws_url = page_target["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                time.sleep(0.15)
-        assert ws_url is not None, "Headless Chromium did not expose CDP page target in time"
-
-        with tempfile.TemporaryDirectory(prefix="ab-agy-cdp-js-") as td:
-            cdp_script = Path(td) / "cdp_e2e.cjs"
-            cdp_script.write_text(_NODE_CDP_E2E, encoding="utf-8")
-            completed = subprocess.run(
-                [node, str(cdp_script), ws_url, base_url, screenshot_dir],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=45,
-                check=False,
-            )
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        cdp_script = tmp_path / "layout.cjs"
+        cdp_script.write_text(_NODE_CDP_E2E, encoding="utf-8")
+        completed = subprocess.run(
+            [node, str(cdp_script), ws_url, base_url, screenshot_dir],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=45,
+            check=False,
+        )
         assert completed.returncode == 0, (
             f"Browser E2E failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
         )
@@ -1775,13 +1717,10 @@ def test_agy_slots_real_browser_e2e_bilingual_and_375px_viewport():
         assert parsed["m375Zh"]["panelOverflow"] <= 1
         assert parsed["m375En"]["rootOverflow"] <= 1
         assert parsed["m375En"]["panelOverflow"] <= 1
+        if screenshot_dir:
+            (Path(screenshot_dir) / "layout-verification.json").write_text(completed.stdout, encoding="utf-8")
     finally:
-        chrome_proc.terminate()
-        try:
-            chrome_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            chrome_proc.kill()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-        shutil.rmtree(user_data_dir, ignore_errors=True)
+        assert not thread.is_alive()

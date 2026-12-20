@@ -604,34 +604,55 @@ def test_agy_shell_rejects_conflicting_settings_and_native_flags(tmp_path, monke
 
 
 @pytest.mark.parametrize("native_id", [None, "fixture-native"])
-async def test_agy_shell_preserves_strict_profile_approval_before_prompt_logging(tmp_path, monkeypatch, native_id):
+@pytest.mark.parametrize("permission", ["request-review", "strict"])
+@pytest.mark.parametrize("source", ["profile", "inline", "file"])
+async def test_agy_shell_preserves_conflicting_approval_before_prompt_logging(
+    tmp_path, monkeypatch, native_id, permission, source
+):
     adapter = _agy_adapter(tmp_path, monkeypatch)
     adapter.agent.agy_mode = "accept-edits"
     adapter.agent.agy_shell_sandbox = True
     profile = tmp_path / "profile"
-    settings = profile / ".gemini" / "antigravity-cli" / "settings.json"
-    settings.parent.mkdir(parents=True)
-    original = '{"toolPermission":"strict","permissions":{"deny":["command(*)"]}}'
-    settings.write_text(original, encoding="utf-8")
+    settings = (
+        profile / ".gemini" / "antigravity-cli" / "settings.json"
+        if source == "profile"
+        else tmp_path / "agy-settings.json"
+    )
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({"toolPermission": permission, "permissions": {"deny": ["command(*)"]}}).encode()
+    if source != "inline":
+        settings.write_bytes(original)
+    extra = {
+        "profile": [],
+        "inline": ["--settings", original.decode()],
+        "file": ["--settings", settings.name],
+    }[source]
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["agy", *extra])
     monkeypatch.setattr(
         "agent_bridge.adapters.antigravity.build_worker_env",
         lambda *args, **kwargs: {"HOME": str(profile), "USERPROFILE": str(profile)},
     )
 
     def forbidden(*args, **kwargs):
-        pytest.fail("AGY tried to start despite the profile's strict approval policy")
+        pytest.fail("AGY tried to start despite an incompatible explicit approval policy")
 
     monkeypatch.setattr("agent_bridge.adapters.antigravity.asyncio.create_subprocess_exec", forbidden)
     session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path), native_session_id=native_id)
     task = Task(
         task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
     )
-    with pytest.raises(AgyShellConfigError, match="strict approval") as rejected:
+    issue = {
+        "profile": f"{permission} approval",
+        "inline": "conflicts with toolPermission",
+        "file": "conflicts with toolPermission",
+    }[source]
+    with pytest.raises(AgyShellConfigError, match=issue) as rejected:
         await adapter.run_turn(session, task)
     assert rejected.value.failure.kind == "agy_shell_sandbox_conflict"
     assert rejected.value.failure.prompt_may_have_been_sent is False
     assert session.native_session_id == native_id
-    assert settings.read_text(encoding="utf-8") == original
+    if source != "inline":
+        assert settings.read_bytes() == original
     assert not transcript_path(session.session_id, tmp_path).exists()
 
 
@@ -693,8 +714,10 @@ def test_agy_shell_builds_matching_fresh_and_resume_argv_and_preserves_settings(
 
 
 @pytest.mark.parametrize("permission_mode", ["proceed-in-sandbox", "request-review"])
+@pytest.mark.parametrize("profile_permission", [None, "proceed-in-sandbox"])
+@pytest.mark.parametrize("native_id", [None, "fixture-native"])
 async def test_agy_managed_shell_observes_reported_approval_without_claiming_isolation(
-    tmp_path, monkeypatch, permission_mode
+    tmp_path, monkeypatch, permission_mode, profile_permission, native_id
 ):
     adapter = _agy_adapter(tmp_path, monkeypatch)
     adapter.agent.agy_mode = "accept-edits"
@@ -716,7 +739,14 @@ async def test_agy_managed_shell_observes_reported_approval_without_claiming_iso
     )
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path))
+    settings = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    profile = {"permissions": {"ask": ["command(git fetch)"]}}
+    if profile_permission is not None:
+        profile["toolPermission"] = profile_permission
+    profile_bytes = json.dumps(profile).encode()
+    settings.write_bytes(profile_bytes)
+    session = Session(session_id="sess_shell", agent="antigravity", cwd=str(tmp_path), native_session_id=native_id)
     task = Task(
         task_id="task_shell", session_id=session.session_id, agent=session.agent, message="fixture", cwd=session.cwd
     )
@@ -729,6 +759,7 @@ async def test_agy_managed_shell_observes_reported_approval_without_claiming_iso
         [] if permission_mode == "proceed-in-sandbox" else ["permission_mode_changed"]
     )
     assert "secret-fixture-label" not in transcript_path(session.session_id, tmp_path).read_text(encoding="utf-8")
+    assert settings.read_bytes() == profile_bytes
 
 
 def test_agy_build_cmd_distinguishes_xhigh_max_off_and_none(tmp_path, monkeypatch):
