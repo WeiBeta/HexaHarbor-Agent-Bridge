@@ -23,6 +23,7 @@ from agent_bridge.adapters.agy_shell import AgyShellConfigError, agy_shell_confi
 from agent_bridge.adapters.antigravity import AgyAdapter, AgyCheckpointError, agy_projects_dir
 from agent_bridge.adapters.base import Adapter
 from agent_bridge.agy_slots import (
+    BINDING_RELEASE_PREFIX,
     SlotGuardError,
     admit_slot_turn,
     agy_event_native_ids,
@@ -136,7 +137,7 @@ STATE_MESSAGE_MAX = 2000
 # state.json; the sweep lock does not cover the artifact write, so only
 # delete orphans old enough that a live write cannot still be in flight.
 ORPHAN_RESULT_MIN_AGE_SEC = 3600
-# Persisted request_id bindings kept; bindings also drop with their task.
+# Ordinary persisted request_id bindings kept; bindings also drop with their task.
 REQUEST_KEEP_MAX = 1000
 
 
@@ -318,7 +319,7 @@ class Registry:
                 "owner_create_time": self._owner_create_time,
             }
             for rid, (fp, tid) in self._requests.items()
-        ][-REQUEST_KEEP_MAX:]
+        ]
         return {
             "sessions": [s.model_dump(mode="json") for s in self.sessions.values()],
             "tasks": [self._state_task_row(t) for t in self.tasks.values()],
@@ -350,6 +351,63 @@ class Registry:
                 )
             ):
                 raise SlotGuardError("native AGY identity conflicts with persisted bindings")
+
+    @staticmethod
+    def _released_history_ids(sessions: list[dict]) -> set[str]:
+        return {
+            row["session_id"]
+            for row in sessions
+            if isinstance(row, dict)
+            and isinstance(row.get("session_id"), str)
+            and isinstance(row.get("agy_cleanup_id"), str)
+            and row["agy_cleanup_id"].startswith(BINDING_RELEASE_PREFIX)
+        }
+
+    def _merge_task_history(
+        self, disk: dict, own: dict[str, list[dict]], released: set[str]
+    ) -> tuple[list[dict], list[dict]]:
+        disk_tasks = disk.get("tasks") or []
+        own_tasks = {row["task_id"]: row for row in own["tasks"] if row["session_id"] not in released}
+        # For a released session, the durable rows at confirmation win over
+        # any older in-memory copy, including terminal rows and request links.
+        released_tasks = {
+            row["task_id"]: row for row in disk_tasks if isinstance(row, dict) and row.get("session_id") in released
+        }
+        # Ownership is independent of the archived contents. Stamp only rows
+        # this Registry loaded, so a new Registry can read its adopted history.
+        for row in own["tasks"]:
+            if row["task_id"] in released_tasks:
+                released_tasks[row["task_id"]] = {
+                    **released_tasks[row["task_id"]],
+                    "owner_pid": row["owner_pid"],
+                    "owner_create_time": row["owner_create_time"],
+                }
+        own_tasks.update(released_tasks)
+        tasks = self._merge_owned(disk_tasks, own_tasks, "task_id")
+        disk_requests = disk.get("requests") or []
+        pinned_requests = {
+            row["request_id"]: row
+            for row in disk_requests
+            if isinstance(row, dict) and row.get("task_id") in released_tasks and isinstance(row.get("request_id"), str)
+        }
+        blocked_request_tasks = released_tasks.keys() | {
+            row["task_id"] for row in own["tasks"] if row["session_id"] in released
+        }
+        ordinary = [row for row in own["requests"] if row["task_id"] not in blocked_request_tasks]
+        ordinary_kept = ordinary[-REQUEST_KEEP_MAX:]
+        evicted = {row["request_id"] for row in ordinary} - {row["request_id"] for row in ordinary_kept}
+        requests = self._merge_owned(
+            [
+                row
+                for row in disk_requests
+                if not isinstance(row, dict)
+                or row.get("request_id") not in evicted
+                or self._foreign_live(row.get("owner_pid"), row.get("owner_create_time"))
+            ],
+            {**{row["request_id"]: row for row in ordinary_kept}, **pinned_requests},
+            "request_id",
+        )
+        return tasks, requests
 
     def _write_state(self, own: dict[str, list[dict]]) -> None:
         # The lock covers the complete read-merge-write transaction. Atomic
@@ -388,6 +446,12 @@ class Registry:
                     ):
                         raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
                     self._check_agy_native_writes(disk.get("sessions") or [], own["sessions"])
+                    sessions = self._merge_owned(
+                        disk.get("sessions") or [],
+                        {row["session_id"]: row for row in own["sessions"]},
+                        "session_id",
+                    )
+                    tasks, requests = self._merge_task_history(disk, own, self._released_history_ids(sessions))
                     atomic_write_json(
                         path,
                         {
@@ -396,21 +460,9 @@ class Registry:
                                 for key in ("agy_slot_epoch", "agy_binding_release_epochs")
                                 if key in disk
                             },
-                            "sessions": self._merge_owned(
-                                disk.get("sessions") or [],
-                                {row["session_id"]: row for row in own["sessions"]},
-                                "session_id",
-                            ),
-                            "tasks": self._merge_owned(
-                                disk.get("tasks") or [],
-                                {row["task_id"]: row for row in own["tasks"]},
-                                "task_id",
-                            ),
-                            "requests": self._merge_owned(
-                                disk.get("requests") or [],
-                                {row["request_id"]: row for row in own["requests"]},
-                                "request_id",
-                            ),
+                            "sessions": sessions,
+                            "tasks": tasks,
+                            "requests": requests,
                         },
                     )
                 return
@@ -1051,6 +1103,8 @@ class Registry:
                     "reused": True,
                     "persisted": await self.flush_state(),
                 }
+            if self._flush_task is not None and not self._flush_task.done():
+                await self.flush_state()
             if self._stopping:
                 raise RuntimeError("Bridge is stopping")
             if managed and server.managed_volume_id is not None:
@@ -1592,56 +1646,47 @@ class Registry:
         except OSError:
             log.warning("could not remove pruned receipt for task %s", task_id)
 
-    def _prune_sessions(self) -> None:
+    def _expired_sessions(self, keep: set[str]) -> set[str]:
         now = time.time()
         candidates = [
             session
             for session in self.sessions.values()
-            if session.proc_state in {ProcState.dead, ProcState.idle_unloaded}
+            if session.session_id not in keep
+            and session.proc_state in {ProcState.dead, ProcState.idle_unloaded}
             and not (session.agy_project_id and session.proc_state == ProcState.idle_unloaded)
             and session.session_id not in self._adapters
             and self._busy_task(session.session_id) is None
         ]
         candidates.sort(key=lambda item: _session_last_active_ts(item.last_active_at), reverse=True)
-        drop = [
-            session
+        return {
+            session.session_id
             for index, session in enumerate(candidates)
             if index >= SESSION_KEEP_INACTIVE
             or now - _session_last_active_ts(session.last_active_at) > SESSION_RETAIN_SEC
-        ]
-        for session in drop:
-            session_id = session.session_id
-            self.sessions.pop(session_id, None)
-            # Result files die with their tasks; the per-session transcript
-            # would otherwise grow unbounded on disk (H-02).
-            forget_session(session_id, self.home)
-            self._cancel_idle(session_id)
-            for task in [item for item in self.tasks.values() if item.session_id == session_id]:
-                self._drop_task(task.task_id)
-            log.info(
-                "pruned session %s (%s, last active %s)",
-                session_id,
-                session.proc_state.value,
-                session.last_active_at,
-            )
+        }
 
-    def _prune_tasks(self) -> None:
+    def _expired_tasks(self, keep: set[str], drop_sessions: set[str], foreign_tasks: set[str]) -> set[str]:
+        drop: set[str] = set()
         by_session: dict[str, list[Task]] = {}
         for task in self.tasks.values():
-            if not self._task_pending(task):
+            if task.session_id in keep or task.task_id in foreign_tasks:
+                continue
+            if task.session_id in drop_sessions:
+                drop.add(task.task_id)
+            elif not self._task_pending(task):
                 by_session.setdefault(task.session_id, []).append(task)
         for terminal in by_session.values():
-            if len(terminal) <= TASK_KEEP_PER_SESSION:
-                continue
             terminal.sort(key=lambda item: item.created_at)
-            for old in terminal[: len(terminal) - TASK_KEEP_PER_SESSION]:
-                self._drop_task(old.task_id)
-        terminal_all = [task for task in self.tasks.values() if not self._task_pending(task)]
-        if len(terminal_all) <= TASK_KEEP_TOTAL:
-            return
-        terminal_all.sort(key=lambda item: item.created_at)
-        for old in terminal_all[: len(terminal_all) - TASK_KEEP_TOTAL]:
-            self._drop_task(old.task_id)
+            if len(terminal) > TASK_KEEP_PER_SESSION:
+                drop.update(task.task_id for task in terminal[: len(terminal) - TASK_KEEP_PER_SESSION])
+        terminal_ids = {task.task_id for terminal in by_session.values() for task in terminal}
+        remaining = sorted(
+            (task for task in self.tasks.values() if task.task_id in terminal_ids and task.task_id not in drop),
+            key=lambda item: item.created_at,
+        )
+        if len(remaining) > TASK_KEEP_TOTAL:
+            drop.update(task.task_id for task in remaining[: len(remaining) - TASK_KEEP_TOTAL])
+        return drop
 
     def _prune(self) -> None:
         # Remember visible legacy retries before retention can hide an attempt.
@@ -1653,8 +1698,74 @@ class Registry:
                 if sid in seen:
                     session.agy_reused = True
                 seen.add(sid)
-        self._prune_sessions()
-        self._prune_tasks()
+
+        # There must be no older snapshot waiting to write back rows we remove.
+        if self._pending_state is not None or (self._flush_task is not None and not self._flush_task.done()):
+            return
+        path = state_path(self.home)
+        try:
+            with file_lock(path.with_name(f"{path.name}.lock"), timeout_sec=0):
+                disk = read_json_strict(path, {})
+                if not isinstance(disk, dict):
+                    raise ValueError("Bridge state is not a JSON object")
+                disk_sessions = disk.get("sessions", [])
+                disk_tasks = disk.get("tasks", [])
+                disk_requests = disk.get("requests", [])
+                if not all(isinstance(rows, list) for rows in (disk_sessions, disk_tasks, disk_requests)):
+                    raise ValueError("Bridge history indexes are invalid")
+                released = self._released_history_ids(disk_sessions)
+                released.update(
+                    session.session_id
+                    for session in self.sessions.values()
+                    if (session.agy_cleanup_id or "").startswith(BINDING_RELEASE_PREFIX)
+                )
+                foreign_tasks = set()
+                foreign_sessions = set()
+                for index, rows in (("session_id", disk_sessions), ("task_id", disk_tasks)):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        if index == "session_id" and row["session_id"] in released:
+                            current = self.sessions.get(row["session_id"])
+                            if current is not None:
+                                current.proc_state = ProcState.dead
+                                current.agy_cleanup_id = row["agy_cleanup_id"]
+                        if self._foreign_live(row.get("owner_pid"), row.get("owner_create_time")):
+                            foreign_sessions.add(row["session_id"])
+                            if index == "task_id":
+                                foreign_tasks.add(row["task_id"])
+
+                drop_sessions = self._expired_sessions(released | foreign_sessions)
+                drop_tasks = self._expired_tasks(released, drop_sessions, foreign_tasks)
+                if not (drop_sessions or drop_tasks):
+                    return
+
+                # Order retention and release under the same lock. Publish the
+                # loss of the task/session indexes before removing attachments,
+                # so a later release cannot confirm history we just removed.
+                retained = {
+                    **disk,
+                    "sessions": [row for row in disk_sessions if row.get("session_id") not in drop_sessions],
+                    "tasks": [row for row in disk_tasks if row.get("task_id") not in drop_tasks],
+                    "requests": [row for row in disk_requests if row.get("task_id") not in drop_tasks],
+                }
+                if disk and retained != disk:
+                    atomic_write_json(path, retained)
+
+                for session_id in drop_sessions:
+                    session = self.sessions.pop(session_id)
+                    forget_session(session_id, self.home)
+                    self._cancel_idle(session_id)
+                    log.info(
+                        "pruned session %s (%s, last active %s)",
+                        session_id,
+                        session.proc_state.value,
+                        session.last_active_at,
+                    )
+                for task_id in drop_tasks:
+                    self._drop_task(task_id)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log.warning("could not safely prune Bridge history: %s", exc)
 
     def _cancel_idle(self, session_id: str) -> None:
         idle = self._idle.pop(session_id, None)

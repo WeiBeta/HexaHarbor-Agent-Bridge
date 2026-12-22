@@ -48,6 +48,7 @@ MAX_CLEANUP_BATCHES = agy_slot_worker.MAX_CLEANUP_BATCHES
 _WINDOWS_RESIDUALS = sys.platform == "win32"
 WORKER_COMMAND = "python cleanup_worker.py request.json result.json"
 _MISSING_REGISTRATION = "project registration is missing"
+BINDING_RELEASE_PREFIX = "binding-release:"
 
 
 class SlotConfigError(ValueError):
@@ -483,8 +484,7 @@ def _binding_release_view(
     for session in sessions:
         sid = session.session_id
         if (
-            session.agy_slot != timing.spec.name
-            or session.agy_project_id != timing.spec.project_id
+            session.agy_project_id != timing.spec.project_id
             or session.proc_state in {ProcState.dead, ProcState.spawning, ProcState.ready, ProcState.busy}
             or session.agy_cleanup_id
             or sid in pending
@@ -1527,7 +1527,7 @@ def release_agy_bindings(
             wanted = set(ids)
             for row in state["sessions"]:
                 if row["session_id"] in wanted:
-                    row.update(proc_state="dead", agy_cleanup_id=operation_id)
+                    row.update(proc_state="dead", agy_cleanup_id=BINDING_RELEASE_PREFIX + operation_id)
             state.setdefault("agy_binding_release_epochs", {})[spec.project_id] = operation_id
             atomic_write_json(path, state)
     except (OSError, SlotGuardError, SlotConfigError) as exc:

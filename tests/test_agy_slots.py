@@ -3647,7 +3647,9 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
     assert after["agy_binding_release_epochs"] == {SLOT_C.project_id: result["operation_id"]}
     chosen = set(result["released_session_ids"])
     assert after["sessions"] == [
-        {**row, "proc_state": "dead", "agy_cleanup_id": result["operation_id"]} if row["session_id"] in chosen else row
+        {**row, "proc_state": "dead", "agy_cleanup_id": agy_slots.BINDING_RELEASE_PREFIX + result["operation_id"]}
+        if row["session_id"] in chosen
+        else row
         for row in payload["sessions"]
     ]
     assert transcript.read_bytes() == trace_bytes and bad_trace.stat().st_size > 300_000
@@ -4180,3 +4182,276 @@ def test_binding_release_real_browser_narrow_bilingual(enabled_home, chromium_la
     after = json.loads(state_path(home).read_bytes())
     assert [row["proc_state"] for row in after["sessions"]] == ["dead", "dead", "dead", "idle_unloaded"]
     assert after["tasks"] == tasks
+
+
+@pytest.mark.parametrize("interface", ["http", "cli"])
+async def test_binding_release_keeps_selected_history_through_restart_and_normal_pruning(
+    enabled_home, monkeypatch, capsys, interface
+):
+    from agent_bridge import registry as registry_module
+    from agent_bridge.cli import main
+    from agent_bridge.paths import receipt_path, result_path, transcript_path
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    now = datetime.now(UTC)
+    cfg = load_config(home).get("antigravity").agy_slots
+    spec = _find_roles_for_now(cfg, now)["releasable"]
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(home))
+    monkeypatch.delenv("AGENT_BRIDGE_PARENT_CONTEXT", raising=False)
+    monkeypatch.setenv("AGENT_BRIDGE_ENABLE_FAKE", "1")
+    monkeypatch.setattr(registry_module, "install_host_env", lambda *_: None)
+    aged = (now - timedelta(days=31)).isoformat()
+    chosen = [
+        _release_binding(home, spec, owner_pid=None, last_active_at=aged),
+        _release_binding(home, spec, owner_pid=None, cid=str(uuid.uuid4()), last_active_at=now.isoformat()),
+    ]
+    unselected = _release_binding(home, spec, owner_pid=None, last_active_at=aged)
+    ordinary = [
+        Session(
+            session_id=f"sess_{uuid.uuid4().hex}",
+            agent="fake",
+            cwd=str(home),
+            last_active_at=(now - timedelta(minutes=10 + n)).isoformat(),
+        ).model_dump(mode="json")
+        for n in range(3)
+    ]
+    # Native cleanup retains its existing age policy.
+    native_closed = _release_binding(
+        home,
+        spec,
+        owner_pid=None,
+        cid=str(uuid.uuid4()),
+        last_active_at=aged,
+        proc_state="dead",
+        agy_cleanup_id=str(uuid.uuid4()),
+    )
+    # More than the per-session task cap, and more released tasks than the total cap.
+    selected_tasks = [
+        _release_task(session, status="completed", created_at=(now - timedelta(days=i + 1)).isoformat())
+        for session in chosen
+        for i in range(4)
+    ]
+    unselected_task = _release_task(unselected, status="completed", created_at=now.isoformat())
+    ordinary_tasks = [
+        _release_task(ordinary[0], status="completed", created_at=(now - timedelta(hours=i + 1)).isoformat())
+        for i in range(3)
+    ]
+    native_task = _release_task(native_closed, status="completed", created_at=aged)
+    requests = [
+        {"request_id": str(uuid.uuid4()), "task_id": t["task_id"], "fingerprint": f"synthetic-{i}"}
+        for i, t in enumerate([*selected_tasks, *ordinary_tasks, unselected_task, native_task])
+    ]
+    rows = [*chosen, unselected, *ordinary, native_closed]
+    tasks = [*selected_tasks, *ordinary_tasks, unselected_task, native_task]
+    original_state = {"sessions": rows, "tasks": tasks, "requests": requests}
+    atomic_write_json(state_path(home), original_state)
+    artifacts = {}
+    for row in [*chosen, unselected, native_closed]:
+        path = transcript_path(row["session_id"], home)
+        artifacts[path] = b'{"type":"message_chunk","data":{"text":"synthetic historic turn"}}\n'
+    for task in tasks:
+        artifacts[result_path(task["task_id"], home)] = b"synthetic historic result"
+        artifacts[receipt_path(task["task_id"], home)] = b'{"status":"completed","fixture":true}'
+    for path, content in artifacts.items():
+        path.write_bytes(content)
+
+    ids = {row["session_id"] for row in chosen}
+    protected_tasks = {t["task_id"] for t in selected_tasks}
+    expected_links = {r["request_id"]: r["task_id"] for r in requests if r["task_id"] in protected_tasks}
+
+    old = None
+    if interface == "cli":
+        # Hold a live Registry with the preceding in-memory snapshots.
+        old = Registry(home, load_config(home), runtime_context="coordinator")
+        await old.start()
+    try:
+        if interface == "http":
+            with _release_dashboard(home, now) as server:
+                code, overview = _release_http(server, "GET")
+                assert code == 200
+                [slot] = [item for item in overview["slots"] if item["name"] == spec.name]
+                candidates = [item for item in slot["binding_release"]["candidates"] if item["session_id"] in ids]
+                payload = {
+                    "slot": spec.name,
+                    "project_id": spec.project_id,
+                    "confirm": spec.name,
+                    "bindings": _selected(candidates[:1]),
+                }
+                path = "/api/agy/slots/bindings/release"
+                code, released = _release_http(server, "POST", path, payload)
+                assert code == 200 and released["released_session_ids"] == [candidates[0]["session_id"]]
+                before = state_path(home).read_bytes()
+                assert _release_http(server, "POST", path, payload)[0] == 409
+                assert state_path(home).read_bytes() == before
+                payload["bindings"] = _selected(candidates[1:])
+                code, second_release = _release_http(server, "POST", path, payload)
+                assert code == 200 and second_release["released_session_ids"] == [candidates[1]["session_id"]]
+                assert released["operation_id"] != second_release["operation_id"]
+        else:
+            main(["agy-slots", "list-bindings", spec.name])
+            choices = json.loads(capsys.readouterr().out)["candidates"]
+            args = ["agy-slots", "release-bindings", spec.name, "--project-id", spec.project_id, "--confirm", spec.name]
+            for row in choices:
+                if row["session_id"] in ids:
+                    args.extend(["--binding", f"{row['session_id']}={row['snapshot']}"])
+            main(args)
+            assert set(json.loads(capsys.readouterr().out)["released_session_ids"]) == ids
+            before = state_path(home).read_bytes()
+            with pytest.raises(SystemExit) as repeated:
+                main(args)
+            assert repeated.value.code == 1 and state_path(home).read_bytes() == before
+            capsys.readouterr()
+
+        assert all(
+            artifacts[p] == p.read_bytes()
+            for p in artifacts
+            if p.name
+            not in {
+                f"{native_closed['session_id']}.jsonl",
+                f"{native_task['task_id']}.txt",
+                f"{native_task['task_id']}.json",
+            }
+        )
+        monkeypatch.setattr(registry_module, "SESSION_KEEP_INACTIVE", 2)
+        monkeypatch.setattr(registry_module, "TASK_KEEP_PER_SESSION", 2)
+        monkeypatch.setattr(registry_module, "TASK_KEEP_TOTAL", 3)
+        monkeypatch.setattr(registry_module, "REQUEST_KEEP_MAX", 2)
+        if old is not None:
+            assert all(old.sessions[sid].proc_state is ProcState.idle_unloaded for sid in ids)
+            old.tasks[selected_tasks[0]["task_id"]].result_text = "stale Registry snapshot"
+            old._requests.pop(next(iter(expected_links)))
+            old.save()
+            assert await old.flush_state()
+            saved = json.loads(state_path(home).read_bytes())
+            assert {
+                task["task_id"]: task["result_text"] for task in saved["tasks"] if task["task_id"] in protected_tasks
+            } == {task["task_id"]: task["result_text"] for task in selected_tasks}
+            assert all(
+                any(link["request_id"] == rid and link["task_id"] == tid for link in saved["requests"])
+                for rid, tid in expected_links.items()
+            )
+            # Prune via the real dispatch entry while its Session copies still
+            # carry the pre-release proc_state and closure ID.
+            first = await old.dispatch_task("fake", "synthetic unrelated turn", str(home), user_requested=True)
+            assert (await old.wait_task(first["task_id"], timeout_sec=5))["status"] == "completed"
+    finally:
+        if old is not None:
+            await old.stop()
+
+    fresh = Registry(home, load_config(home), runtime_context="coordinator")
+    await fresh.start()
+    try:
+        ticket = await fresh.dispatch_task(
+            "fake", "another synthetic unrelated turn", str(home), user_requested=True, request_id=str(uuid.uuid4())
+        )
+        assert (await fresh.wait_task(ticket["task_id"], timeout_sec=5))["status"] == "completed"
+    finally:
+        await fresh.stop()
+
+    reopened = Registry(home, load_config(home), runtime_context="coordinator")
+    await reopened.start()
+    try:
+        listed = {r["session_id"]: r for r in reopened.list_sessions()}
+        for row in chosen:
+            sid = row["session_id"]
+            assert listed[sid]["proc_state"] == "dead"
+            assert listed[sid]["last_active_at"] == row["last_active_at"]
+            assert reopened.get_transcript(sid)["events"][0]["data"]["text"] == "synthetic historic turn"
+            with pytest.raises(agy_slots.SlotGuardError, match=r"confirmed.*binding release"):
+                await reopened.dispatch_task("antigravity", "refused", str(home), session_id=sid, user_requested=True)
+        for task in selected_tasks:
+            tid = task["task_id"]
+            result = await reopened.get_result(tid)
+            assert result["result_source"] == "artifact" and result["result_text"] == "synthetic historic result"
+            receipt = receipt_path(tid, home)
+            assert receipt.read_bytes() == artifacts[receipt]
+        persisted = json.loads(state_path(home).read_bytes())
+        links = {r["request_id"]: r["task_id"] for r in persisted["requests"]}
+        assert all(links.get(rid) == tid for rid, tid in expected_links.items())
+        assert len(set(links) - set(expected_links)) <= 2
+        assert len(set(reopened.tasks) - protected_tasks) <= 3
+        assert ordinary[2]["session_id"] not in listed and native_closed["session_id"] not in listed
+        assert not receipt_path(native_task["task_id"], home).exists()
+        assert not result_path(ordinary_tasks[-1]["task_id"], home).exists()
+        assert listed[unselected["session_id"]]["proc_state"] == "idle_unloaded"
+        assert (await reopened.get_result(unselected_task["task_id"]))["result_text"] == "synthetic historic result"
+        assert (
+            transcript_path(unselected["session_id"], home).read_bytes()
+            == artifacts[transcript_path(unselected["session_id"], home)]
+        )
+    finally:
+        await reopened.stop()
+
+
+def test_binding_release_projects_follow_rename_but_never_a_reassigned_name(enabled_home, capsys, monkeypatch):
+    from agent_bridge.cli import main
+
+    home = enabled_home
+    now = datetime.now(UTC)
+    cfg = load_config(home).get("antigravity").agy_slots
+    original = _find_roles_for_now(cfg, now)["releasable"]
+    renamed = AgySlotSpec(name=original.name + "Renamed", project_id=original.project_id)
+    reassigned = AgySlotSpec(name=renamed.name, project_id=str(uuid.uuid4()))
+    old_rows = [
+        _release_binding(home, original),
+        _release_binding(home, renamed, cid=str(uuid.uuid4())),
+    ]
+    different = _release_binding(home, reassigned)
+    atomic_write_json(state_path(home), {"sessions": [*old_rows, different], "tasks": []})
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(home))
+    monkeypatch.delenv("AGENT_BRIDGE_PARENT_CONTEXT", raising=False)
+    route = "/api/agy/slots/bindings/release"
+
+    def fetch(server, slot):
+        code, body = _release_http(server, "GET")
+        assert code == 200
+        [row] = [row for row in body["slots"] if row["name"] == slot.name]
+        return row["binding_release"]["candidates"]
+
+    def confirm(server, slot, choices):
+        return _release_http(
+            server,
+            "POST",
+            route,
+            {
+                "slot": slot.name,
+                "project_id": slot.project_id,
+                "confirm": slot.name,
+                "bindings": _selected(choices),
+            },
+        )
+
+    def cli_choices(slot):
+        main(["agy-slots", "list-bindings", slot.name])
+        result = json.loads(capsys.readouterr().out)
+        assert result["project_id"] == slot.project_id
+        return result["candidates"]
+
+    config_file = home / "agents.toml"
+    with _release_dashboard(home, now) as server:
+        before = fetch(server, original)
+        expected = {row["session_id"] for row in old_rows}
+        assert {item["session_id"] for item in before} == expected and cli_choices(original) == before
+        text = config_file.read_text(encoding="utf-8").replace(f'"{original.name}"', f'"{renamed.name}"')
+        config_file.write_text(text, encoding="utf-8")
+        # Keep one valid synthetic project registration with the original UUID.
+        assert agy_slots.inspect_slot_project_file(original.project_id, agy_projects_dir()) == (True, True, None)
+        after = fetch(server, renamed)
+        assert {item["session_id"] for item in after} == expected and cli_choices(renamed) == after
+        assert confirm(server, original, before)[0] == 400
+        assert confirm(server, renamed, before)[0] == 409
+        config_file.write_text(text.replace(original.project_id, reassigned.project_id), encoding="utf-8")
+        (agy_projects_dir() / f"{reassigned.project_id}.json").write_text(
+            json.dumps({"id": reassigned.project_id, "projectResources": {}}), encoding="utf-8"
+        )
+        moved = fetch(server, reassigned)
+        assert [item["session_id"] for item in moved] == [different["session_id"]]
+        assert cli_choices(reassigned) == moved
+        assert confirm(server, renamed, after)[0] == 400
+        assert confirm(server, reassigned, after)[0] == 409
+        assert confirm(server, reassigned, moved)[0] == 200
+    state = json.loads(state_path(home).read_bytes())
+    assert state["sessions"][:2] == old_rows
+    assert state["sessions"][-1]["agy_project_id"] == reassigned.project_id
+    assert state["sessions"][-1]["proc_state"] == "dead"

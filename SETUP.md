@@ -118,6 +118,8 @@ A completed native preview can have zero eligible conversations or still be bloc
 
 A bound continuation is eligible when it has no queued or running task, no live worker or spawning/ready/busy process state, and the slot is inactive and has cooled for at least 24 hours (or the longer configured grace period). Review each binding’s last activity, native ID presence and last task status. In the dashboard, select individual rows and type the exact slot name. This releases only the selected Bridge continuations and retains the task history and AGY conversations. A successful release invalidates the previous preview. Request a fresh preview before any live cleanup.
 
+History still present when a binding is manually released stays readable after restarts. Bridge retains its session index, task and request records, and existing transcript, result and receipt files outside the ordinary history limits. Storage can grow as more bindings are manually released. Earlier closure markers keep their original retention behavior, as do closures produced by native cleanup.
+
 The CLI uses the same candidate calculation and verifies the same selected snapshots. List and review first, then supply one option per selected binding:
 
 ```text
@@ -125,7 +127,7 @@ agent-bridge agy-slots list-bindings blue
 agent-bridge agy-slots release-bindings blue --project-id <project-id> --confirm blue --binding <session-id>=<snapshot>
 ```
 
-The HTTP dashboard routes expose the same contract. `GET /api/agy/slots` returns each slot’s `binding_release.candidates` and reports unverifiable worker records separately. Send `POST /api/agy/slots/bindings/release` with the dashboard Origin and CSRF token, the `slot`, `project_id`, exact slot name as `confirm`, and an explicit `bindings` array of selected `session_id` and `snapshot` pairs. A stale or no longer eligible selection is rejected atomically. Refresh and review the new state before trying again. The previous separate interrupted/failed confirmation payloads no longer apply.
+The HTTP dashboard routes expose the same contract. `GET /api/agy/slots` returns each slot’s `binding_release.candidates` and reports unverifiable worker records separately. Send `POST /api/agy/slots/bindings/release` with the dashboard Origin and CSRF token, the `slot`, `project_id`, exact current slot name as `confirm`, and an explicit `bindings` array of selected `session_id` and `snapshot` pairs. The project UUID identifies its bindings after a slot rename. A stale or no longer eligible selection is rejected atomically. Refresh and review the new state before trying again. The previous separate interrupted/failed confirmation payloads no longer apply.
 
 Reconnect older Bridge clients after upgrading and before releasing bindings or running live cleanup so all writers honor closed bindings. Live cleanup permanently deletes eligible conversations. Send `{"slot":"blue","dry_run":false,"confirm":"blue","preview_operation_id":"<operation_id from the latest preview>"}` after confirmation. The preview ID is required for idle bindings. Bridge rechecks the bindings and all preview targets before the first delete. A missing or newly ineligible target stops the run. New candidates wait for another preview. Only acknowledged deletes end the corresponding bindings, listed in `closed_session_ids`. Closed bindings follow normal history retention. A Windows residual can still require separate file recovery.
 
