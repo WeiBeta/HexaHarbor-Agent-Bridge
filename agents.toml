@@ -114,6 +114,9 @@ discover_proxy = true
 idle_exit_sec = 0
 # Keep the bridge pure: do not auto-write SKILL.md into host skill directories on startup.
 auto_install_skill = false
+# Optional Windows workspace admission. Set both in the local overlay.
+# managed_work_root = "X:/Workspaces"
+# managed_volume_id = "01234567-89ab-4cde-8123-456789abcdef"
 
 [coordinator]
 # How eagerly the coordinator should dispatch to workers.

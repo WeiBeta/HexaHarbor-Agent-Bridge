@@ -39,11 +39,14 @@ INSTRUCTIONS = (
     "Agent Bridge is a neutral local multi-agent communication bridge.\n"
     "Hard rules: reach workers only through these MCP tools — never launch "
     "worker CLIs or GUIs directly. dispatch_task.cwd and dispatch_ticket.cwd "
-    "must be this conversation's project folder (absolute), not the Bridge "
-    "install directory.\n"
+    "must be the explicitly assigned existing task workspace (absolute). "
+    "Do not infer it from the Bridge install directory or the coordinator's own directory. "
+    "Follow-up cwd must match the existing session.\n"
     "Call list_agents first to discover available workers and read "
     "coordinator.mode, coordinator.instructions, coordinator.runtime_context, "
-    "and coordinator.dispatch_enabled. Each agents[] row includes quota "
+    "coordinator.dispatch_enabled, and coordinator.managed_work_root when configured. "
+    "Use the local instructions for workspace selection. Stop if the assigned workspace is unavailable. "
+    "Each agents[] row includes quota "
     "(ok/exhausted/unknown): unknown means Bridge could not read it, not that "
     "it is empty; an exhausted worker will likely fail. Quota is advisory "
     "information, not a routing rule — the active agent model and "
@@ -78,7 +81,7 @@ def _error(exc: Exception) -> dict[str, Any]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_agents(ctx: Context, include_models: bool = False) -> dict[str, Any]:
-    """List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled). Call this first. Set include_models=true to query the installed AGY CLI for exact model IDs and dispatch instructions in model_catalog (no model turn). Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
+    """List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled, and the managed work root and expected volume identity when configured). Call this first. Set include_models=true to query the installed AGY CLI for exact model IDs and dispatch instructions in model_catalog (no model turn). Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
     try:
         registry = _registry(ctx)
         agents = await registry.list_agents(include_models=include_models)
@@ -119,7 +122,7 @@ async def dispatch_task(
     user_requested: bool = False,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Start a worker turn. cwd is this coordinator conversation's project (absolute). model/effort are optional coordinator choices (off|low|medium|high|max; xhigh is agy-only; agy: --model/--effort/--mode/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: legacy demo spawn env + respawn on change, native --profile acp session/set_config_option; codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task while retained (persists across single-instance restarts, not shared with concurrent instances); different arguments are rejected. Normal dispatch validation still applies. Returns immediately."""
+    """Start a worker turn. cwd is the explicitly assigned existing task workspace (absolute). model/effort are optional coordinator choices (off|low|medium|high|max; xhigh is agy-only; agy: --model/--effort/--mode/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: legacy demo spawn env + respawn on change, native --profile acp session/set_config_option; codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task while retained (persists across single-instance restarts, not shared with concurrent instances); different arguments are rejected. Normal dispatch validation still applies. Returns immediately."""
     try:
         result = await _registry(ctx).dispatch_task(
             agent=agent,
@@ -153,7 +156,7 @@ async def dispatch_ticket(
     user_requested: bool = False,
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Dispatch a self-contained work ticket to a local worker (default antigravity; also supports codex, cursor, etc.), wait up to timeout_sec, and return the structured receipt directly (also saved under receipts/<task_id>.json). Pass session_id to continue/rework in the same worker conversation. Pass a UUID request_id for idempotent retries. If the ticket exceeds timeout_sec, status='running' and task_id are returned so you can continue with wait_task and get_result. Rejected when coordinator.dispatch_enabled is false."""
+    """Dispatch a self-contained work ticket to a local worker (default antigravity; also supports codex, cursor, etc.), wait up to timeout_sec, and return the structured receipt directly (also saved under receipts/<task_id>.json). Give the explicitly assigned existing task workspace as absolute cwd. Pass session_id to continue/rework in the same worker conversation. Pass a UUID request_id for idempotent retries. If the ticket exceeds timeout_sec, status='running' and task_id are returned so you can continue with wait_task and get_result. Rejected when coordinator.dispatch_enabled is false."""
     try:
         result = await _registry(ctx).dispatch_ticket(
             agent=agent,

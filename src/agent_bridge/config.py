@@ -315,6 +315,20 @@ class ServerConfig(BaseModel):
     idle_exit_sec: int = 0
     auto_install_skill: bool = False
     enabled_agents: list[str] = Field(default_factory=list)
+    managed_work_root: Path | None = None
+    managed_volume_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def _validate_managed_workspace(self) -> ServerConfig:
+        root = self.managed_work_root
+        if (root is None) != (self.managed_volume_id is None):
+            raise ValueError("managed_work_root and managed_volume_id must be configured together")
+        if root is not None:
+            if not root.is_absolute() or ".." in root.parts:
+                raise ValueError("managed_work_root must be an absolute path without parent traversal")
+            if os.name == "nt" and len(root.drive) != 2:
+                raise ValueError("managed_work_root must use a local Windows drive letter")
+        return self
 
 
 class QuotaConfig(BaseModel):
@@ -502,6 +516,9 @@ def _coerce_server(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(raw_enabled, str)
             else [str(item) for item in raw_enabled if str(item).strip()]
         )
+    for key in ("managed_work_root", "managed_volume_id"):
+        if key in block:
+            out[key] = block[key]
     return out
 
 

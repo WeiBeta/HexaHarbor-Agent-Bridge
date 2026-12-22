@@ -2215,7 +2215,9 @@
     );
     const cleanerDropped = prevAvail && !nextAvail;
 
-    if (projectRebound || statusChanged || guardChanged || previewMismatch || cleanerDropped) {
+    const previewExpired = nextSlot.preview_expired ||
+      (prevSlot && prevSlot.binding_release_epoch !== nextSlot.binding_release_epoch);
+    if (projectRebound || statusChanged || guardChanged || previewMismatch || cleanerDropped || previewExpired) {
       invalidateAgyConfirmState({ clearPreview: true, markInvalidated: true });
     } else if (nextStatus !== "releasable" && (state.agyConfirmText || state.agyModalOpen)) {
       invalidateAgyConfirmState({ clearPreview: false, markInvalidated: true });
@@ -2223,7 +2225,11 @@
   }
 
   async function postAgySlotCleanup(payload) {
-    const res = await fetch("/api/agy/slots/cleanup", {
+    return postAgySlotAction("/api/agy/slots/cleanup", payload);
+  }
+
+  async function postAgySlotAction(path, payload) {
+    const res = await fetch(path, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -3155,6 +3161,87 @@
     }
   }
 
+  function agyBindingTaskLabel(status) {
+    const key = "agySlots.bindingStatus_" + status;
+    const label = t(key);
+    return label === key ? status : label;
+  }
+
+  function renderAgyBindingRelease(slot) {
+    const view = slot.binding_release;
+    if (!view) return null;
+    const box = agyEl("section", { className: "agy-action-box", attrs: { "data-agy-binding-release": "" } },
+      agyEl("div", { className: "agy-action-box-title", text: t("agySlots.bindingReleaseTitle") }),
+      agyEl("div", { className: "small-note", text: t("agySlots.bindingReleaseHint") }));
+    if (view.error && view.error !== "slot is active or cooling") {
+      box.appendChild(agyEl("div", { className: "agy-notice agy-notice-warn", text: trBackend(view.error) }));
+    }
+    for (const [id, reason] of Object.entries(view.unverified || {})) {
+      box.appendChild(agyEl("div", { className: "agy-notice agy-notice-warn", text: id + " · " + trBackend(reason) }));
+    }
+    if (!view.candidates?.length) {
+      box.appendChild(agyEl("div", { className: "small-note", text: t("agySlots.bindingReleaseEmpty") }));
+      return box;
+    }
+
+    const rows = view.candidates.map((item, idx) => {
+      const check = agyEl("input", { attrs: { type: "checkbox", id: "agy-binding-" + idx,
+        "data-agy-binding-id": item.session_id } });
+      const details = [
+        t("agySlots.colLastActiveAt") + ": " + (item.last_active_at ? fmtTime(item.last_active_at) : "—"),
+        item.has_native_id ? t("agySlots.bindingHasNative") : t("agySlots.bindingNoNative"),
+        item.last_task_status ? agyBindingTaskLabel(item.last_task_status) : t("agySlots.bindingNoTask"),
+      ];
+      box.appendChild(agyEl("div", { className: "agy-row-card" },
+        agyEl("label", { className: "agy-kv-pair", attrs: { for: check.id } },
+          check, agyEl("span", { className: "agy-kv-value mono", text: item.session_id })),
+        agyEl("span", { className: "small-note agy-kv-value", text: details.join(" · ") })));
+      return { check, session_id: item.session_id, snapshot: item.snapshot };
+    });
+    const form = agyEl("form", { className: "agy-list-box" });
+    const label = agyEl("label", { text: t("agySlots.bindingConfirm", { slot: slot.name }) });
+    const input = agyEl("input", { attrs: { type: "text", id: "agy-binding-confirm", autocomplete: "off" } });
+    label.setAttribute("for", "agy-binding-confirm");
+    const button = agyEl("button", { className: "btn", text: t("agySlots.bindingReleaseSubmit"),
+      attrs: { type: "submit" } });
+    const selected = () => rows.filter(({ check }) => check.checked);
+    const update = () => {
+      button.disabled = state.agyBusyMode !== null || input.value !== slot.name || selected().length === 0;
+    };
+    rows.forEach(({ check }) => check.addEventListener("change", update));
+    input.addEventListener("input", update);
+    update();
+    form.appendChild(label);
+    form.appendChild(input);
+    form.appendChild(button);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (button.disabled || state.agyBusyMode !== null) return;
+      const bindings = selected().map(({ session_id, snapshot }) => ({ session_id, snapshot }));
+      if (!bindings.length || input.value !== slot.name) return;
+      state.agyBusyMode = "release";
+      renderAgySlots({ preserveInputs: false });
+      try {
+        const response = await postAgySlotAction("/api/agy/slots/bindings/release",
+          { slot: slot.name, project_id: slot.project_id, confirm: input.value, bindings });
+        if (!response.ok || response.data?.ok !== true) {
+          showToast(t("agySlots.bindingReleaseFailed", { error: trBackend(response.data?.error || "HTTP " + response.status) }), true);
+        } else {
+          invalidateAgyConfirmState({ markInvalidated: true });
+          showToast(t("agySlots.bindingReleaseDone", { count: response.data.released_session_ids.length }));
+        }
+      } catch (error) {
+        showToast(t("agySlots.bindingReleaseFailed", { error: error?.message || "network error" }), true);
+      } finally {
+        await loadAgySlots();
+        state.agyBusyMode = null;
+        renderAgySlots({ preserveInputs: false });
+      }
+    });
+    box.appendChild(form);
+    return box;
+  }
+
   function renderAgySlots(opts = {}) {
     const root = $("agy-slots-root");
     const stateBadge = $("agy-slots-state-badge");
@@ -3631,9 +3718,13 @@
 
     workbench.appendChild(agyEl("div", { className: "agy-action-grid" }, previewBox, liveBox));
 
+    const bindingRelease = renderAgyBindingRelease(selected);
+    if (bindingRelease) workbench.appendChild(bindingRelease);
+
     // Structured receipt viewer(s)
     const receiptWrap = agyEl("div", { id: "agy-receipt-section", className: "agy-list-box" });
-    if (state.agyLastAction && state.agyLastAction.slot === selected.name) {
+    if (state.agyLastAction && state.agyLastAction.slot === selected.name &&
+        state.agyLastAction.project_id === selected.project_id) {
       const currentReceipt = renderAgyReceiptCard(state.agyLastAction.payload, {
         httpStatus: state.agyLastAction.httpStatus,
         title: t("agySlots.receiptCurrentTitle"),
@@ -3641,9 +3732,9 @@
       });
       if (currentReceipt) receiptWrap.appendChild(currentReceipt);
     }
-    const savedCleanup =
-      selected.last_cleanup ||
-      (data.last_cleanup && data.last_cleanup.slot === selected.name ? data.last_cleanup : null);
+    const savedCleanup = selected.last_cleanup ||
+      (data.last_cleanup?.slot === selected.name && data.last_cleanup.project_id === selected.project_id
+        ? data.last_cleanup : null);
     if (savedCleanup) {
       const isDuplicateCurrent =
         state.agyLastAction &&

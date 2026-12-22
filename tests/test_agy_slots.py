@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import http.client
 import io
 import json
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import uuid
 from dataclasses import replace
@@ -15,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import psutil
 import pytest
 
 from agent_bridge import agy_slot_worker, agy_slots
@@ -3464,3 +3468,715 @@ def test_repeated_get_after_interrupted_move_keeps_physical_progress_unknown(ena
     with pytest.raises(SlotCleanupConflictError):
         run_slot(home, spec, unexpected_runner, dry_run=False)
     assert operation_ids == [operation_id]
+
+
+def _release_rows(home, spec, now=FIXED_NOW):
+    return agy_slots.list_agy_binding_releases(home, spec.name, now=now)["candidates"]
+
+
+def _selected(rows):
+    return [{"session_id": row["session_id"], "snapshot": row["snapshot"]} for row in rows]
+
+
+def _release(home, spec, rows, now=FIXED_NOW):
+    return agy_slots.release_agy_bindings(
+        home, spec.name, project_id=spec.project_id, confirm=spec.name, bindings=_selected(rows), now=now
+    )
+
+
+def _release_binding(home, spec, *, cid=None, **extra):
+    return {
+        **idle_binding(home, spec, cid),
+        "session_id": "sess_" + uuid.uuid4().hex,
+        "owner_pid": os.getpid(),
+        "native_session_id": cid,
+        **extra,
+    }
+
+
+def _release_task(row, *, status="failed", **extra):
+    return Task(
+        task_id="task_" + uuid.uuid4().hex,
+        session_id=row["session_id"],
+        agent=row["agent"],
+        cwd=row["cwd"],
+        message="synthetic",
+        status=status,
+        **extra,
+    ).model_dump(mode="json")
+
+
+@contextlib.contextmanager
+def _release_dashboard(home, now, *, runner=unexpected_runner):
+    from agent_bridge.dashboard_server import create_dashboard_server
+
+    with create_dashboard_server(
+        home=home,
+        port=0,
+        backfill=False,
+        agy_cleaner_runner=runner,
+        agy_projects_dir_override=agy_projects_dir(),
+        agy_now_fn=lambda: now,
+    ) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+def _release_http(server, method, path="/api/agy/slots", payload=None, *, origin=None, csrf=None):
+    with contextlib.closing(http.client.HTTPConnection(server.bound_host, server.bound_port, timeout=5)) as conn:
+        conn.request(
+            method,
+            path,
+            body=json.dumps(payload) if payload is not None else None,
+            headers={
+                "Origin": origin or server.url,
+                "Content-Type": "application/json",
+                "X-Bridge-CSRF": server.csrf_token if csrf is None else csrf,
+            },
+        )
+        result = conn.getresponse()
+        return result.status, json.load(result)
+
+
+def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, monkeypatch):
+    home = enabled_home
+    cfg = load_config(home).get("antigravity").agy_slots
+    now = next(
+        instant
+        for n in range(3)
+        if _find_roles_for_now(cfg, instant := FIXED_NOW + timedelta(days=n))["releasable"] == SLOT_C
+    )
+    legacy = _release_binding(home, SLOT_C, last_active_at=(now - timedelta(minutes=1)).isoformat())
+    for field in ("agy_first_task_id", "agy_reused", "agy_native_identity_conflict"):
+        legacy.pop(field)
+    old_task = _release_task(legacy, error="bridge_restarted", finished_at=now.isoformat())
+    old_task.pop("agy_launch_attempted")
+    old_task.pop("agy_launch_persistence_required")
+    conflicted = _release_binding(
+        home, SLOT_C, cid=str(uuid.uuid4()), agy_native_identity_conflict=True, agy_reused=True
+    )
+    orphan = _release_binding(home, SLOT_C, cid=str(uuid.uuid4()))
+    cancelled, timed_out, ordinary, no_history = (_release_binding(home, SLOT_C) for _ in range(4))
+    timed_out.update(turns=12, agy_reused=True)
+    no_history.pop("last_active_at")
+    eligible = [legacy, conflicted, orphan, cancelled, timed_out, ordinary, no_history]
+    pending = _release_binding(home, SLOT_C)
+    untouched = [
+        _release_binding(home, SLOT_A),
+        _release_binding(home, SLOT_B),
+        pending,
+        _release_binding(home, SLOT_C, proc_state="busy"),
+        _release_binding(home, SLOT_C, agy_project_id=str(uuid.uuid4())),
+        _release_binding(home, SLOT_C, proc_state="dead", agy_cleanup_id=str(uuid.uuid4())),
+    ]
+    tasks = [
+        old_task,
+        _release_task(cancelled, status="cancelled", agy_launch_attempted=True, finished_at=now.isoformat()),
+        _release_task(timed_out, error="turn_timeout", agy_launch_attempted=True, finished_at=now.isoformat()),
+        _release_task(ordinary, error="transport failure", agy_launch_attempted=False),
+        _release_task(pending, status="queued"),
+    ]
+    payload = {"sessions": [*eligible, *untouched], "tasks": tasks, "requests": []}
+    atomic_write_json(state_path(home), payload)
+    trace_dir = home / "transcripts"
+    cid = str(uuid.uuid4())
+    transcript = trace_dir / f"{legacy['session_id']}.jsonl"
+    events = [{"type": "prompt_sent", "data": {}}]
+    events.append({"type": "raw", "data": {"payload": {"event": "init", "init": {"conversationId": cid}}}})
+    events.extend(
+        {"type": "message_chunk", "data": {"payload": {"event": "step_update", "conversationId": cid}}}
+        for _ in range(67)
+    )
+    events.extend({"type": "tool_call", "data": {"truncated": True}} for _ in range(5))
+    trace_bytes = "".join(json.dumps(event) + "\n" for event in events).encode()
+    transcript.write_bytes(trace_bytes)
+    bad_trace = trace_dir / f"{timed_out['session_id']}.jsonl"
+    bad_trace.write_bytes(b'{"type":' + b"?" * 300_000)
+
+    _write_slot_overlay(home, cleaner_mode="disabled")
+    (agy_projects_dir() / f"{SLOT_C.project_id}.json").unlink()
+    monkeypatch.setattr(agy_slots, "_running_agy_cli_processes", unexpected_runner)
+    monkeypatch.setattr(agy_slots, "_windows_residuals", unexpected_runner)
+    monkeypatch.setattr(psutil.Process, "kill", unexpected_runner)
+    original_open = Path.open
+
+    def reject_transcript_reads(path, *args, **kwargs):
+        if path.parent == trace_dir:
+            pytest.fail("release opened a historical transcript")
+        return original_open(path, *args, **kwargs)
+
+    route = "/api/agy/slots/bindings/release"
+    with monkeypatch.context() as guard, _release_dashboard(home, now) as server:
+        guard.setattr(Path, "open", reject_transcript_reads)
+        code, status = _release_http(server, "GET")
+        assert code == 200
+        [slot] = [r for r in status["slots"] if r["name"] == SLOT_C.name]
+        assert slot["status"] == "unknown" and not status["cleaner"]["available"]
+        candidates = slot["binding_release"]["candidates"]
+        assert {item["session_id"] for item in candidates} == {row["session_id"] for row in eligible}
+        assert {item["last_task_status"] for item in candidates} == {None, "failed", "cancelled"}
+        assert any(item["has_native_id"] for item in candidates)
+        assert any(item["last_active_at"] is None for item in candidates)
+        selection = candidates[:-1]
+        confirm = {
+            "slot": SLOT_C.name,
+            "project_id": SLOT_C.project_id,
+            "confirm": SLOT_C.name,
+            "bindings": _selected(selection),
+        }
+        before = state_path(home).read_bytes()
+        assert _release_http(server, "POST", route, confirm, csrf="wrong")[0] == 403
+        assert _release_http(server, "POST", route, confirm, origin="http://localhost:1")[0] == 403
+        assert _release_http(server, "POST", route, {**confirm, "acknowledge_unknown_native_session": "old"})[0] == 400
+        assert _release_http(server, "POST", route, {**confirm, "confirm": "SLOTC"})[0] == 400
+        assert state_path(home).read_bytes() == before
+        code, result = _release_http(server, "POST", route, confirm)
+        assert code == 200 and result["effect"] == "release_bridge_continuation_only"
+        assert result["released_session_ids"] == [item["session_id"] for item in selection]
+        now_closed = state_path(home).read_bytes()
+        assert _release_http(server, "POST", route, confirm)[0] == 409
+        assert state_path(home).read_bytes() == now_closed
+    after = json.loads(state_path(home).read_bytes())
+    assert after["tasks"] == tasks
+    assert after["agy_binding_release_epochs"] == {SLOT_C.project_id: result["operation_id"]}
+    chosen = set(result["released_session_ids"])
+    assert after["sessions"] == [
+        {**row, "proc_state": "dead", "agy_cleanup_id": result["operation_id"]} if row["session_id"] in chosen else row
+        for row in payload["sessions"]
+    ]
+    assert transcript.read_bytes() == trace_bytes and bad_trace.stat().st_size > 300_000
+
+
+@pytest.mark.parametrize("grace_hours", [12, 24, 36])
+def test_binding_release_slot_cooldown_is_exact_and_uses_24_hour_floor(enabled_home, grace_hours):
+    home = enabled_home
+    spec = releasable_slot(home)
+    _write_slot_overlay(home, grace_hours=grace_hours)
+    cfg = load_config(home).get("antigravity").agy_slots
+    _, schedule = compute_slot_schedule(cfg, now=FIXED_NOW)
+    [timing] = [timing for timing in schedule if timing.spec == spec]
+    assert timing.last_active_end is not None
+    cutoff = timing.last_active_end.astimezone(UTC) + timedelta(hours=max(24, grace_hours))
+    row = _release_binding(home, spec)
+    atomic_write_json(state_path(home), {"sessions": [row], "tasks": []})
+    assert _release_rows(home, spec, cutoff - timedelta(microseconds=1)) == []
+    candidates = _release_rows(home, spec, cutoff)
+    assert len(candidates) == 1
+    with pytest.raises(SlotCleanupConflictError, match="active or cooling"):
+        _release(home, spec, candidates, cutoff + timedelta(days=1))
+    with pytest.raises(SlotCleanupConflictError, match="refresh the selection"):
+        _release(home, spec, candidates, cutoff + timedelta(days=3))
+    assert _release(home, spec, candidates, cutoff)["released_session_ids"] == [row["session_id"]]
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "running",
+        "queued",
+        "spawning",
+        "ready",
+        "busy",
+        "registered_pid",
+        "session_pid",
+        "unverified_pid",
+        "invalid_registry",
+        "native_changed",
+        "activity_changed",
+    ],
+)
+def test_binding_release_rejects_stale_batch_atomically(enabled_home, monkeypatch, guard):
+    from agent_bridge.paths import pids_path
+
+    home = enabled_home
+    spec = releasable_slot(home)
+    left = _release_binding(home, spec, cid=str(uuid.uuid4()))
+    right = _release_binding(home, spec)
+    state = {"sessions": [left, right], "tasks": []}
+    atomic_write_json(state_path(home), state)
+    rows = _release_rows(home, spec)
+    assert len(rows) == 2
+    pid = 809212
+
+    def process(candidate):
+        assert candidate == pid
+        if guard == "unverified_pid":
+            raise psutil.AccessDenied(pid)
+        return SimpleNamespace(is_running=lambda: True, create_time=lambda: 123.25, exe=lambda: "agy.exe")
+
+    monkeypatch.setattr(agy_slots.psutil, "Process", process)
+    if guard in {"running", "queued"}:
+        state["tasks"] = [_release_task(right, status=guard)]
+    elif guard in {"spawning", "ready", "busy"}:
+        right["proc_state"] = guard
+    elif guard in {"registered_pid", "unverified_pid"}:
+        atomic_write_json(
+            pids_path(home), {right["session_id"]: {"pid": pid, "create_time": 123.25, "image_name": "agy.exe"}}
+        )
+    elif guard == "invalid_registry":
+        pids_path(home).write_text("{", encoding="utf-8")
+    elif guard == "session_pid":
+        right.update(pid=pid, pid_create_time=123.25, image_name="agy.exe")
+    elif guard == "native_changed":
+        left["native_session_id"] = str(uuid.uuid4())
+    else:
+        right["last_active_at"] = FIXED_NOW.isoformat()
+    atomic_write_json(state_path(home), state)
+    before = state_path(home).read_bytes()
+    with pytest.raises(SlotCleanupConflictError) as failure:
+        _release(home, spec, rows)
+    if guard == "unverified_pid":
+        assert "pids.json" in str(failure.value)
+    if guard == "invalid_registry":
+        assert "registry is unreadable" in str(failure.value)
+    assert state_path(home).read_bytes() == before
+
+
+def test_binding_release_ignores_recycled_pid_and_live_registry_owner(enabled_home, monkeypatch):
+    from agent_bridge.paths import pids_path
+
+    home = enabled_home
+    spec = releasable_slot(home)
+    session = _release_binding(home, spec, owner_pid=881, pid=881)
+    other = _release_binding(home, spec, pid=882, pid_create_time=123.5, image_name="agy.exe")
+    atomic_write_json(state_path(home), {"sessions": [session, other], "tasks": []})
+    atomic_write_json(
+        pids_path(home),
+        {
+            session["session_id"]: {"owner_pid": 881},
+            other["session_id"]: {"pid": 882, "create_time": 123.5, "image_name": "agy.exe"},
+        },
+    )
+    monkeypatch.setattr(
+        agy_slots.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            is_running=lambda: True, create_time=lambda: 124.5, exe=lambda: "bridge.exe" if pid == 881 else "agy.exe"
+        ),
+    )
+    assert set(_release(home, spec, _release_rows(home, spec))["released_session_ids"]) == {
+        session["session_id"],
+        other["session_id"],
+    }
+
+
+def test_binding_release_cli_lists_and_never_defaults_to_all(enabled_home, capsys, monkeypatch):
+    from agent_bridge.cli import main
+
+    home = enabled_home
+    config = load_config(home).get("antigravity").agy_slots
+    spec = _find_roles_for_now(config, datetime.now(UTC))["releasable"]
+    monkeypatch.setenv("AGENT_BRIDGE_HOME", str(home))
+    monkeypatch.delenv("AGENT_BRIDGE_PARENT_CONTEXT", raising=False)
+    rows = [_release_binding(home, spec), _release_binding(home, spec, cid=str(uuid.uuid4()))]
+    atomic_write_json(state_path(home), {"sessions": rows, "tasks": []})
+    main(["agy-slots", "list-bindings", spec.name])
+    index = json.loads(capsys.readouterr().out)
+    [first, second] = index["candidates"]
+    args = ["agy-slots", "release-bindings", spec.name, "--confirm", spec.name, "--project-id", spec.project_id]
+    before = state_path(home).read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 2 and state_path(home).read_bytes() == before
+    capsys.readouterr()
+    main([*args, "--binding", f"{first['session_id']}={first['snapshot']}"])
+    assert json.loads(capsys.readouterr().out)["released_session_ids"] == [first["session_id"]]
+    main(["agy-slots", "list-bindings", spec.name])
+    assert json.loads(capsys.readouterr().out)["candidates"] == [second]
+
+
+def drive_agy_restart(
+    profile, spec, boundary, events, native_id, request_id, other_sessions=(), *, queue_delay=0, stream_delay=0
+):
+    from agent_bridge.paths import transcript_path
+
+    home = profile / "bridge"
+    _write_slot_overlay(home)
+    _write_projects(profile / ".gemini/config/projects")
+    (profile / "work").mkdir()
+    if other_sessions:
+        atomic_write_json(state_path(home), {"sessions": list(other_sessions), "tasks": []})
+    case = profile / "case.json"
+    atomic_write_json(
+        case,
+        {
+            "slot": spec.name,
+            "boundary": boundary,
+            "native_events": events,
+            "native_id": native_id,
+            "request_id": request_id,
+            "queue_delay": queue_delay,
+            "stream_delay": stream_delay,
+        },
+    )
+    src = Path(__file__).resolve().parents[1] / "src"
+    result = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).with_name("agy_restart_driver.py")), str(case)],
+        env={**os.environ, "PYTHONPATH": str(src), "AGENT_BRIDGE_HOME": str(home)},
+        cwd=profile,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert result.returncode in (0, 73), result.stderr
+    observed = json.loads(result.stdout)
+    saved = json.loads(state_path(home).read_bytes())
+    [task] = saved["tasks"]
+    target = next(row for row in saved["sessions"] if row["session_id"] == task["session_id"])
+    return result.returncode, observed, home, saved, transcript_path(target["session_id"], home)
+
+
+async def test_agy_native_identity_lands_before_hard_restart(tmp_path, monkeypatch):
+    from agent_bridge.adapters import antigravity
+    from agent_bridge.registry import Registry
+
+    cid = str(uuid.uuid4())
+    request_id = str(uuid.uuid4())
+    events = [{"event": "init", "init": {"conversationId": cid, "projectId": SLOT_A.project_id}}]
+    code, observed, home, saved, trace = drive_agy_restart(tmp_path, SLOT_A, "after_init", events, cid, request_id)
+    assert code == 73 and observed == {"boundary": "after_init", "spawns": 1, "prompts": 1}
+    before = saved["sessions"][0]["native_session_id"]
+    assert saved["tasks"][0]["status"] in {"queued", "running"}
+    monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    registry = Registry(home, load_config(home), runtime_context="coordinator")
+    await registry.start()
+    try:
+        [session] = list(registry.sessions.values())
+        [task] = list(registry.tasks.values())
+        assert task.error == "bridge_restarted"
+        assert before == session.native_session_id == cid
+        assert trace.is_file()
+        retry = await registry.dispatch_task(
+            "antigravity",
+            "synthetic prompt",
+            str(tmp_path / "work"),
+            user_requested=True,
+            request_id=request_id,
+        )
+        assert retry["reused"] and retry["task_id"] == task.task_id
+        commands = []
+        events = iter(
+            [
+                {"event": "init", "conversationId": cid},
+                {"event": "result", "result": {"status": "SUCCESS", "conversationId": cid, "response": "continued"}},
+            ]
+        )
+
+        async def fake_spawn(*args, **kwargs):
+            commands.append(args)
+            return proc
+
+        async def fake_readline():
+            event = next(events, None)
+            return json.dumps(event).encode() + b"\n" if event is not None else b""
+
+        async def noop():
+            return None
+
+        async def fake_wait():
+            return 0
+
+        async def fake_stderr(*args):
+            return ""
+
+        proc = SimpleNamespace(
+            pid=0,
+            returncode=0,
+            wait=fake_wait,
+            stdin=SimpleNamespace(write=lambda _: None, drain=noop, close=lambda: None),
+            stdout=SimpleNamespace(readline=fake_readline),
+        )
+        monkeypatch.setattr(antigravity, "resolve_command", lambda *_: ["synthetic-agy"])
+        monkeypatch.setattr(antigravity, "build_worker_env", lambda *a, **kw: {})
+        monkeypatch.setattr(antigravity.asyncio, "create_subprocess_exec", fake_spawn)
+        monkeypatch.setattr(AgyAdapter, "_drain_stderr", fake_stderr)
+        followup = await registry.dispatch_task(
+            "antigravity",
+            "synthetic continuation",
+            str(tmp_path / "work"),
+            session_id=session.session_id,
+            user_requested=True,
+        )
+        result = await registry.wait_task(followup["task_id"], timeout_sec=5)
+        assert result["status"] == "completed"
+        [command] = commands
+        assert command[command.index("--conversation") + 1] == cid and "--project" not in command
+    finally:
+        await registry.stop()
+
+
+@pytest.mark.parametrize(
+    "boundary", ["queued", "before_spawn", "legacy_buffered", "before_native_write", "write_failed"]
+)
+async def test_hard_restart_recovers_binding_with_or_without_native_identity(tmp_path, monkeypatch, boundary):
+    from agent_bridge.registry import Registry
+
+    cid = str(uuid.uuid4())
+    event = {"event": "init", "init": {"conversationId": cid}}
+    events = [] if boundary == "legacy_buffered" else [event]
+    code, observation, home, raw, _trace = drive_agy_restart(tmp_path, SLOT_B, boundary, events, cid, str(uuid.uuid4()))
+    assert code == (0 if boundary == "write_failed" else 73)
+    assert (
+        observation["spawns"]
+        == observation["prompts"]
+        == int(boundary in {"legacy_buffered", "before_native_write", "write_failed"})
+    )
+    [original] = raw["sessions"]
+    assert original["native_session_id"] is None
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
+    config = load_config(home)
+    now = next(
+        instant
+        for n in range(3)
+        if _find_roles_for_now(config.get("antigravity").agy_slots, instant := FIXED_NOW + timedelta(days=n))[
+            "releasable"
+        ]
+        == SLOT_B
+    )
+    registry = Registry(home, config, runtime_context="coordinator")
+    await registry.start()
+    try:
+        assert await registry.flush_state()
+        [row] = _release_rows(home, SLOT_B, now)
+        assert row["session_id"] == original["session_id"] and row["last_task_status"] == "failed"
+        assert _release(home, SLOT_B, [row], now)["released_session_ids"] == [row["session_id"]]
+        registry.save()
+        assert await registry.flush_state()
+        assert json.loads(state_path(home).read_bytes())["sessions"][0]["proc_state"] == "dead"
+    finally:
+        await registry.stop()
+
+
+async def test_binding_release_rechecks_running_registry_and_survives_stale_writes(enabled_home, monkeypatch):
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    spec = releasable_slot(home)
+    cid = str(uuid.uuid4())
+    old = _release_binding(home, spec, cid=cid, owner_pid=None)
+    atomic_write_json(state_path(home), {"sessions": [old], "tasks": []})
+    cfg = load_config(home)
+    registry = Registry(home, cfg, runtime_context="coordinator")
+    admitted = asyncio.Event()
+    finish = asyncio.Event()
+
+    class Gate(AgyAdapter):
+        async def run_turn(self, session, task):
+            from agent_bridge.models import TurnResult
+
+            admitted.set()
+            await finish.wait()
+            return TurnResult(text="synthetic", native_session_id=cid)
+
+    monkeypatch.setattr("agent_bridge.registry.build_adapter", lambda agent, *_: Gate(agent, home))
+    monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
+    await registry.start()
+    try:
+        assert await registry.flush_state()
+        rows = _release_rows(home, spec)
+        assert len(rows) == 1
+        ticket = await registry.dispatch_task(
+            "antigravity", "queued before confirmation", str(home), session_id=old["session_id"], user_requested=True
+        )
+        await asyncio.wait_for(admitted.wait(), timeout=5)
+        with pytest.raises(SlotCleanupConflictError, match="no longer eligible"):
+            _release(home, spec, rows)
+        finish.set()
+        result = await registry.wait_task(ticket["task_id"], timeout_sec=5)
+        assert result["status"] == "completed"
+        rows = _release_rows(home, spec)
+        assert len(rows) == 1
+        _release(home, spec, rows)
+        registry.save()
+        assert await registry.flush_state()
+        disk = json.loads(state_path(home).read_bytes())
+        assert disk["sessions"][0]["proc_state"] == "dead"
+        assert disk["sessions"][0]["native_session_id"] == cid
+        with pytest.raises(agy_slots.SlotGuardError, match=r"confirmed.*binding release"):
+            await registry.dispatch_task(
+                "antigravity", "never admitted", str(home), session_id=old["session_id"], user_requested=True
+            )
+    finally:
+        finish.set()
+        await registry.stop()
+    reopened = Registry(home, cfg, runtime_context="coordinator")
+    await reopened.start()
+    try:
+        assert reopened.sessions[old["session_id"]].proc_state is ProcState.dead
+        assert reopened.tasks[ticket["task_id"]].status is TaskStatus.completed
+    finally:
+        await reopened.stop()
+
+
+def test_binding_release_invalidates_preview_and_preserves_native_receipts(enabled_home):
+    home = enabled_home
+    spec = releasable_slot(home)
+    row = idle_binding(home, spec, "old")
+    atomic_write_json(state_path(home), {"sessions": [row], "tasks": []})
+    preview = run_slot(home, spec, preview_one)
+    receipts_path = agy_slots.agy_slot_receipts_path(home)
+    old_receipts = receipts_path.read_bytes()
+    assert preview["outcome"] == "completed" and preview["receipt_saved"]
+    _release(home, spec, _release_rows(home, spec))
+    [slot] = [row for row in overview(home)["slots"] if row["name"] == spec.name]
+    assert slot["preview_expired"] and slot["last_cleanup"]["operation_id"] == preview["operation_id"]
+    assert receipts_path.read_bytes() == old_receipts
+    with pytest.raises(SlotCleanupConflictError, match="preview"):
+        cleanup_agy_slot(
+            home,
+            spec.name,
+            dry_run=False,
+            confirm=spec.name,
+            preview_operation_id=preview["operation_id"],
+            now=FIXED_NOW,
+            projects_dir=agy_projects_dir(),
+            cleaner_runner=unexpected_runner,
+        )
+    repeat = run_slot(home, spec, preview_one)
+    assert repeat["outcome"] == "completed"
+    [slot] = [row for row in overview(home)["slots"] if row["name"] == spec.name]
+    assert not slot["preview_expired"]
+
+
+_BINDING_BROWSER = r"""
+const assert = require("node:assert/strict");
+const [, , endpoint, url, slot, encodedIds] = process.argv;
+const ids = JSON.parse(encodedIds);
+const ws = new WebSocket(endpoint);
+const requests = new Map();
+let sequence = 0;
+const errors = [];
+
+function cdp(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    requests.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+ws.addEventListener("message", ({ data }) => {
+  const response = JSON.parse(data);
+  if (response.method === "Runtime.exceptionThrown") errors.push(response.params.exceptionDetails.text);
+  const waiting = requests.get(response.id);
+  if (!waiting) return;
+  requests.delete(response.id);
+  if (response.error) waiting.reject(Error(response.error.message));
+  else waiting.resolve(response.result);
+});
+
+async function evaluate(pageFn, ...args) {
+  const response = await cdp("Runtime.evaluate", {
+    expression: "(" + pageFn.toString() + ")(..." + JSON.stringify(args) + ")",
+    returnByValue: true,
+  });
+  if (response.exceptionDetails) throw Error(JSON.stringify(response.exceptionDetails));
+  return response.result.value;
+}
+
+async function waitFor(pageFn, ...args) {
+  for (let retries = 0; retries < 200; retries++) {
+    const result = await evaluate(pageFn, ...args);
+    if (result) return result;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  throw Error("Timed out: " + pageFn + " " + JSON.stringify(args));
+}
+
+async function main() {
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve);
+    ws.addEventListener("error", reject);
+  });
+  await cdp("Page.enable");
+  await cdp("Runtime.enable");
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 375, height: 860, deviceScaleFactor: 1, mobile: false });
+  await cdp("Page.navigate", { url });
+  await waitFor(() => document.documentElement.getAttribute("data-i18n-ready") === "1");
+  assert.equal(await evaluate(() => document.querySelector('.tab[data-tab="storage"]').click()), undefined);
+  await waitFor(() => document.querySelector(".agy-slot-card"));
+  await evaluate((slot) => [...document.querySelectorAll(".agy-slot-card")]
+    .find((card) => card.querySelector(".agy-slot-name").textContent === slot).click(), slot);
+
+  async function release(locale, heading, selection) {
+    await evaluate((locale) => document.querySelector('#lang-switch [data-locale="' + locale + '"]').click(), locale);
+    const info = await waitFor((lang, heading, selection) => {
+      const panel = document.querySelector("[data-agy-binding-release]");
+      if (document.documentElement.lang !== lang || !panel?.textContent.includes(heading)) return null;
+      const boxes = [...panel.querySelectorAll("input[type=checkbox]")];
+      if (!selection.every(id => boxes.some(box => box.dataset.agyBindingId === id))) return null;
+      const button = panel.querySelector("button[type=submit]");
+      return {
+        selected: boxes.filter(e => e.checked).length,
+        disabled: button.disabled,
+        rootOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        panelOverflow: panel.scrollWidth - panel.clientWidth,
+        overflow: [...document.querySelectorAll("body *")].filter(e => e.getBoundingClientRect().right > innerWidth + 1).slice(0, 20).map(e => [e.tagName, e.id, e.className, e.closest("section,[id]")?.id, e.textContent.slice(0, 40), Math.round(e.getBoundingClientRect().right)]),
+      };
+    }, locale, heading, selection);
+    assert.ok(info.rootOverflow <= 1 && info.panelOverflow <= 1, JSON.stringify(info));
+    assert.equal(info.selected, 0);
+    assert.equal(info.disabled, true);
+    const released = await evaluate((slot, selection) => {
+      const panel = document.querySelector("[data-agy-binding-release]");
+      const button = panel.querySelector("button[type=submit]");
+      const confirm = panel.querySelector("#agy-binding-confirm");
+      for (const id of selection) panel.querySelector('[data-agy-binding-id="' + id + '"]').click();
+      if (!button.disabled) throw Error("Confirmation was optional");
+      confirm.value = slot;
+      confirm.dispatchEvent(new Event("input", { bubbles: true }));
+      if (button.disabled) throw Error("Valid explicit selection could not be confirmed");
+      button.click();
+      return true;
+    }, slot, selection);
+    assert.equal(released, true);
+    await waitFor((selection) => {
+      const panel = document.querySelector("[data-agy-binding-release]");
+      const remaining = [...(panel?.querySelectorAll("[data-agy-binding-id]") || [])].map(e => e.dataset.agyBindingId);
+      return remaining.length > 0 && selection.every(id => !remaining.includes(id));
+    }, selection);
+    return info;
+  }
+
+  const reports = [
+    await release("zh-CN", "关闭 Bridge 续聊入口", ids.slice(0, 1)),
+    await release("en", "Release Bridge continuations", ids.slice(1, 3)),
+  ];
+  assert.deepEqual(errors, []);
+  console.log(JSON.stringify(reports));
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => ws.close());
+"""
+
+
+def test_binding_release_real_browser_narrow_bilingual(enabled_home, chromium_layout):
+    home = enabled_home
+    spec = releasable_slot(home)
+    records = [_release_binding(home, spec, cid=str(uuid.uuid4()) if i % 2 else None) for i in range(4)]
+    tasks = [_release_task(records[1], status="completed"), _release_task(records[2], status="cancelled")]
+    atomic_write_json(state_path(home), {"sessions": records, "tasks": tasks})
+    node, endpoint = chromium_layout
+    script = home / "binding-browser.cjs"
+    script.write_text(_BINDING_BROWSER, encoding="utf-8")
+    with _release_dashboard(home, FIXED_NOW) as server:
+        result = subprocess.run(
+            [node, str(script), endpoint, server.url, spec.name, json.dumps([row["session_id"] for row in records])],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=40,
+        )
+        assert result.returncode == 0, result.stderr
+        assert len(json.loads(result.stdout)) == 2
+    after = json.loads(state_path(home).read_bytes())
+    assert [row["proc_state"] for row in after["sessions"]] == ["dead", "dead", "dead", "idle_unloaded"]
+    assert after["tasks"] == tasks

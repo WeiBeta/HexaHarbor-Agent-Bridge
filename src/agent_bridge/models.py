@@ -121,6 +121,9 @@ class Session(BaseModel):
     agy_slot: str | None = None
     agy_project_id: str | None = None
     agy_cleanup_id: str | None = None
+    agy_first_task_id: str | None = None
+    agy_reused: bool = False
+    agy_native_identity_conflict: bool = False
 
 
 class TaskFailure(BaseModel):
@@ -168,6 +171,11 @@ class Task(BaseModel):
     usage: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     failure: TaskFailure | None = None
+    # False establishes no spawn attempt. True is recorded before spawn, so
+    # a restarted turn with True may have launched even if no ID was saved.
+    agy_launch_attempted: bool | None = None
+    # Guarded first turns require the True checkpoint to reach disk before spawn.
+    agy_launch_persistence_required: bool = False
     warnings: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=iso)
     started_at: str | None = None

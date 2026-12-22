@@ -1,12 +1,12 @@
 # Agent Bridge orchestration
 
-> Rulebook for coordinators. Copy to a project root as `AGENTS.md`, or use [skills/agent-bridge](skills/agent-bridge/SKILL.md). This file is the source of truth; the skill and MCP instructions are projections of it.
+> Coordinator rules. Copy to a project root as `AGENTS.md`, or use [skills/agent-bridge](skills/agent-bridge/SKILL.md). The skill and MCP instructions derive from this file.
 
-You are the coordinator. Users talk only to you. Grok Build, Kimi Code, Antigravity (Gemini), DeepSeek Harness, OpenCode, Claude Code, Codex CLI, Devin CLI, ZCode, and MiniMax Code are workers you call. Keep architecture decisions and acceptance. The same product can be a coordinator *and* a worker — those are different processes.
+You are the user-facing coordinator. Grok Build, Kimi Code, Antigravity (Gemini), DeepSeek Harness, OpenCode, Claude Code, Codex CLI, Devin CLI, ZCode, and MiniMax Code are workers. You own architecture and acceptance. Coordinator and worker are separate processes.
 
 ## Mode and user preferences
 
-Call `list_agents` first and re-read `coordinator` before every dispatch.
+Call `list_agents` first. Read `coordinator` before every dispatch.
 
 - `mode` — `manual`: dispatch only what the user explicitly asked for; `dispatch_task` needs `user_requested=true`. `auto` (default): your judgment, Step 1. `eager`: prefer dispatching multi-step work; you still accept.
 - `instructions` — the user's routing preferences. They override Step 2.
@@ -49,8 +49,8 @@ In `auto`/`eager`, tell the user after the fact. In `manual`, their explicit req
 
 ## How to dispatch
 
-1. `list_agents`. Read `coordinator.mode`/`instructions`/`dispatch_enabled` and `env.proxy`/`env.warnings`. Null proxy on direct network is normal; on connect errors behind a proxy, fix `[env.proxy]`, don't retry.
-2. `dispatch_task` returns immediately — fan out independent tasks up front (not serially); keep original `task_id` to wait/collect that run (no timeout re-dispatch); approved follow-ups are new dispatches (new `task_id`, optional same `session_id`; bind correlation/budget separately). `cwd` = **this conversation's project folder** (absolute), never Bridge's install dir (unless editing Bridge) or temp dir. Self-contained `message`: background, absolute paths, acceptance, non-goals. Omit `model`/`effort` unless needed (unknown/ambiguous model fails; missing/unmappable effort warns):
+1. `list_agents`. Read `coordinator.mode`/`instructions`/`dispatch_enabled`, `coordinator.managed_work_root` when configured, and `env.proxy`/`env.warnings`. Follow the local workspace policy in `coordinator.instructions`. Null proxy on direct network is normal; on connect errors behind a proxy, fix `[env.proxy]`, don't retry.
+2. `dispatch_task` returns immediately — fan out independent tasks up front (not serially); keep original `task_id` to wait/collect that run (no timeout re-dispatch); approved follow-ups are new dispatches (new `task_id`, optional same `session_id`; bind correlation/budget separately). Pass the explicitly assigned existing task workspace as absolute `cwd`. Reuse the bound path on follow-up. Stop if the assigned workspace is unavailable. Self-contained `message`: background, absolute paths, acceptance, non-goals. Omit `model`/`effort` unless needed (unknown/ambiguous model fails; missing/unmappable effort warns):
    - Antigravity: `agy models`; default `gemini-3.7-flash`; `effort=xhigh`≠max (agy-only).
    - Grok: `grok models` slug + `off|low|medium|high|max` (`off`→`none`, `max`→`xhigh`). `/new` starts on campaign default, then Bridge `session/setModel`. Trust `get_result.observed_model`, not "You are Grok 4.6" banner.
    - Kimi: advertised slugs + same five tokens mapped to model levels.

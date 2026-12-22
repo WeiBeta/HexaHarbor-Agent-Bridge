@@ -34,6 +34,7 @@ from agent_bridge.agy_slots import (
     SlotConfigError,
     cleanup_agy_slot,
     describe_slots,
+    release_agy_bindings,
 )
 from agent_bridge.billing import (
     collect_agent_models,
@@ -684,6 +685,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/agy/slots/cleanup":
                 self._handle_post_agy_slots_cleanup(body)
                 return
+            if path == "/api/agy/slots/bindings/release":
+                self._handle_post_agy_bindings_release(body)
+                return
             if path == "/api/agy/slots/quarantine/clear":
                 if not self._check_agy_origin():
                     return
@@ -994,6 +998,33 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "matching dashboard Origin required"}, status=HTTPStatus.FORBIDDEN)
             return False
         return True
+
+    def _handle_post_agy_bindings_release(self, body: dict[str, Any]) -> None:
+        if not self._check_agy_origin():
+            return
+        slot = body.get("slot")
+        if not isinstance(slot, str) or set(body) != {"slot", "project_id", "confirm", "bindings"}:
+            self._send_json(
+                {"ok": False, "error": "provide slot, project_id, confirm and selected bindings"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            result = release_agy_bindings(
+                self.server.home,
+                slot,
+                project_id=body["project_id"],
+                confirm=body["confirm"],
+                bindings=body["bindings"],
+                now=self.server.agy_now_fn() if self.server.agy_now_fn is not None else None,
+            )
+        except SlotConfigError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        except SlotCleanupConflictError as exc:
+            self._send_json(exc.payload, status=HTTPStatus.CONFLICT)
+            return
+        self._send_json(result)
 
     def _handle_post_agy_slots_cleanup(self, body: dict[str, Any]) -> None:
         if not self._check_agy_origin():

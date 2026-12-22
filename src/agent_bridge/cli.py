@@ -37,6 +37,8 @@ Usage:
   agent-bridge                 start the MCP server on stdio
   agent-bridge dashboard       open the localhost usage & billing dashboard (start|stop|restart|status|tray|update)
   agent-bridge agy-slots doctor | reconcile [--force-reset] --confirm
+  agent-bridge agy-slots list-bindings SLOT
+  agent-bridge agy-slots release-bindings SLOT --project-id ID --confirm SLOT --binding SESSION=SNAPSHOT [...]
   agent-bridge --env           print reconstructed worker environment
   agent-bridge --quota         print each worker's remaining quota (fresh, no cache)
   agent-bridge --version       print the installed version
@@ -227,7 +229,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         import argparse
 
         from agent_bridge.agy_slot_recovery import inspect_or_reconcile
-        from agent_bridge.agy_slots import SlotGuardError
+        from agent_bridge.agy_slots import (
+            SlotCleanupConflictError,
+            SlotGuardError,
+            list_agy_binding_releases,
+            release_agy_bindings,
+        )
 
         parser = argparse.ArgumentParser(prog="agent-bridge agy-slots")
         actions = parser.add_subparsers(dest="action", required=True)
@@ -235,16 +242,44 @@ def main(argv: Sequence[str] | None = None) -> None:
         repair = actions.add_parser("reconcile")
         repair.add_argument("--confirm", action="store_true", required=True)
         repair.add_argument("--force-reset", action="store_true")
+        listing = actions.add_parser("list-bindings", help="list current Bridge-only release candidates")
+        listing.add_argument("slot")
+        release = actions.add_parser(
+            "release-bindings", help="release selected Bridge continuations and retain AGY conversations"
+        )
+        release.add_argument("slot")
+        release.add_argument("--project-id", required=True)
+        release.add_argument("--confirm", required=True, help="exact slot name")
+        release.add_argument("--binding", action="append", required=True, metavar="SESSION=SNAPSHOT")
         options = parser.parse_args(args[1:])
         try:
-            result = inspect_or_reconcile(
-                bridge_home(),
-                apply=options.action == "reconcile",
-                force=getattr(options, "force_reset", False),
-                before_apply=lambda ops: print(
-                    json.dumps({"unconfirmed_operations": ops}), file=sys.stderr, flush=True
-                ),
-            )
+            if options.action == "list-bindings":
+                result = list_agy_binding_releases(bridge_home(), options.slot)
+            elif options.action == "release-bindings":
+                bindings = []
+                for value in options.binding:
+                    session_id, separator, snapshot = value.partition("=")
+                    if not separator:
+                        raise ValueError("--binding requires SESSION=SNAPSHOT")
+                    bindings.append({"session_id": session_id, "snapshot": snapshot})
+                result = release_agy_bindings(
+                    bridge_home(),
+                    options.slot,
+                    project_id=options.project_id,
+                    confirm=options.confirm,
+                    bindings=bindings,
+                )
+            else:
+                result = inspect_or_reconcile(
+                    bridge_home(),
+                    apply=options.action == "reconcile",
+                    force=getattr(options, "force_reset", False),
+                    before_apply=lambda ops: print(
+                        json.dumps({"unconfirmed_operations": ops}), file=sys.stderr, flush=True
+                    ),
+                )
+        except SlotCleanupConflictError as exc:
+            result = exc.payload
         except (OSError, SlotGuardError, ValueError, KeyError) as exc:
             result = {"ok": False, "error": str(exc)}
         print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 import ntpath
 import os
 import re
@@ -19,6 +20,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol, TypeGuard
 
@@ -34,7 +36,7 @@ from agent_bridge.config import (
     resolve_rotation_timezone,
 )
 from agent_bridge.models import ProcState, Session, Task, TaskStatus, iso
-from agent_bridge.paths import agy_slot_receipts_path, agy_slots_dir, state_path
+from agent_bridge.paths import agy_slot_receipts_path, agy_slots_dir, pids_path, state_path
 from agent_bridge.persist import FileLockTimeout, atomic_write_json, file_lock, read_json_strict
 from agent_bridge.processes import resolve_command
 from agent_bridge.worker_env import build_worker_env, enforce_env_deny
@@ -220,6 +222,12 @@ def validate_slot_state(raw: Any) -> tuple[list[Session], list[Task]]:
         raise SlotGuardError("Bridge session or task record is invalid") from None
     if "agy_slot_epoch" in raw and not agy_slot_worker.is_canonical_uuid(raw["agy_slot_epoch"]):
         raise SlotGuardError("Bridge state generation is invalid")
+    releases = raw.get("agy_binding_release_epochs", {})
+    if not isinstance(releases, dict) or not all(
+        agy_slot_worker.is_canonical_uuid(project) and agy_slot_worker.is_canonical_uuid(epoch)
+        for project, epoch in releases.items()
+    ):
+        raise SlotGuardError("Bridge binding release generation is invalid")
     by_id = {s.session_id: s for s in sessions}
     if len(by_id) != len(sessions) or len({t.task_id for t in tasks}) != len(tasks):
         raise SlotGuardError("Bridge state contains duplicate identities")
@@ -298,7 +306,7 @@ def find_blocking_sessions(
         elif session.proc_state in {ProcState.spawning, ProcState.ready, ProcState.busy}:
             reason = "active_session"
         elif session.proc_state == ProcState.idle_unloaded:
-            reason = "unclosed_session"
+            reason = "native_identity_conflict" if session.agy_native_identity_conflict else "unclosed_session"
         else:
             continue
         blocked.append(
@@ -351,6 +359,226 @@ def _cleanup_sessions(
         else:
             blocked.append(item)
     return blocked, idle
+
+
+def _worker_registrations(home: Path) -> dict[str, Any]:
+    # A worker can be registered separately even when Session.pid is null.
+    try:
+        workers = read_json_strict(pids_path(home), {})
+    except (OSError, ValueError):
+        raise SlotGuardError("Bridge worker registry is unreadable") from None
+    if not isinstance(workers, dict):
+        raise SlotGuardError("Bridge worker registry is invalid")
+    return workers
+
+
+def agy_launch_excluded(task: Task) -> bool:
+    return (
+        task.agy_launch_attempted is False
+        and (task.error != "bridge_restarted" or task.agy_launch_persistence_required)
+        and (task.failure is None or not task.failure.prompt_may_have_been_sent)
+    )
+
+
+def agy_event_native_ids(
+    payload: dict[str, Any], project_id: str | None, *, allow_empty: bool = False
+) -> set[str] | None:
+    # Check all identity fields in the adapter's known envelopes. Taking the
+    # first value would conceal conflicting IDs on the same event.
+    pending = [payload]
+    observed: set[str] = set()
+    while pending:
+        item = pending.pop()
+        for key in ("conversation_id", "conversationId"):
+            if key in item:
+                if allow_empty and item[key] in (None, ""):
+                    continue
+                if not agy_slot_worker.is_canonical_uuid(item[key]):
+                    return None
+                observed.add(item[key])
+        if any(item.get(key) not in (None, project_id) for key in ("project_id", "projectId")):
+            return None
+        pending.extend(value for key in ("init", "step_update", "result") if isinstance(value := item.get(key), dict))
+    return observed
+
+
+def _release_timing_open(timing: SlotTiming, now: datetime) -> bool:
+    if timing.is_active or timing.grace_until is None or timing.last_active_end is None:
+        return False
+    cutoff = max(timing.grace_until, timing.last_active_end.astimezone(UTC) + timedelta(hours=24))
+    return now.astimezone(UTC) >= cutoff
+
+
+def _worker_presence(registration: Any, *, fallback_images: frozenset[str]) -> bool | None:
+    """Return live, absent/recycled, or unverifiable for a recorded worker PID."""
+    if not isinstance(registration, dict):
+        return None
+    pid = registration.get("pid")
+    image = registration.get("image_name")
+    created = registration.get("create_time")
+    if pid is None and image is None and created is None and ("pid" in registration or "owner_pid" in registration):
+        return False
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running():
+            return False
+        good_time = (
+            isinstance(created, (int, float))
+            and not isinstance(created, bool)
+            and math.isfinite(created)
+            and created > 0
+        )
+        if good_time and proc.create_time() != created:
+            return False
+        if isinstance(image, str) and image:
+            if ntpath.basename(proc.exe()).casefold() != ntpath.basename(image).casefold():
+                return False
+        # A bare PID may now belong to the Registry owner. Its current image
+        # can rule it out, while a matching image alone cannot prove identity.
+        elif not good_time and ntpath.basename(proc.exe()).casefold() not in fallback_images:
+            return False
+        # An image alone can match a different instance after PID reuse.
+        return True if good_time else None
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except (psutil.Error, OSError):
+        return None
+
+
+def _binding_release_view(
+    home: Path,
+    agent: AgentConfig,
+    timing: SlotTiming,
+    now: datetime,
+    sessions: Sequence[Session],
+    tasks: Sequence[Task],
+) -> dict[str, Any]:
+    if not _release_timing_open(timing, now):
+        return {"candidates": [], "unverified": {}, "error": "slot is active or cooling"}
+
+    try:
+        workers = _worker_registrations(home)
+    except SlotGuardError as exc:
+        return {"candidates": [], "unverified": {}, "error": str(exc)}
+
+    pending = {t.session_id for t in tasks if t.status in {TaskStatus.queued, TaskStatus.running}}
+    earliest = datetime.min.replace(tzinfo=UTC)
+    latest: dict[str, tuple[datetime, str, Task]] = {}
+    for task in tasks:
+        created = agy_slot_worker.parse_rfc3339(task.created_at) if "created_at" in task.model_fields_set else None
+        order = (created or earliest, task.task_id, task)
+        previous = latest.get(task.session_id)
+        if previous is None or order[:2] > previous[:2]:
+            latest[task.session_id] = order
+    fallback_images = {"agy", "agy.exe"}
+    for command in (agent.command, *agent.fallback_commands):
+        if command:
+            name = ntpath.basename(command[0]).casefold()
+            fallback_images.update((name, f"{name}.exe"))
+    images = frozenset(fallback_images)
+    candidates: list[dict[str, Any]] = []
+    unverified: dict[str, str] = {}
+    for session in sessions:
+        sid = session.session_id
+        if (
+            session.agy_slot != timing.spec.name
+            or session.agy_project_id != timing.spec.project_id
+            or session.proc_state in {ProcState.dead, ProcState.spawning, ProcState.ready, ProcState.busy}
+            or session.agy_cleanup_id
+            or sid in pending
+        ):
+            continue
+        pid_records = {}
+        if sid in workers:
+            pid_records["pids.json"] = workers[sid]
+        if session.pid is not None:
+            pid_records["Session.pid"] = {
+                "pid": session.pid,
+                "create_time": session.pid_create_time,
+                "image_name": session.image_name,
+            }
+        active = False
+        for origin, record in pid_records.items():
+            presence = _worker_presence(record, fallback_images=images)
+            if presence is None:
+                unverified[sid] = f"cannot verify worker identity in {origin}"
+            active |= presence is True
+        if active or sid in unverified:
+            continue
+
+        recent = latest.get(sid)
+        last_task = recent[2] if recent else None
+        row = {
+            "session_id": sid,
+            "last_active_at": session.last_active_at if "last_active_at" in session.model_fields_set else None,
+            "has_native_id": bool(session.native_session_id),
+            "last_task_status": last_task.status if last_task else None,
+        }
+        # The digest also binds identity changes that are hidden by the UI (for
+        # example, replacing one non-empty native ID with another).
+        seen = [
+            timing.spec.name,
+            timing.spec.project_id,
+            timing.last_active_end.isoformat() if timing.last_active_end else None,
+            timing.grace_until.isoformat() if timing.grace_until else None,
+            row,
+            session.native_session_id,
+            session.proc_state,
+            last_task.task_id if last_task else None,
+            pid_records,
+        ]
+        row["snapshot"] = sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()
+        candidates.append(row)
+    return {
+        "candidates": sorted(candidates, key=lambda row: row["session_id"]),
+        "unverified": unverified,
+        "error": None,
+    }
+
+
+def list_agy_binding_releases(home: Path, slot_name: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """Read current Bridge-only candidates without invoking the cleaner or inspecting AGY data."""
+    agent, spec = _selected_release_slot(home, slot_name)
+    local_now, timings = compute_slot_schedule(agent.agy_slots, now=now)
+    timing = next(t for t in timings if t.spec == spec)
+    sessions, tasks = validate_slot_state(_read_slot_state(home))
+    view = _binding_release_view(home, agent, timing, local_now, sessions, tasks)
+    return {
+        "ok": True,
+        "slot": spec.name,
+        "project_id": spec.project_id,
+        "effect": "release_bridge_continuation_only",
+        **view,
+    }
+
+
+def _selected_release_slot(home: Path, slot_name: str) -> tuple[AgentConfig, AgySlotSpec]:
+    agent, _, _ = _resolve_agy_agent(home)
+    if agent is not None and agent.agy_slots.enabled:
+        for spec in agent.agy_slots.slots:
+            if spec.name == slot_name:
+                return agent, spec
+    raise SlotConfigError("slot must match the current AGY configuration")
+
+
+def _preview_expired(
+    preview: dict[str, Any], release_epoch: str | None, last_active_end: datetime | None, idle: list[dict[str, Any]]
+) -> bool:
+    executed_at = agy_slot_worker.parse_rfc3339(preview.get("executed_at"))
+    return (
+        preview.get("binding_release_epoch") != release_epoch
+        or (last_active_end is not None and (executed_at is None or executed_at < last_active_end))
+        or preview.get("idle_sessions", []) != idle
+    )
+
+
+def _slot_receipt(receipts: dict[str, Any], spec: AgySlotSpec) -> dict[str, Any] | None:
+    row = receipts["by_slot"].get(spec.name)
+    if row is not None and row["project_id"] == spec.project_id:
+        return row
+    return receipts.get("previous_by_project", {}).get(spec.project_id, {}).get(spec.name)
 
 
 def _close_deleted_sessions(home: Path, spec: AgySlotSpec, receipt: dict[str, Any]) -> list[str]:
@@ -485,6 +713,7 @@ def _display_receipt(home: Path, row: dict[str, Any] | None) -> dict[str, Any] |
             "unconfirmed_delete_ids",
             "closed_session_ids",
             "preview_operation_id",
+            "binding_release_epoch",
             "target_ids",
             *_BATCH_FIELDS,
         ):
@@ -857,6 +1086,10 @@ def _valid_stored_receipt(name: str, row: Any) -> bool:
         )
         or not _valid_receipt_ids(row.get("closed_session_ids", []))
         or (
+            row.get("binding_release_epoch") is not None
+            and (not row["dry_run"] or not agy_slot_worker.is_canonical_uuid(row["binding_release_epoch"]))
+        )
+        or (
             "target_ids" in row
             and (
                 not _valid_receipt_ids(row["target_ids"])
@@ -1051,7 +1284,7 @@ def slot_admission(
                 if saved is None:
                     raise SlotGuardError("bound AGY session is missing from persisted state")
                 if saved.agy_cleanup_id:
-                    raise SlotGuardError("AGY session ended by confirmed slot cleanup")
+                    raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
             owner = _read_owner(spec, home, state)
             if owner is None:
                 if "agy_slot_epoch" not in state:
@@ -1108,6 +1341,7 @@ def describe_slots(
     projects_dir: Path | None = None,
     cleaner_available: bool | None = None,
     cleaner_reason: str | None = None,
+    include_binding_release: bool = True,
 ) -> dict[str, Any]:
     """Build the ``GET /api/agy/slots`` status payload."""
     resolved_agent, _env_cfg, agy_agents = _resolve_agy_agent(home, agent_cfg)
@@ -1123,6 +1357,7 @@ def describe_slots(
             state = _read_slot_state(home)
             sessions, tasks = validate_slot_state(state)
         except SlotGuardError as exc:
+            state = {}
             state_error = str(exc)
         try:
             receipts = _load_cleanup_receipts(home)
@@ -1172,9 +1407,14 @@ def describe_slots(
                 guard_error = str(exc)
         if guard_error:
             status = "unknown"
-        last_cleanup = receipts["by_slot"].get(spec.name)
-        if last_cleanup is None or last_cleanup["project_id"] != spec.project_id:
-            last_cleanup = receipts.get("previous_by_project", {}).get(spec.project_id, {}).get(spec.name)
+        last_cleanup = _slot_receipt(receipts, spec)
+        release_epoch = state.get("agy_binding_release_epochs", {}).get(spec.project_id)
+        preview_expired = bool(
+            last_cleanup
+            and last_cleanup["dry_run"]
+            and last_cleanup.get("ok")
+            and _preview_expired(last_cleanup, release_epoch, timing.last_active_end, idle)
+        )
         slot_rows.append(
             {
                 "name": spec.name,
@@ -1190,11 +1430,19 @@ def describe_slots(
                 "unconfirmed_operation_id": operation_id,
                 "blocked_sessions": blocked,
                 "idle_sessions": idle,
+                "binding_release_epoch": release_epoch,
+                "preview_expired": preview_expired,
                 "project_file_exists": exists,
                 "project_is_empty": is_empty,
                 "last_cleanup": _display_receipt(home, last_cleanup),
             }
         )
+        if include_binding_release:
+            slot_rows[-1]["binding_release"] = (
+                _binding_release_view(home, resolved_agent, timing, local_now, sessions, tasks)
+                if resolved_agent is not None and state_error is None
+                else {"candidates": [], "unverified": {}, "error": state_error}
+            )
 
     return {
         "ok": True,
@@ -1217,6 +1465,86 @@ def describe_slots(
         "receipt_error": receipt_error,
         "slots": slot_rows,
         "last_cleanup": _display_receipt(home, receipts["last_cleanup"]),
+    }
+
+
+def release_agy_bindings(
+    home: Path,
+    slot_name: str,
+    *,
+    confirm: Any,
+    project_id: Any,
+    bindings: Any,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Apply an explicit Bridge-only release, rechecking selected records under admission and state locks."""
+    _, spec = _selected_release_slot(home, slot_name)
+    if project_id != spec.project_id or confirm != spec.name:
+        raise SlotConfigError("project and exact slot confirmation must match the selected slot")
+    if (
+        not isinstance(bindings, list)
+        or not bindings
+        or any(
+            not isinstance(item, dict)
+            or set(item) != {"session_id", "snapshot"}
+            or not isinstance(item["snapshot"], str)
+            or re.fullmatch("[0-9a-f]{64}", item["snapshot"]) is None
+            for item in bindings
+        )
+    ):
+        raise SlotConfigError("confirmed binding IDs and snapshots are required")
+    ids = [item["session_id"] for item in bindings]
+    if not _valid_receipt_ids(ids):
+        raise SlotConfigError("confirmed binding IDs must be valid and unique")
+
+    path = state_path(home)
+    try:
+        # Share the native cleanup/dispatch lock, but closure is independent of
+        # the AGY project file and all cleanup receipts and owner metadata.
+        with (
+            file_lock(_owner_path(spec).with_suffix(".lock"), timeout_sec=0),
+            file_lock(path.with_name("state.json.lock"), timeout_sec=CLEANUP_LOCK_TIMEOUT_SEC),
+        ):
+            current, current_spec = _selected_release_slot(home, slot_name)
+            if current_spec != spec:
+                raise SlotGuardError("slot or project changed; refresh the selection")
+            local_now, timings = compute_slot_schedule(current.agy_slots, now=now)
+            timing = next(t for t in timings if t.spec == spec)
+            state = _read_slot_state(home)
+            sessions, tasks = validate_slot_state(state)
+            view = _binding_release_view(home, current, timing, local_now, sessions, tasks)
+            if view["error"]:
+                raise SlotGuardError(view["error"])
+            candidates = {item["session_id"]: item["snapshot"] for item in view["candidates"]}
+            for item in bindings:
+                sid = item["session_id"]
+                if sid in view["unverified"]:
+                    raise SlotGuardError(f"{view['unverified'][sid]} for {sid}")
+                if candidates.get(sid) != item["snapshot"]:
+                    raise SlotGuardError(f"binding changed or is no longer eligible: {sid}; refresh the selection")
+
+            operation_id = str(uuid.uuid4())
+            wanted = set(ids)
+            for row in state["sessions"]:
+                if row["session_id"] in wanted:
+                    row.update(proc_state="dead", agy_cleanup_id=operation_id)
+            state.setdefault("agy_binding_release_epochs", {})[spec.project_id] = operation_id
+            atomic_write_json(path, state)
+    except (OSError, SlotGuardError, SlotConfigError) as exc:
+        if isinstance(exc, (SlotGuardError, SlotConfigError)):
+            message = str(exc)
+        elif isinstance(exc, FileLockTimeout):
+            message = "slot admission or Bridge state is busy; refresh the selection"
+        else:
+            message = "binding release could not be persisted"
+        raise SlotCleanupConflictError(message, {"ok": False, "error": message, "released_session_ids": []}) from exc
+    return {
+        "ok": True,
+        "slot": spec.name,
+        "project_id": spec.project_id,
+        "operation_id": operation_id,
+        "released_session_ids": ids,
+        "effect": "release_bridge_continuation_only",
     }
 
 
@@ -2074,7 +2402,12 @@ def cleanup_agy_slot(
             # admissions for this project remain excluded through final persistence.
             current_utc = _ensure_aware(now).astimezone(UTC)
             snapshot = describe_slots(
-                home, agent_cfg=agent_cfg, now=current_utc, projects_dir=projects_dir, cleaner_available=True
+                home,
+                agent_cfg=agent_cfg,
+                now=current_utc,
+                projects_dir=projects_dir,
+                cleaner_available=True,
+                include_binding_release=False,
             )
             if (
                 [(r["name"], r["project_id"]) for r in snapshot["slots"]]
@@ -2091,9 +2424,10 @@ def cleanup_agy_slot(
                 raise SlotGuardError(info["guard_error"] or f"slot is {status}")
             idle = info["idle_sessions"]
             targets = None
+            release_epoch = info["binding_release_epoch"]
             if dry_run:
-                payload["idle_sessions"] = idle
-            elif idle or preview_operation_id is not None:
+                payload.update(idle_sessions=idle, binding_release_epoch=release_epoch)
+            elif idle or preview_operation_id is not None or release_epoch is not None:
                 preview = _load_cleanup_receipts(home)["by_slot"].get(target_spec.name)
                 if (
                     not preview
@@ -2105,7 +2439,9 @@ def cleanup_agy_slot(
                     or preview["errors"]
                     or preview.get("outcome") != "completed"
                     or preview.get("slot_status") != "releasable"
-                    or preview.get("idle_sessions") != idle
+                    or _preview_expired(
+                        preview, release_epoch, agy_slot_worker.parse_rfc3339(info["last_active_end"]), idle
+                    )
                     or not preview.get("eligible_ids")
                 ):
                     raise SlotGuardError("slot sessions changed or preview expired; preview again")

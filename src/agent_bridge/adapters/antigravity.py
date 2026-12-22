@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -20,10 +20,16 @@ from agent_bridge.adapters.agy_shell import (
     check_agy_shell_approval_profile,
 )
 from agent_bridge.adapters.base import STDIO_LIMIT, Adapter
-from agent_bridge.agy_slots import bound_slot, require_empty_project, select_active_slot
+from agent_bridge.agy_slots import (
+    SlotGuardError,
+    agy_event_native_ids,
+    bound_slot,
+    require_empty_project,
+    select_active_slot,
+)
 from agent_bridge.config import AgentConfig
 from agent_bridge.diagnostics import redact_diagnostic
-from agent_bridge.models import Session, Task, TurnResult, agy_effort
+from agent_bridge.models import Session, Task, TaskFailure, TurnResult, agy_effort
 from agent_bridge.processes import (
     drop_pid,
     interrupt_then_reap,
@@ -33,7 +39,7 @@ from agent_bridge.processes import (
     record_pid,
     resolve_command,
 )
-from agent_bridge.transcript import append_event
+from agent_bridge.transcript import append_event, flush_session
 from agent_bridge.worker_env import build_worker_env
 
 log = logging.getLogger(__name__)
@@ -68,6 +74,19 @@ _SHELL_NOTICES = {
     "cwd_mismatch": "agy init reported a cwd different from the requested task directory",
     "tool_failed": "agy reported at least one failed tool step",
 }
+
+
+class AgyCheckpointError(RuntimeError):
+    def __init__(self, operation: str, *, may_have_started: bool):
+        message = (
+            "AGY native identity could not be saved; the accepted turn was stopped"
+            if may_have_started
+            else "AGY launch state could not be saved; the worker was not started"
+        )
+        super().__init__(message)
+        self.failure = TaskFailure(
+            operation=operation, kind="state_write_failed", prompt_may_have_been_sent=may_have_started
+        )
 
 
 def _scoped_usage(usage: dict[str, Any], resumed: bool) -> dict[str, Any]:
@@ -309,6 +328,7 @@ class AgyAdapter(Adapter):
         # indistinguishable from a normal end of stream.
         self._cancelled: set[str] = set()
         self._prepared_session_id: str | None = None
+        self.persist_checkpoint: Callable[[Session, Task, str | None], Awaitable[bool]] | None = None
 
     def prepare_turn(self, session: Session) -> None:
         if not session.native_session_id and self.agent.agy_slots.enabled:
@@ -419,12 +439,19 @@ class AgyAdapter(Adapter):
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                 proc.stdin.close()
 
+    async def _flush_identity_evidence(self, session: Session) -> None:
+        try:
+            await asyncio.to_thread(flush_session, session.session_id, self.home)
+        except OSError:
+            log.exception("could not flush AGY identity evidence for session %s", session.session_id)
+
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         """Drive one agy turn.
 
         ``usage.scope`` is ``conversation`` when this turn resumes an existing
         conversation (those counters cover every turn so far); otherwise ``turn``.
         """
+        task.agy_launch_attempted = False
         cmd = self._build_cmd(session, task)
         env = self._enforce_spawn_env(
             build_worker_env(self.agent.env, config=self.env_config, worker_context=True, home=self.home)
@@ -434,9 +461,11 @@ class AgyAdapter(Adapter):
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        append_event(
-            session.session_id, "prompt_sent", {"text": task.message, "cmd": agy_command_for_transcript(cmd)}, self.home
-        )
+        checkpoint = self.persist_checkpoint if session.agy_project_id is not None else None
+        task.agy_launch_attempted = True
+        if checkpoint is not None and not await checkpoint(session, task, None):
+            task.agy_launch_attempted = False
+            raise AgyCheckpointError("agy_launch_checkpoint", may_have_started=False)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -460,6 +489,7 @@ class AgyAdapter(Adapter):
         stderr_task = asyncio.create_task(self._drain_stderr(proc, session.session_id))
         text_parts: list[str] = []
         conversation_id = session.native_session_id
+        stream_identity = conversation_id
         observed_permission_mode: str | None = None
         shell_status = agy_shell_config_status(self.agent)
         sandbox_requested = any(arg in {"--sandbox", "--sandbox=true"} for arg in cmd)
@@ -476,6 +506,12 @@ class AgyAdapter(Adapter):
         files: set[str] = set()
         last_result: dict[str, Any] | None = None
         try:
+            append_event(
+                session.session_id,
+                "prompt_sent",
+                {"text": task.message, "cmd": agy_command_for_transcript(cmd)},
+                self.home,
+            )
             await self._write_prompt(proc, task.message)
             assert proc.stdout is not None
             while True:
@@ -501,13 +537,29 @@ class AgyAdapter(Adapter):
                 if not isinstance(obj, dict):
                     append_event(session.session_id, "raw", {"value": obj}, self.home)
                     continue
-                cid = conversation_id_of(obj)
-                if cid:
-                    conversation_id = cid
+                event = str(obj.get("event") or obj.get("type") or "")
+                if checkpoint is None:
+                    cid = conversation_id_of(obj)
+                    if cid:
+                        session.native_session_id = conversation_id = cid
+                else:
+                    ids = agy_event_native_ids(obj, session.agy_project_id, allow_empty=True)
+                    if (
+                        ids is None
+                        or len(ids) > 1
+                        or (stream_identity is not None and ids and stream_identity not in ids)
+                    ):
+                        session.agy_native_identity_conflict = True
+                        append_event(session.session_id, "agy_identity_conflict", {}, self.home)
+                        await self._flush_identity_evidence(session)
+                        await checkpoint(session, task, None)
+                        raise SlotGuardError("AGY stream reported a conflicting conversation or project identity")
+                    cid = next(iter(ids), None)
+                    if cid is not None:
+                        stream_identity = cid
                 pm = permission_mode_of(obj)
                 if pm:
                     observed_permission_mode = pm
-                event = str(obj.get("event") or obj.get("type") or "")
                 raw_step = obj.get("step_update")
                 step: dict[str, Any] = raw_step if isinstance(raw_step, dict) else {}
                 step_type = str(step.get("step_type") or "")
@@ -550,18 +602,30 @@ class AgyAdapter(Adapter):
                         saw_unavailable |= bool(_SANDBOX_UNAVAILABLE.search(signals))
                 elif step_type == "checkpoint" or event in {"thought", "reasoning"}:
                     event_type = "thought_chunk"
-                append_event(
-                    session.session_id,
-                    event_type,
-                    {"payload": obj} if len(raw) < 4000 else {"truncated": True},
-                    self.home,
+                is_result = is_result_event(obj)
+                verified_first = (
+                    checkpoint is not None
+                    and conversation_id is None
+                    and cid is not None
+                    and (event == "init" or (is_result and result_error_of(obj) is None))
                 )
-                payload = unwrap_result(obj) if is_result_event(obj) else obj
+                log_data: dict[str, Any] = {"payload": obj} if len(raw) < 4000 else {"truncated": True}
+                if verified_first and event == "init" and len(raw) >= 4000:
+                    # Keep the validated identity of an oversized init without retaining its contents.
+                    log_data = {"payload": {"event": "init", "conversationId": cid}}
+                append_event(session.session_id, event_type, log_data, self.home)
+                if verified_first:
+                    assert checkpoint is not None and cid is not None
+                    await self._flush_identity_evidence(session)
+                    if not await checkpoint(session, task, cid):
+                        raise AgyCheckpointError("agy_native_identity_checkpoint", may_have_started=True)
+                    conversation_id = cid
+                payload = unwrap_result(obj) if is_result else obj
                 if isinstance(payload.get("usage"), dict):
                     usage = payload["usage"]
                 elif isinstance(step.get("usage"), dict):
                     usage = step["usage"]
-                if is_result_event(obj):
+                if is_result:
                     last_result = unwrap_result(obj)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=60)
@@ -606,7 +670,9 @@ class AgyAdapter(Adapter):
                 )
             if last_result is not None:
                 result_text = result_text_of(last_result) or "".join(text_parts)
-                cid = conversation_id_of(last_result) or conversation_id
+                cid = conversation_id
+                if checkpoint is None:
+                    cid = conversation_id_of(last_result) or cid
                 if isinstance(last_result.get("usage"), dict):
                     usage = last_result["usage"]
                 session.native_session_id = cid

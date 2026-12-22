@@ -74,11 +74,29 @@ approval mode, missing init, or a tool denial. Inspect
 headless response can accompany a denied tool action, and the exit code or
 init label alone leaves actual isolation unknown. [Headless CLI](https://antigravity.google/docs/cli/headless/)
 
+### Explicit task workspaces
+
+Give both dispatch tools the assigned existing workspace as an absolute `cwd`. For a follow-up, reuse the bound workspace and session ID.
+
+On Windows, the local `agents.toml` overlay can opt in to managed workspace checks:
+
+```toml
+[server]
+managed_work_root = "X:/Workspaces"
+managed_volume_id = "01234567-89ab-4cde-8123-456789abcdef"
+```
+
+Replace both examples with the designated root and its actual Windows volume GUID. Omit both to keep the original path checks. On startup, Bridge reads the pair and reports it under `coordinator` in `list_agents`. A dispatch to a managed workspace requires a direct directory on the expected volume. Bridge rejects missing paths, an unreadable or mismatched volume, reparse points and indirect paths that enter or leave the managed root. It never creates a workspace or chooses a fallback. Explicit workspaces outside the managed root retain the original path contract. This checks workspace selection at admission. Worker filesystem permissions are unchanged.
+
+For a fixed volume or an optional VHDX, see the [Windows deployment guide](docs/windows-managed-workspaces.md). It covers drive identity, verified boot attachment, and rollback.
+
+Put the local policy pointer in `[coordinator].instructions`. Append it to existing instructions, or read the current value in `list_agents` and merge it before calling `set_preferences`, which replaces the text. Keep actual root and volume values in the local overlay.
+
 ### Antigravity empty-project slots
 
-Slot rotation is off by default. When enabled through `[agents.antigravity.agy_slots]`, the first turn selects today's configured project in `rotation_tz`. Each slot needs its own UUID and a registration with the matching document ID. Bridge accepts the explicit empty resource forms `{}` and `{"resources": []}`. Resuming a native conversation keeps its existing identity. An attempt that fails before obtaining a native ID selects the current slot again on retry. Before each AGY admission, a running Bridge checks agents.toml for changes to the slot settings. New conversations use the updated slot mapping. After a slot is reassigned or rotation is disabled, a previously bound conversation can resume by its stored native ID even if its former registration is gone. Its historical binding and the ownership and cleanup guards still apply.
+Slot rotation is off by default. When enabled through `[agents.antigravity.agy_slots]`, the first turn selects today's configured project in `rotation_tz`. Each slot needs its own UUID and a registration with the matching document ID. Bridge accepts the explicit empty resource forms `{}` and `{"resources": []}`. Resuming a native conversation keeps its existing identity. An explicit retry after a confirmed pre-launch failure selects the current slot again. A marked binding without a saved native ID stays protected for review if an earlier turn may have launched or the available records cannot account for prior reuse. Before each AGY admission, a running Bridge checks agents.toml for changes to the slot settings. New conversations use the updated slot mapping. After a slot is reassigned or rotation is disabled, a previously bound conversation can resume by its stored native ID even if its former registration is gone. Its historical binding and the ownership and cleanup guards still apply.
 
-All participating Bridge processes must use this admission protocol. The first admission binds a project to one Bridge home and its state generation under the OS profile's `.agent-bridge/agy_slot_owners/`. A queued turn must reach disk before its worker starts. A bound session stays protected across restarts until `end_session` or confirmed cleanup of its idle conversation. Unreadable state, a mismatched owner or an unconfirmed cleanup blocks conflicting work. A new Bridge home needs a successful Registry startup to establish its initial state.
+All participating Bridge processes must use this admission protocol. The first admission binds a project to one Bridge home and its state generation under the OS profile's `.agent-bridge/agy_slot_owners/`. Bridge saves the queued turn and then records the possibility of launch on disk before it starts the worker. A consistent native identity for a bound turn is saved as soon as the adapter verifies it. If identity persistence fails after launch, Bridge stops the accepted turn and keeps the transcript evidence for review. A verified saved identity stays available across a restart. Conflicting identities block automatic continuation and native cleanup. Unreadable state, a mismatched owner or an unconfirmed cleanup also blocks conflicting work. A new Bridge home needs a successful Registry startup to establish its initial state.
 
 **Repairing a stopped slot.** Run `agent-bridge agy-slots doctor` to inspect the configured projects, ownership and outstanding operations. Close AGY CLI processes and finish or end the blocking Bridge sessions. `agent-bridge agy-slots reconcile --confirm` restores a missing state generation from matching owners, or releases an operation whose matching receipt confirms its outcome. Each repair target must be explicitly empty and owned by the current Bridge home. A fresh slot with no owner or prior usage stays unclaimed while other slots recover. A removed project with an unresolved operation stays protected; doctor lists its operation ID. To repair that project, restore its registration and configuration first.
 
@@ -94,7 +112,22 @@ To clear verified quarantine data immediately, send `POST /api/agy/slots/quarant
 
 After cooldown, an unloaded binding can enter `idle_sessions` when it has a native ID, no worker or pending task, and its last activity and task completions are older than both 24 hours and the configured grace period. Review `closing_sessions` in the preview for the bindings whose native conversations also qualify. Preview leaves them resumable.
 
-Reconnect older Bridge clients after upgrading and before live cleanup so all writers honor closed bindings. Live cleanup permanently deletes eligible conversations. Send `{"slot":"blue","dry_run":false,"confirm":"blue","preview_operation_id":"<operation_id from the latest preview>"}` after confirmation. The preview ID is required for idle bindings. Bridge rechecks the bindings and all preview targets before the first delete. A missing or newly ineligible target stops the run. New candidates wait for another preview. Only acknowledged deletes end the corresponding bindings, listed in `closed_session_ids`. Closed bindings follow normal history retention. A Windows residual can still require separate file recovery.
+A completed native preview can have zero eligible conversations or still be blocked. Its result is separate from whether live cleanup is available.
+
+#### Release selected Bridge continuations
+
+A bound continuation is eligible when it has no queued or running task, no live worker or spawning/ready/busy process state, and the slot is inactive and has cooled for at least 24 hours (or the longer configured grace period). Review each binding’s last activity, native ID presence and last task status. In the dashboard, select individual rows and type the exact slot name. This releases only the selected Bridge continuations and retains the task history and AGY conversations. A successful release invalidates the previous preview. Request a fresh preview before any live cleanup.
+
+The CLI uses the same candidate calculation and verifies the same selected snapshots. List and review first, then supply one option per selected binding:
+
+```text
+agent-bridge agy-slots list-bindings blue
+agent-bridge agy-slots release-bindings blue --project-id <project-id> --confirm blue --binding <session-id>=<snapshot>
+```
+
+The HTTP dashboard routes expose the same contract. `GET /api/agy/slots` returns each slot’s `binding_release.candidates` and reports unverifiable worker records separately. Send `POST /api/agy/slots/bindings/release` with the dashboard Origin and CSRF token, the `slot`, `project_id`, exact slot name as `confirm`, and an explicit `bindings` array of selected `session_id` and `snapshot` pairs. A stale or no longer eligible selection is rejected atomically. Refresh and review the new state before trying again. The previous separate interrupted/failed confirmation payloads no longer apply.
+
+Reconnect older Bridge clients after upgrading and before releasing bindings or running live cleanup so all writers honor closed bindings. Live cleanup permanently deletes eligible conversations. Send `{"slot":"blue","dry_run":false,"confirm":"blue","preview_operation_id":"<operation_id from the latest preview>"}` after confirmation. The preview ID is required for idle bindings. Bridge rechecks the bindings and all preview targets before the first delete. A missing or newly ineligible target stops the run. New candidates wait for another preview. Only acknowledged deletes end the corresponding bindings, listed in `closed_session_ids`. Closed bindings follow normal history retention. A Windows residual can still require separate file recovery.
 
 Under the project admission lock, Bridge checks the process list before launching the cleaner. Any exact case-insensitive `agy.exe` basename blocks launch. The desktop `Antigravity.exe` can stay open. Keep independent AGY CLI sessions closed throughout cleanup, typically 15–60 seconds. A new external CLI can start after the snapshot because it does not participate in the Bridge lock.
 

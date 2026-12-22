@@ -7,7 +7,10 @@ tool_call updates. Protocol scraping alone then reports files_changed=[].
 from __future__ import annotations
 
 import os
+import stat
+import sys
 from pathlib import Path
+from uuid import UUID
 
 SKIP_DIR_NAMES = {
     ".git",
@@ -52,6 +55,87 @@ _PATH_KEYS = (
     "AbsolutePath",
     "absolutePath",
 )
+
+
+def _drive_path(path: Path) -> Path:
+    # Win32 extended drive paths and ordinary drive paths name the same root.
+    if os.name == "nt" and len(path.drive) == 6 and path.drive.startswith("\\\\?\\"):
+        return Path(str(path)[4:])
+    return path
+
+
+def _windows_volume_id(anchor: str) -> UUID:
+    if sys.platform != "win32":
+        raise OSError("Windows volume identity is unavailable on this host")
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    volume_name = kernel32.GetVolumeNameForVolumeMountPointW
+    volume_name.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    volume_name.restype = wintypes.BOOL
+    buffer = ctypes.create_unicode_buffer(64)
+    if not volume_name(anchor, buffer, len(buffer)):
+        raise OSError(f"Windows volume query failed (error {ctypes.get_last_error()})")
+    name = buffer.value
+    if not name.startswith("\\\\?\\Volume{") or not name.endswith("}\\"):
+        raise OSError("Windows returned an unrecognized volume name")
+    return UUID(name[11:-2])
+
+
+def _check_direct_directories(cwd: Path) -> None:
+    # Walk top down so reparse directories (including volume mount points) are
+    # rejected before looking up anything through them.
+    for directory in reversed((cwd, *cwd.parents)):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError as exc:
+            if directory == cwd:
+                raise ValueError(f"cwd does not exist: {cwd}") from exc
+            raise ValueError(f"managed workspace directory is missing: {directory}") from exc
+        except OSError as exc:
+            raise ValueError(f"managed workspace directory cannot be verified: {directory}: {exc}") from exc
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"managed workspace directory is not a direct directory: {directory}")
+
+
+def resolve_dispatch_workspace(cwd: Path, root: Path | None) -> tuple[Path, bool]:
+    """Return the canonical workspace and whether it belongs to the managed root."""
+    if not cwd.is_absolute():
+        raise ValueError("cwd must be an absolute path")
+    if root is not None:
+        direct = _drive_path(cwd)
+        normalized = Path(os.path.normpath(direct))
+        if direct.is_relative_to(root) or normalized.is_relative_to(root):
+            if not direct.is_relative_to(root) or direct != normalized:
+                raise ValueError(f"managed workspace cwd must be a direct path under {root}: {cwd}")
+            _check_direct_directories(direct)
+            resolved = cwd.resolve(strict=True)
+            if _drive_path(resolved) != direct:
+                raise ValueError(f"managed workspace cwd must be a direct path under {root}: {cwd}")
+            return resolved, True
+
+    if not cwd.exists():
+        raise ValueError(f"cwd does not exist: {cwd}")
+    if not cwd.is_dir():
+        raise ValueError(f"cwd is not a directory: {cwd}")
+    resolved = cwd.resolve()
+    if root is not None and _drive_path(resolved).is_relative_to(root):
+        raise ValueError(f"managed workspace cwd must be a direct path under {root}: {cwd}")
+    return resolved, False
+
+
+def validate_managed_volume(cwd: Path, expected_volume: UUID) -> None:
+    anchor = _drive_path(cwd).anchor
+    try:
+        actual_volume = _windows_volume_id(anchor)
+    except OSError as exc:
+        raise ValueError(f"managed workspace volume cannot be verified at {anchor}: {exc}") from exc
+    if actual_volume != expected_volume:
+        raise ValueError(
+            f"managed workspace volume mismatch at {anchor}: expected {expected_volume}, got {actual_volume}"
+        )
 
 
 def snapshot_workspace(cwd: str | Path) -> dict[str, tuple[int, int]]:

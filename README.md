@@ -24,6 +24,8 @@ First check `list_agents`: Antigravity should appear as available and `coordinat
 
 Not using Codex? [Setup by host](SETUP.md) includes registration examples for Cursor, Kimi Code, ZCode, Grok Build, and Claude Code, plus how Devin Desktop reads Cursor's configuration.
 
+On Windows, you can use a fixed volume or an optional VHDX for managed task workspaces. See [Windows workspace deployment](docs/windows-managed-workspaces.md).
+
 ## Which side does what?
 
 | Role | What it does |

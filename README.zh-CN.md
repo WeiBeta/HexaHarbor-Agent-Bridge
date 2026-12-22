@@ -24,6 +24,8 @@ codex mcp add agent_bridge -- $bridge
 
 主控不是 Codex？[按宿主接入](SETUP.md)里提供了 Cursor、Kimi Code、ZCode、Grok Build 和 Claude Code 的接入示例，也说明了 Devin Desktop 如何复用 Cursor 的配置。
 
+Windows 可使用固定卷或可选 VHDX 作为受管任务工位，见[Windows 工位部署](docs/windows-managed-workspaces.md#中文部署指南)。
+
 ## 谁负责哪一段？
 
 | 角色 | 职责 |

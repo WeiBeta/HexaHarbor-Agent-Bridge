@@ -20,11 +20,13 @@ import psutil
 from agent_bridge.adapters import build_adapter
 from agent_bridge.adapters.acp import AcpError
 from agent_bridge.adapters.agy_shell import AgyShellConfigError, agy_shell_config_issue, agy_shell_config_status
-from agent_bridge.adapters.antigravity import agy_projects_dir
+from agent_bridge.adapters.antigravity import AgyAdapter, AgyCheckpointError, agy_projects_dir
 from agent_bridge.adapters.base import Adapter
 from agent_bridge.agy_slots import (
     SlotGuardError,
     admit_slot_turn,
+    agy_event_native_ids,
+    agy_launch_excluded,
     bound_slot,
     validate_slot_state,
     verify_unused_slot_home,
@@ -78,7 +80,12 @@ from agent_bridge.transcript import (
     worker_silence_sec,
 )
 from agent_bridge.worker_env import build_worker_env, describe_env, install_host_env, is_worker_context
-from agent_bridge.workspace import merge_files_changed, snapshot_workspace
+from agent_bridge.workspace import (
+    merge_files_changed,
+    resolve_dispatch_workspace,
+    snapshot_workspace,
+    validate_managed_volume,
+)
 
 log = logging.getLogger(__name__)
 
@@ -269,8 +276,13 @@ class Registry:
             owner_pid = raw.get("owner_pid")
             owner_create_time = raw.get("owner_create_time")
             # A dashboard cleanup may have closed a binding held by this long-lived process.
-            if id_key == "session_id" and raw.get("agy_cleanup_id") and key in mine:
-                mine[key] = {**mine[key], "proc_state": "dead", "agy_cleanup_id": raw["agy_cleanup_id"]}
+            if id_key == "session_id" and key in mine:
+                if raw.get("agy_cleanup_id"):
+                    mine[key] = {**raw, **{k: mine[key][k] for k in ("owner_pid", "owner_create_time")}}
+                else:
+                    for field in ("agy_reused", "agy_native_identity_conflict"):
+                        if raw.get(field):
+                            mine[key][field] = True
             if self._is_mine(owner_pid, owner_create_time):
                 continue
             foreign = self._foreign_live(owner_pid, owner_create_time)
@@ -313,6 +325,32 @@ class Registry:
             "requests": request_rows,
         }
 
+    @staticmethod
+    def _check_agy_native_writes(disk_rows: list[dict], own_rows: list[dict]) -> None:
+        """Check first native assignments while holding the shared state lock."""
+        previous = {
+            row["session_id"]: row
+            for row in disk_rows
+            if isinstance(row, dict) and isinstance(row.get("session_id"), str)
+        }
+        for row in own_rows:
+            cid = row.get("native_session_id")
+            prior = previous.get(row["session_id"])
+            if not (cid and row.get("agy_project_id") and row.get("agy_first_task_id") and prior):
+                continue
+            if prior.get("native_session_id") == cid:
+                continue
+            if (
+                prior.get("native_session_id") is not None
+                or prior.get("agy_native_identity_conflict")
+                or any(prior.get(key) != row[key] for key in ("agy_slot", "agy_project_id", "agy_first_task_id"))
+                or any(
+                    other.get("session_id") != row["session_id"] and other.get("native_session_id") == cid
+                    for other in (*previous.values(), *own_rows)
+                )
+            ):
+                raise SlotGuardError("native AGY identity conflicts with persisted bindings")
+
     def _write_state(self, own: dict[str, list[dict]]) -> None:
         # The lock covers the complete read-merge-write transaction. Atomic
         # replacement alone prevents partial JSON, but not sibling lost updates.
@@ -326,15 +364,38 @@ class Registry:
                     if disk is missing and self._slot_rotation:
                         verify_unused_slot_home(self.home)
                     if disk is not missing and (
-                        self._slot_rotation or (isinstance(disk, dict) and "agy_slot_epoch" in disk)
+                        self._slot_rotation
+                        or (
+                            isinstance(disk, dict)
+                            and ("agy_slot_epoch" in disk or "agy_binding_release_epochs" in disk)
+                        )
                     ):
                         validate_slot_state(disk)
                     if not isinstance(disk, dict):
                         disk = {}
+                    # A retry of an empty binding can switch projects or opt out
+                    # of rotation. The state lock still orders it against release.
+                    pending_sessions = {
+                        row["session_id"]
+                        for row in own["tasks"]
+                        if row["status"] in (TaskStatus.queued, TaskStatus.running)
+                    }
+                    if any(
+                        isinstance(row, dict)
+                        and row.get("agy_cleanup_id")
+                        and row.get("session_id") in pending_sessions
+                        for row in disk.get("sessions", [])
+                    ):
+                        raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
+                    self._check_agy_native_writes(disk.get("sessions") or [], own["sessions"])
                     atomic_write_json(
                         path,
                         {
-                            **({"agy_slot_epoch": disk["agy_slot_epoch"]} if "agy_slot_epoch" in disk else {}),
+                            **{
+                                key: disk[key]
+                                for key in ("agy_slot_epoch", "agy_binding_release_epochs")
+                                if key in disk
+                            },
                             "sessions": self._merge_owned(
                                 disk.get("sessions") or [],
                                 {row["session_id"]: row for row in own["sessions"]},
@@ -519,6 +580,13 @@ class Registry:
         install_host_env(self.config.env)
         reap_orphans(self.home)
         payload = self._load_state()
+        pending_sessions = {
+            row["session_id"]
+            for row in payload.get("tasks") or []
+            if isinstance(row, dict)
+            and row.get("status") in (TaskStatus.queued, TaskStatus.running)
+            and isinstance(row.get("session_id"), str)
+        }
         foreign_task_ids = {
             raw["task_id"]
             for raw in payload.get("tasks") or []
@@ -533,6 +601,8 @@ class Registry:
             self._stamp_owner(session)
             if session.proc_state in {ProcState.busy, ProcState.spawning, ProcState.ready}:
                 session.proc_state = ProcState.idle_unloaded
+            if session.agy_project_id and session.native_session_id and session.session_id in pending_sessions:
+                self._restore_agy_conflict(session)
             session.pid = None
             self.sessions[session.session_id] = session
         for raw in payload.get("tasks") or []:
@@ -584,6 +654,32 @@ class Registry:
                 self._idle_exit_watchdog(),
                 name="idle-exit-watchdog",
             )
+
+    def _restore_agy_conflict(self, session: Session) -> None:
+        if session.agy_native_identity_conflict:
+            return
+        # A hard exit can land the conflict in the transcript before its state update.
+        try:
+            trace = transcript_path(session.session_id, self.home.resolve())
+            if trace.resolve() != trace:
+                session.agy_native_identity_conflict = True
+                return
+            for event in read_events_tail(session.session_id, self.home):
+                if not isinstance(event, dict):
+                    continue
+                data = event.get("data")
+                payload = data.get("payload") if isinstance(data, dict) else None
+                ids = (
+                    agy_event_native_ids(payload, session.agy_project_id, allow_empty=True)
+                    if isinstance(payload, dict)
+                    else set()
+                )
+                if event.get("type") == "agy_identity_conflict" or ids is None or ids - {session.native_session_id}:
+                    session.agy_native_identity_conflict = True
+                    return
+        except (OSError, RuntimeError):
+            session.agy_native_identity_conflict = True
+            log.exception("could not verify AGY restart evidence for session %s", session.session_id)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -653,8 +749,26 @@ class Registry:
         if existing is not None:
             return existing
         adapter = build_adapter(self.config.get(session.agent), self.home, self.config.env)
+        if isinstance(adapter, AgyAdapter):
+            adapter.persist_checkpoint = self._persist_agy_checkpoint
         self._adapters[session.session_id] = adapter
         return adapter
+
+    async def _persist_agy_checkpoint(self, session: Session, task: Task, native_id: str | None) -> bool:
+        if self.sessions.get(session.session_id) is not session or task.status != TaskStatus.running:
+            return False
+        previous = session.native_session_id
+        if native_id is not None:
+            if session.agy_native_identity_conflict or previous is not None or task.agy_launch_attempted is not True:
+                return False
+            session.native_session_id = native_id
+        self.save()
+        if await self.flush_state():
+            return True
+        if native_id is not None:
+            session.native_session_id = previous
+            self.save()  # Replace any failed queued snapshot before it can be retried.
+        return False
 
     def _task_pending(self, task: Task) -> bool:
         if task.status not in TERMINAL_STATUSES:
@@ -739,13 +853,18 @@ class Registry:
 
     def coordinator_status(self) -> dict:
         cfg = self.config.coordinator
-        return {
+        status = {
             "mode": cfg.mode,
             "hint": COORDINATOR_MODE_HINTS.get(cfg.mode, COORDINATOR_MODE_HINTS["auto"]),
             "instructions": cfg.instructions or None,
             "runtime_context": self.runtime_context,
             "dispatch_enabled": self.dispatch_enabled,
         }
+        server = self.config.server
+        if server.managed_work_root is not None:
+            status["managed_work_root"] = str(server.managed_work_root)
+            status["managed_volume_id"] = str(server.managed_volume_id)
+        return status
 
     def set_preferences(
         self,
@@ -814,6 +933,18 @@ class Registry:
     ) -> bool:
         if agent.protocol != "agy":
             return False
+        if session.agy_native_identity_conflict:
+            raise SlotGuardError("AGY binding has conflicting native identity evidence")
+        if session.agy_project_id and not session.native_session_id and session.agy_first_task_id:
+            attempts = [task for task in self.tasks.values() if task.session_id == session.session_id]
+            if (
+                not any(task.task_id == session.agy_first_task_id for task in attempts)
+                or (session.agy_reused and len(attempts) < 2)
+                or any(not agy_launch_excluded(task) for task in attempts)
+            ):
+                raise SlotGuardError(
+                    "AGY first turn may have started without a saved identity; keep the binding for review"
+                )
         self._refresh_agy_slots()
         agent = self.config.get(session.agent)
         # Capture this turn's settings even on the ordinary cwd route. A later
@@ -822,9 +953,11 @@ class Registry:
         adapter.agent = agent
         if not agent.agy_slots.enabled:
             if not session.native_session_id:
-                # A failed first turn has no native conversation to protect. A retry
-                # after opting out follows the normal cwd route.
+                # Opted-out retries use cwd, but a previously bound retry must
+                # still win the durable state merge against an explicit release.
+                was_bound = session.agy_project_id is not None
                 session.agy_slot = session.agy_project_id = None
+                return was_bound
             if session.agy_slot is None and session.agy_project_id is None:
                 return False
 
@@ -840,13 +973,16 @@ class Registry:
                 targets = agent.agy_slots.slots
             else:
                 raise SlotGuardError("AGY session has no provable project binding")
+            prior_slot = bound_slot(session, agent.agy_slots)
             for target in sorted(targets, key=lambda s: s.project_id):
                 await admit_slot_turn(
                     admissions,
                     self.home,
                     target,
                     agy_projects_dir(),
-                    resume_session_id=session.session_id if slot and prepared.native_session_id else None,
+                    resume_session_id=(
+                        session.session_id if slot and (prepared.native_session_id or slot == prior_slot) else None
+                    ),
                     resume_id_after_opt_out=(
                         prepared.native_session_id
                         if not agent.agy_slots.enabled or target not in agent.agy_slots.slots
@@ -886,14 +1022,10 @@ class Registry:
             except ValueError:
                 raise ValueError("request_id must be a UUID") from None
         cwd_path = Path(cwd)
-        if not cwd_path.is_absolute():
-            raise ValueError("cwd must be an absolute path")
-        if not cwd_path.exists():
-            raise ValueError(f"cwd does not exist: {cwd_path}")
-        if not cwd_path.is_dir():
-            raise ValueError(f"cwd is not a directory: {cwd_path}")
+        server = self.config.server
+        resolved_cwd, managed = resolve_dispatch_workspace(cwd_path, server.managed_work_root)
         agent_cfg = self.config.get(agent)
-        if self.config.server.enabled_agents and agent not in self._active_agents():
+        if server.enabled_agents and agent not in self._active_agents():
             enabled = ", ".join(sorted(self._active_agents())) or "(none)"
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
         if agent_cfg.protocol == "agy" and (issue := agy_shell_config_issue(agent_cfg)):
@@ -902,7 +1034,7 @@ class Registry:
         allow_xhigh = agent_cfg.protocol == "agy"
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)
         # Compare supplied arguments, not selections inherited from a mutable session.
-        request = (agent, message, str(cwd_path.resolve()), session_id, model, effort, title, user_requested)
+        request = (agent, message, str(resolved_cwd), session_id, model, effort, title, user_requested)
         async with self._lock, contextlib.AsyncExitStack() as admissions:
             if request_id is not None and request_id in self._requests:
                 previous_fp, task_id = self._requests[request_id]
@@ -921,6 +1053,8 @@ class Registry:
                 }
             if self._stopping:
                 raise RuntimeError("Bridge is stopping")
+            if managed and server.managed_volume_id is not None:
+                validate_managed_volume(resolved_cwd, server.managed_volume_id)
             if session_id:
                 session = self.sessions.get(session_id)
                 if session is None:
@@ -928,8 +1062,17 @@ class Registry:
                 if session.agent != agent:
                     raise ValueError(f"session {session_id} belongs to agent {session.agent}, not {agent}")
                 if session.agy_cleanup_id:
-                    raise SlotGuardError("AGY session ended by confirmed slot cleanup")
-                if Path(session.cwd).resolve() != cwd_path.resolve():
+                    raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
+                bound_cwd = Path(session.cwd)
+                # Check any different spelling of the stored path as well. A
+                # moved managed path must not resume via its external target.
+                bound_resolved = resolved_cwd
+                if bound_cwd != cwd_path:
+                    if server.managed_work_root is None:
+                        bound_resolved = bound_cwd.resolve()
+                    else:
+                        bound_resolved, _ = resolve_dispatch_workspace(bound_cwd, server.managed_work_root)
+                if bound_resolved != resolved_cwd:
                     raise ValueError(
                         f"session {session.session_id} is bound to {session.cwd}; "
                         "follow-up cwd must be the same project folder"
@@ -943,13 +1086,14 @@ class Registry:
                 session = Session(
                     session_id=_new_id("sess"),
                     agent=agent,
-                    cwd=str(cwd_path.resolve()),
+                    cwd=str(resolved_cwd),
                     model=model,
                     effort=effort,
                     title=title,
                     proc_state=ProcState.spawning,
                 )
                 self._stamp_owner(session)
+            previous_binding = (session.agy_slot, session.agy_project_id)
             guarded = await self._admit_agy_turn(admissions, agent_cfg, session)
             if session_id is None:
                 self.sessions[session.session_id] = session
@@ -959,8 +1103,6 @@ class Registry:
                 session.effort = effort
             if title:
                 session.title = title
-            if session_id is None:
-                session.cwd = str(cwd_path.resolve())
             session.last_active_at = iso()
             task = Task(
                 task_id=_new_id("task"),
@@ -973,6 +1115,14 @@ class Registry:
                 status=TaskStatus.queued,
                 agy_shell_sandbox=agy_shell_config_status(agent_cfg) if agent_cfg.protocol == "agy" else None,
             )
+            if agent_cfg.protocol == "agy":
+                if guarded and session.agy_project_id:
+                    task.agy_launch_attempted = False
+                    task.agy_launch_persistence_required = True
+                if session_id is None:
+                    session.agy_first_task_id = task.task_id
+                else:
+                    session.agy_reused = True
             self._stamp_owner(task)
             self.tasks[task.task_id] = task
             if request_id is not None:
@@ -997,10 +1147,12 @@ class Registry:
             finally:
                 if task.status == TaskStatus.queued:
                     if guarded and not persisted:
+                        task.agy_launch_attempted = False
                         task.status = TaskStatus.failed
                         task.error = "AGY slot admission was not persisted; worker was not started"
                         task.finished_at = iso()
                         session.proc_state = ProcState.idle_unloaded
+                        session.agy_slot, session.agy_project_id = previous_binding
                         await self._finish_receipt(task, session)
                     elif self._stopping:
                         self._mark_task_cancelled(task, session)
@@ -1114,7 +1266,7 @@ class Registry:
                 task.status = TaskStatus.cancelled
                 task.stop_reason = "cancelled"
         except Exception as exc:
-            if isinstance(exc, (AcpError, AgyShellConfigError)):
+            if isinstance(exc, (AcpError, AgyCheckpointError, AgyShellConfigError)):
                 log.warning("task %s failed: %s; failure=%s", task_id, exc, exc.failure.model_dump())
             else:
                 log.exception("task %s failed", task_id)
@@ -1127,7 +1279,9 @@ class Registry:
                 else:
                     task.status = TaskStatus.failed
                     task.error = redact_diagnostic(str(exc))
-                    task.failure = exc.failure if isinstance(exc, (AcpError, AgyShellConfigError)) else None
+                    task.failure = (
+                        exc.failure if isinstance(exc, (AcpError, AgyCheckpointError, AgyShellConfigError)) else None
+                    )
                     if isinstance(exc, AgyShellConfigError):
                         task.agy_shell_sandbox = AgyShellSandboxStatus(state="configuration_conflict", detail=str(exc))
                     task.stop_reason = "error"
@@ -1490,6 +1644,15 @@ class Registry:
             self._drop_task(old.task_id)
 
     def _prune(self) -> None:
+        # Remember visible legacy retries before retention can hide an attempt.
+        seen: set[str] = set()
+        for task in self.tasks.values():
+            sid = task.session_id
+            session = self.sessions.get(sid)
+            if session is not None and (session.agy_project_id or session.agy_first_task_id):
+                if sid in seen:
+                    session.agy_reused = True
+                seen.add(sid)
         self._prune_sessions()
         self._prune_tasks()
 
