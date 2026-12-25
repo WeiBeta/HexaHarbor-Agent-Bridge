@@ -770,8 +770,7 @@ async def test_dispatch_returns_after_task_row_and_request_binding_on_disk(
 async def test_check_task_reports_unpersisted_when_writes_fail(
     bridge_home, tmp_path, monkeypatch
 ):
-    """A broken disk degrades check_task to persisted=False; the in-memory
-    result stays readable."""
+    """A failed settlement save keeps the draft private until a later durable retry."""
     work = tmp_path / "work"
     work.mkdir()
     registry = Registry.create(bridge_home)
@@ -786,13 +785,17 @@ async def test_check_task_reports_unpersisted_when_writes_fail(
         dispatched = await registry.dispatch_task("fake", "tiny", cwd=str(work.resolve()))
         assert dispatched["persisted"] is False
         waited = await registry.wait_task(dispatched["task_id"], timeout_sec=10)
-        assert waited["status"] == "completed"
+        assert waited["timed_out"] and waited["status"] == "running" and not waited["persisted"]
         checked = await registry.check_task(dispatched["task_id"])
-        assert checked["status"] == "completed"
+        assert checked["status"] == "running"
         assert checked["persisted"] is False
         result = await registry.get_result(dispatched["task_id"])
         assert result["persisted"] is False
-        assert result["result_text"]
+        assert not result["result_text"] and not result["result_complete"]
+        monkeypatch.setattr(registry, "_write_state", original_write)
+        assert await registry.flush_state()
+        result = await registry.get_result(dispatched["task_id"])
+        assert result["persisted"] and result["result_text"] and result["status"] == "completed"
     finally:
         monkeypatch.setattr(registry, "_write_state", original_write)
         await registry.stop()
@@ -2349,7 +2352,11 @@ async def test_silent_turn_still_stalls(bridge_home, tmp_path, monkeypatch):
     await registry.start()
     try:
         dispatched = await registry.dispatch_task("fake", "quiet", cwd=str(tmp_path))
-        waited = await registry.wait_task(dispatched["task_id"], timeout_sec=10)
+        # The synthetic adapter ignores its cancellation request. Before
+        # finalization a watchdog decision is still an in-flight turn.
+        draft = await registry.wait_task(dispatched["task_id"], timeout_sec=2)
+        assert draft["timed_out"] and draft["status"] == "running"
+        waited = await registry.wait_task(dispatched["task_id"], timeout_sec=12)
         assert waited["status"] == "failed"
         assert waited["stop_reason"] == "stalled"
     finally:

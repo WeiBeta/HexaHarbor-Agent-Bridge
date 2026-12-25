@@ -202,7 +202,7 @@ async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAI
 
 @mcp.tool(annotations=READ_ONLY)
 async def check_task(ctx: Context, task_id: str) -> dict[str, Any]:
-    """Read task status, silence and activity. Check files_changed_state before trusting changed paths."""
+    """Read task status, silence and activity. Finalization stays in-flight until settlement. Check files_changed_state before trusting changed paths."""
     try:
         return {"ok": True, **await _registry(ctx).check_task(task_id)}
     except Exception as exc:

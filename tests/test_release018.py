@@ -949,7 +949,10 @@ def test_progress_manifest_no_real_permissions(tmp_path):
 
 
 @pytest.mark.parametrize("channel", ["antigravity", "codex"])
-@pytest.mark.parametrize("frame", ["started", "truncated", "rejected", "confirmed"])
+@pytest.mark.parametrize(
+    "frame",
+    ["started", "truncated", "command_first", "sorted", "reversed", "nested", "quoted", "rejected", "confirmed"],
+)
 @pytest.mark.parametrize("diagnostic", [False, True])
 async def test_headerless_tool_interrupt_is_uncertain(bridge_home, tmp_path, monkeypatch, channel, frame, diagnostic):
     if channel == "codex":
@@ -966,6 +969,27 @@ async def test_headerless_tool_interrupt_is_uncertain(bridge_home, tmp_path, mon
         }
         failure = {"event": "result", "result": {"status": "ERROR", "error": "fixture failure"}}
     stream = json.dumps(started)
+    if frame == "command_first":
+        if channel == "codex":
+            started["item"] = {"command": "demo_marker", "type": "command_execution", "id": "i"}
+        else:
+            step = started["step_update"]
+            step["tool_info"] = {"parameters": {"x": "demo_marker"}, "name": "demo", "status": "running"}
+        stream = json.dumps(started)[:-1]
+    if frame == "sorted":
+        stream = json.dumps(started, sort_keys=True)[:-1]
+    if frame == "reversed":
+        stream = json.dumps(dict(reversed(list(started.items()))))[:-1]
+    if frame in {"quoted", "nested"}:
+        decoy = json.dumps(started) if frame == "quoted" else started
+        if channel == "codex":
+            sample = {
+                "type": "item.started",
+                "item": {"type": "agent_message", "arguments": decoy, "input": "demo_marker"},
+            }
+        else:
+            sample = {"event": "step_update", "step_update": {"step_type": "agent_response", "parameters": decoy}}
+        stream = json.dumps(sample)[:-1]
     if frame == "truncated":
         stream = stream[:-4]
     if frame == "rejected":
@@ -982,16 +1006,23 @@ async def test_headerless_tool_interrupt_is_uncertain(bridge_home, tmp_path, mon
     )
     event, task = await _adapter_fixture(bridge_home, tmp_path, monkeypatch, channel, fixture)
     assert task.status == TaskStatus.failed
-    if frame in {"started", "truncated"}:
+    if frame in {"started", "truncated", "command_first", "sorted", "reversed"}:
         assert event["stop_reason"] == "needs_verification"
         assert event["last_tool"] and event["last_active_step"] == "tool 1 started"
         assert "demo_marker" not in str(event)
-        if frame == "truncated":
+        if frame != "started":
             assert event["last_tool"] == ("demo" if channel == "antigravity" else "command_execution")
     elif frame == "confirmed" or diagnostic:
         assert event["stop_reason"] == "error"
     else:
         assert event["stop_reason"] == "needs_verification"
+    if frame in {"nested", "quoted", "rejected"}:
+        assert event["last_tool"] is None
+    if frame in {"truncated", "command_first", "sorted", "reversed", "nested", "quoted"}:
+        from agent_bridge.paths import transcript_path
+
+        trace = transcript_path(task.session_id, bridge_home).read_text(encoding="utf8")
+        assert "demo_marker" not in trace and "demo_marker" not in str(task.warnings)
 
 
 @pytest.mark.parametrize("servers,failed,limit", [(3, False, None), (1, False, 12), (2, False, 12), (3, True, 8)])

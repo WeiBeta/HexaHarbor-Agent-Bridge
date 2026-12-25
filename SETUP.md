@@ -22,7 +22,7 @@ For example, if advertised, `gemini-4-neon-high`, `gemini-4-neon-xhigh` and
 `gemini-pro-orchestrator-neon` are distinct. The unsuffixed `gemini-pro-orchestrator` is
 the Carbon orchestrator, not a Neon alias. Catalog availability is not a completed model turn.
 
-`dispatch_ticket` combines dispatch, bounded waiting (480 seconds by default), and result collection. Keep its wait below the host MCP timeout. A `timed_out` response does not cancel or restart the worker: use its `task_id` with `wait_task` and `get_result`. While finalization is pending, task status can already be terminal; wait for collection to finish before treating a receipt as available. A retained UUID `request_id` deduplicates identical submissions, not different work tickets.
+`dispatch_ticket` combines dispatch, bounded waiting (480 seconds by default), and result collection. Keep its wait below the host MCP timeout. A `timed_out` response does not cancel or restart the worker: use its `task_id` with `wait_task` and `get_result`. Until the terminal state is durably committed, public task reads show the turn in flight. A pending result has no deliverable text or complete artifact and cannot be acknowledged. A timeout can also mean finalization is still pending. Wait again on the original task ID, never redispatch merely because of that timeout. A peer can also wait for current-protocol tasks in the same Bridge home. Process control stays with the dispatcher. A retained UUID `request_id` deduplicates identical submissions, not different work tickets.
 
 State settlement commits the outcome before the public receipt appears.
 Read only the final `receipts/<task_id>.json`. A `.json.pending` file is a draft.

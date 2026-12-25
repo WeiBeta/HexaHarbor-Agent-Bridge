@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -317,3 +319,261 @@ def test_pid_reuse_needs_a_confirmed_identity(monkeypatch, stamp, dead):
     assert owner_exit_confirmed(1234, 10.0) is dead
     assert not owner_exit_confirmed(1234, None)
     assert not owner_exit_confirmed(None, 10.0)
+
+
+def _assert_pending(evidence):
+    for key in ("check", "get", "wait"):
+        snapshot = evidence[key]
+        assert snapshot["ok"] and snapshot["status"] == "running", snapshot
+        assert not snapshot.get("persisted")
+        assert not snapshot.get("finished_at") and not snapshot.get("stop_reason")
+        assert "fixture outcome" not in json.dumps(snapshot)
+    assert not evidence["get"]["result_complete"] and not evidence["get"]["result_text"]
+    assert evidence["wait"]["timed_out"]
+    assert not evidence["ack"]["ok"]
+    assert {t["task_id"] for t in evidence["list"]["tasks"]} == {evidence["id"], evidence["other"]}
+    assert evidence["event"]["event"] == "timeout" and evidence["event"]["active_count"] == 2
+
+
+@pytest.mark.parametrize("decision", ["commit", "exit"])
+async def test_staged_public_api_across_processes(bridge_home, decision):
+    from types import SimpleNamespace
+
+    from agent_bridge import server
+
+    peer = Registry.create(bridge_home)
+    await peer.start()
+    proc = await _child(bridge_home, "public-" + decision)
+    try:
+        line = await asyncio.wait_for(proc.stdout.readline(), timeout=18)
+        assert line, await proc.stderr.read()
+        local = json.loads(line)
+        task_id = local["id"]
+        _assert_pending(local)
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=peer))
+        row = next(t for t in _read(state_path(bridge_home))["tasks"] if t["task_id"] == task_id)
+        assert row["status"] == "running" and not row["settled"]
+        assert row["result_text"] == "" and not row["result_stored"]
+        assert result_path(task_id, bridge_home).read_text(encoding="utf8") == "fixture outcome"
+        canonical = receipt_path(task_id, bridge_home)
+        assert not canonical.is_file() and canonical.with_suffix(".json.pending").is_file()
+        foreign = {
+            "id": task_id,
+            "other": local["other"],
+            "check": await server.check_task(ctx, task_id),
+            "get": await server.get_result(ctx, task_id),
+            "wait": await server.wait_task(ctx, task_id, timeout_sec=0.03),
+            "list": await server.list_active_tasks(ctx, False),
+            "event": await server.wait_next_event(ctx, 1),
+            "ack": await server.ack_task(ctx, task_id),
+        }
+        _assert_pending(foreign)
+        assert foreign["get"]["from_state"]
+        proc.stdin.write(f"{decision}\n".encode())
+        await proc.stdin.drain()
+        proc.stdin.close()
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=12)
+        assert proc.returncode == (0 if decision == "commit" else 73), err
+        outcome = "completed" if decision == "commit" else "failed"
+        expected = "end_turn" if decision == "commit" else "needs_verification"
+        read = await server.get_result(ctx, task_id)
+        inbox = await server.wait_next_event(ctx, 2)
+        assert inbox["task_id"] == task_id
+        states = [
+            await server.check_task(ctx, task_id),
+            read,
+            await server.wait_task(ctx, task_id, 1),
+            inbox,
+            _read(canonical),
+        ]
+        assert all(row["status"] == outcome and row["stop_reason"] == expected for row in states)
+        assert read["persisted"] and read["result_complete"] is (decision == "commit")
+        assert read["result_text"] == ("fixture outcome" if decision == "commit" else "")
+        assert not (await server.ack_task(ctx, task_id))["already_acked"]
+        assert (await server.ack_task(ctx, task_id))["already_acked"]
+        assert task_id not in {row["task_id"] for row in (await peer.list_active_tasks())["tasks"]}
+    finally:
+        if proc.returncode is None:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), timeout=24)
+        await peer.stop()
+
+
+@pytest.mark.parametrize("timing", ["before", "during"])
+@pytest.mark.parametrize("stop_first", ["reader", "writer"])
+async def test_same_process_reader_stop_retains_current_writer(bridge_home, tmp_path, monkeypatch, timing, stop_first):
+    from agent_bridge.adapters.fake import FakeAdapter
+    from agent_bridge.models import TurnResult
+
+    writer = Registry.create(bridge_home)
+    reader = Registry.create(bridge_home)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def block(self, session, task):
+        entered.set()
+        await release.wait()
+        return TurnResult(text="final only")
+
+    monkeypatch.setattr(FakeAdapter, "run_turn", block)
+    await writer.start()
+    try:
+        if timing == "before":
+            await reader.start()
+        request = str(uuid.uuid4())
+        sent = await writer.dispatch_task(
+            "fake", "fixture", str(tmp_path), request_id=request, metadata={"ticket": "samepid"}
+        )
+        await asyncio.wait_for(entered.wait(), timeout=4)
+        assert await writer.flush_state()
+        if timing == "during":
+            await reader.start()
+        assert len((await reader.list_active_tasks())["tasks"]) == 1
+        if stop_first == "writer":
+            release.set()
+            assert (await writer.wait_task(sent["task_id"], 3))["persisted"]
+            await writer.stop()
+            await reader.stop()
+            disk = _read(state_path(bridge_home))
+            [turn] = disk["tasks"]
+            [record] = disk["sessions"]
+            assert record["session_id"] == sent["session_id"] and record["turns"] == 1
+            assert turn["task_id"] == sent["task_id"] and turn["status"] == "completed" and turn["settled"]
+            assert disk["requests"][0]["request_id"] == request
+            assert _read(receipt_path(sent["task_id"], bridge_home))["status"] == "completed"
+            return
+        await reader.stop()
+        disk = _read(state_path(bridge_home))
+        [task] = disk["tasks"]
+        [sess] = disk["sessions"]
+        assert task["status"] == "running" and task["task_id"] == sent["task_id"]
+        assert sess["session_id"] == sent["session_id"]
+        assert disk["requests"][0]["request_id"] == request
+        assert (await writer.list_active_tasks())["tasks"][0]["status"] == "running"
+        release.set()
+        assert (await writer.wait_task(task["task_id"], 3))["persisted"]
+        assert (await writer.wait_next_event(2))["status"] == "completed"
+        await writer.ack_task(task["task_id"])
+        assert (await writer.list_active_tasks())["tasks"] == []
+    finally:
+        release.set()
+        if not writer._stopping:
+            await writer.stop()
+
+
+async def test_local_memory_waits_for_the_final_index_even_after_draft_returns(bridge_home, tmp_path, monkeypatch):
+    from agent_bridge.adapters.fake import FakeAdapter
+    from agent_bridge.models import TurnResult
+
+    r = Registry.create(bridge_home)
+    await r.start()
+    pause, allow = threading.Event(), threading.Event()
+    original = r._write_state
+
+    async def synthetic(self, session, task):
+        return TurnResult(text="fixture final text")
+
+    def block(snapshot):
+        if any(t["status"] == "completed" and t["settled"] for t in snapshot["tasks"]):
+            pause.set()
+            assert allow.wait(10)
+        original(snapshot)
+
+    monkeypatch.setattr(FakeAdapter, "run_turn", synthetic)
+    monkeypatch.setattr(r, "_write_state", block)
+    try:
+        sent = await r.dispatch_task("fake", "fixture", str(tmp_path), metadata={"id": "draft"})
+        tid = sent["task_id"]
+        assert await asyncio.to_thread(pause.wait, 4)
+        # This is a later checkpoint than the process test: staging is done,
+        # but the generation containing settled=True is still blocked.
+        assert r.tasks[tid].settled and tid not in r._published
+        assert r._busy_task(sent["session_id"]).task_id == tid
+        status = await asyncio.wait_for(r.check_task(tid), 0.5)
+        get = await asyncio.wait_for(r.get_result(tid), 0.5)
+        timed = await r.wait_task(tid, 0.04)
+        assert timed["timed_out"] and not get["result_complete"]
+        for item in (status, get, timed):
+            assert item["status"] == "running" and not item.get("persisted")
+            assert not item.get("finished_at") and "fixture final text" not in str(item)
+        [live] = (await r.list_active_tasks(include_unacked=False))["tasks"]
+        assert live["task_id"] == tid and live["status"] == "running"
+        assert (await r.wait_next_event(1))["active_count"] == 1
+        with pytest.raises((RuntimeError, ValueError), match="settle"):
+            await asyncio.wait_for(r.ack_task(tid), 0.5)
+        allow.set()
+        event = await r.wait_next_event(3)
+        assert event["task_id"] == tid and event["status"] == "completed"
+        assert (await r.get_result(tid))["result_text"] == "fixture final text"
+        assert not (await r.ack_task(tid))["already_acked"]
+        assert (await r.list_active_tasks())["tasks"] == []
+    finally:
+        allow.set()
+        await r.stop()
+
+
+@pytest.mark.parametrize("prune", [False, True])
+async def test_stale_same_pid_reader_cannot_undo_close_or_retention(bridge_home, tmp_path, monkeypatch, prune):
+    writer = Registry.create(bridge_home)
+    reader = Registry.create(bridge_home)
+    await writer.start()
+    try:
+        sent = await writer.dispatch_task("fake", "fixture", str(tmp_path), request_id=str(uuid.uuid4()))
+        tid, sid = sent["task_id"], sent["session_id"]
+        assert (await writer.wait_task(tid, 5))["persisted"]
+        await writer.ack_task(tid)
+        await reader.start()
+        assert tid in reader.tasks and sid in reader.sessions
+        await writer.end_session(sid)
+        assert await writer.flush_state()
+        if prune:
+            monkeypatch.setattr("agent_bridge.registry.SESSION_KEEP_INACTIVE", 0)
+            writer._prune()
+            assert tid not in writer.tasks and sid not in writer.sessions
+        await reader.stop()
+        disk = _read(state_path(bridge_home))
+        if prune:
+            assert not any(disk[k] for k in ("tasks", "sessions", "requests"))
+        else:
+            assert disk["sessions"][0]["proc_state"] == "dead"
+            assert disk["tasks"][0]["acked"] and disk["tasks"][0]["task_id"] == tid
+    finally:
+        await writer.stop()
+
+
+async def test_unsettled_terminal_shape_from_an_older_writer_stays_pending(bridge_home):
+    peer = Registry.create(bridge_home)
+    await peer.start()
+    try:
+        session, raw = _fixture(bridge_home, TaskStatus.completed)
+        task_id = raw["task_id"]
+        raw.update(
+            acked=False,
+            settled=False,
+            inbox_home=peer._inbox_home,
+            owner_pid=peer._owner_pid,
+            owner_create_time=peer._owner_create_time,
+            finished_at=iso(),
+            stop_reason="end_turn",
+            result_text="untrusted preview",
+            result_stored=True,
+            result_chars=99,
+            metadata={"ticket": "fixture"},
+        )
+        atomic_write_json(state_path(bridge_home), {"sessions": [session], "tasks": [raw]})
+        result_path(task_id, bridge_home).write_text("full draft must stay private", encoding="utf8")
+        for view in (
+            await peer.check_task(task_id),
+            await peer.get_result(task_id),
+            await peer.wait_task(task_id, 0.015),
+        ):
+            assert view["status"] == "running" and not view.get("persisted")
+            assert not view.get("result_complete") and not view.get("result_text")
+            assert not view.get("finished_at") and not view.get("stop_reason")
+        [visible] = (await peer.list_active_tasks(include_unacked=False))["tasks"]
+        assert visible["task_id"] == task_id and visible["status"] == "running"
+        assert (await peer.wait_next_event(1))["active_count"] == 1
+        with pytest.raises(ValueError, match="settled"):
+            await peer.ack_task(task_id)
+        assert _read(state_path(bridge_home))["tasks"] == [raw]
+    finally:
+        await peer.stop()

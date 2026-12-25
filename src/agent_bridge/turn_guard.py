@@ -48,6 +48,50 @@ class ToolLoopAborted(Exception):
     """Only ordinal numbers and stable loop labels cross this boundary."""
 
 
+def _frame_prefix(raw: str) -> dict[str, Any]:
+    """Read complete header fields of an incomplete JSON object.
+
+    Consume arguments as opaque JSON values. Only protocol containers are
+    traversed, so a type tag in a string or a nested argument cannot count.
+    """
+    decoder = json.JSONDecoder()
+    containers = {"": {"item", "step_update", "tool_info"}, "step_update": {"tool_info"}}
+
+    def space(pos: int) -> int:
+        while pos < len(raw) and raw[pos] in " \r\n\t":
+            pos += 1
+        return pos
+
+    def header(pos: int, section: str) -> tuple[dict[str, Any], int]:
+        fields: dict[str, Any] = {}
+        pos = space(pos)
+        if not raw.startswith("{", pos):
+            return fields, pos
+        pos = space(pos + 1)
+        while raw.startswith('"', pos):
+            try:
+                key, pos = decoder.raw_decode(raw, pos)
+                pos = space(pos)
+                if not raw.startswith(":", pos):
+                    break
+                pos = space(pos + 1)
+                if key in containers.get(section, set()) and raw.startswith("{", pos):
+                    fields[key], pos = header(pos, key)
+                else:
+                    value, pos = decoder.raw_decode(raw, pos)
+                    if isinstance(value, str) and key in {"type", "event", "step_type", "tool", "name"}:
+                        fields[key] = value
+            except (ValueError, RecursionError):
+                break
+            pos = space(pos)
+            if not raw.startswith(",", pos):
+                break
+            pos = space(pos + 1)
+        return fields, pos + int(raw.startswith("}", pos))
+
+    return header(0, "")[0]
+
+
 class ToolWatch:
     def __init__(self, task: Task) -> None:
         self.task = task
@@ -64,24 +108,24 @@ class ToolWatch:
         if self.task._progress is not None:
             self.task._progress()
 
-    def truncated_tool(self, raw: str) -> bool:
-        """Recognise a broken tool frame without logging its partial arguments."""
-        if not raw.lstrip().startswith("{"):
-            return False
-        # Bound the search to the header. Ignore names and values embedded
-        # in a partially written command or argument object.
-        header = re.split(r'"(?:parameters|arguments|command|input)"\s*:', raw[:4096], maxsplit=1)[0]
-        tags = re.findall(r'"(?:type|event|step_type)"\s*:\s*"([\w.]+)"', header)
-        kind = next((tag for tag in tags if tag in _CODEX_TOOL_TYPES), None)
-        if not (
-            (kind and ("item.started" in tags or "item.completed" in tags))
-            or "tool" in tags
-            or "tool_call" in tags
-            or ("step_update" in tags and '"tool_info"' in header)
-        ):
-            return False
-        name = re.search(r'"(?:tool|name)"\s*:\s*"([\w.-]{1,64})"', header)
-        self.started(name[1] if name else kind or "tool")
+    def truncated_tool(self, raw: str, *, agy: bool = False) -> bool:
+        """Recognise an interrupted tool frame without exporting partial arguments."""
+        obj = _frame_prefix(raw)
+        if agy:
+            event = obj.get("event") or obj.get("type")
+            step = obj.get("step_update", obj)
+            if event not in {"tool", "tool_call"} and not (
+                event == "step_update" and (step.get("step_type") == "tool" or "tool_info" in step)
+            ):
+                return False
+            name = step.get("tool_info", {}).get("name") or "tool"
+        else:
+            item = obj.get("item", {})
+            kind = item.get("type")
+            if obj.get("type") not in {"item.started", "item.completed"} or kind not in _CODEX_TOOL_TYPES:
+                return False
+            name = item.get("tool") or item.get("name") or kind
+        self.started(name)
         return True
 
     def completed(self, name: str, args: Any, failed: bool, call_id: Any = None, *, server: str | None = None) -> None:

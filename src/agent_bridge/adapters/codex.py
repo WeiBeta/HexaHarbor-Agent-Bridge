@@ -181,7 +181,8 @@ class CodexAdapter(Adapter):
                     if watch.truncated_tool(raw):
                         append_event(session.session_id, "raw", {"truncated_tool": True}, self.home)
                         continue
-                    append_event(session.session_id, "raw", {"text": raw[:2000]}, self.home)
+                    # Broken JSON can contain arbitrary partial arguments.
+                    append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 if not isinstance(obj, dict):
                     append_event(session.session_id, "raw", {"value": obj}, self.home)

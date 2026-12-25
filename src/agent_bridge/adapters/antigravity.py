@@ -536,8 +536,11 @@ class AgyAdapter(Adapter):
                 try:
                     obj = json.loads(raw)
                 except json.JSONDecodeError:
-                    if watch.truncated_tool(raw):
+                    if watch.truncated_tool(raw, agy=True):
                         append_event(session.session_id, "raw", {"truncated_tool": True}, self.home)
+                        continue
+                    if raw.lstrip().startswith(("{", "[")):
+                        append_event(session.session_id, "raw", {"malformed": True}, self.home)
                         continue
                     append_event(session.session_id, "raw", {"text": raw[:2000]}, self.home)
                     text_parts.append(raw)
