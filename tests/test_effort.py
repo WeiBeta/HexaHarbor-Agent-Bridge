@@ -24,7 +24,6 @@ OTHER_HARNESSES = (
     "devin",
     "zcode",
     "minimax",
-    "codex",
     "fake",
 )
 

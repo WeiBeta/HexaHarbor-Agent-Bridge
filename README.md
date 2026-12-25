@@ -46,7 +46,21 @@ On Windows, you can use a fixed volume or an optional VHDX for managed task work
 | Check on a quiet worker or inspect what it did | `check_task` · `get_transcript` |
 | Stop a turn, inspect sessions, or shut down a worker | `cancel_task` · `list_sessions` · `end_session` |
 
-A wait timeout is not a worker failure. A separate `stall_timeout_sec` watchdog (default 1800 s) detects a worker that stops producing output; `check_task` reports `silent_for_sec`. To read long results, follow `next_cursor` while `has_more` is `true`. Bridge never automatically replays a failed prompt. See [work tickets and local records](SETUP.md#work-tickets-and-local-records), [failure diagnostics](SETUP.md#acp-failure-diagnostics), and [quota reporting](SETUP.md#remaining-quota-in-list_agents).
+A wait timeout is not a worker failure. A separate `stall_timeout_sec` watchdog (default 600 s) detects a worker that stops producing output; `check_task` reports `silent_for_sec`. To read long results, follow `next_cursor` while `has_more` is `true`. Bridge never automatically replays a failed prompt. See [work tickets and local records](SETUP.md#work-tickets-and-local-records), [failure diagnostics](SETUP.md#acp-failure-diagnostics), and [quota reporting](SETUP.md#remaining-quota-in-list_agents).
+
+For multiple workers, dispatch with a small routing envelope such as
+`metadata={"ticket_id": "work-29", "reply_to": "reviewer"}` (up to 16 string
+pairs, 512 characters each). Use `wait_next_event(timeout_sec=45)` to get the
+oldest unacknowledged completion in this home, or a timeout with the active count.
+Call `get_result` as needed and `ack_task(task_id)` **after** handling the result.
+A timeout and an unacknowledged replay both refer to the original dispatch.
+`list_active_tasks()` includes queued, running and unacknowledged tasks. After
+restart, this inbox retains recent tagged completions for up to 14 days. An
+interruption marked `needs_verification` requires checking the worker's last step
+and actual changes before considering a retry. `ack_task(..., end_session=True)`
+also closes a locally owned idle session when possible. Check `session_ended`
+in the response. For Codex workers, `readonly=True` requests a read-only sandbox.
+See [Codex CLI options and gateway passthrough](SETUP.md#worker-codex-cli).
 
 **Who decides when to delegate?** The default, `auto`, leaves that judgment to the coordinator. First connect does not ask you to pick a mode. Choose `manual` to require explicit requests (enforced server-side unless `user_requested=true`), or `eager` to prefer delegating multi-step work. Configure `[coordinator] mode` in `~/.agent-bridge/agents.toml`, or override a single host with `AGENT_BRIDGE_MODE`. The [coordinator rulebook](ORCHESTRATION.md) is optional; `[server] auto_install_skill` is off by default.
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from agent_bridge.models import dsh_effort
 from agent_bridge.paths import bridge_home, bundled_dsh_cordis
+from agent_bridge.persist import atomic_write_text
 from agent_bridge.processes import resolve_command
 from agent_bridge.worker_env import (
     pick_env_keys,
@@ -442,7 +443,7 @@ def dsh_cordis_for_launch(command: list[str] | None = None) -> Path:
     try:
         if dest.is_file() and dest.read_text(encoding="utf-8") == text:
             return dest
-        dest.write_text(text, encoding="utf-8")
+        atomic_write_text(dest, text)
     except OSError:
         return bundled
     return dest

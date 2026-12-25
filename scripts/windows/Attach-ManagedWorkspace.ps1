@@ -92,10 +92,10 @@ function Read-WorkspacePartition($Image, $Settings) {
         throw 'attached partition identity is wrong, ambiguous or not writable'
     }
     $volumes = @(Get-Volume -Partition $partitions[0] -ErrorAction Stop)
-    if ($volumes.Count -ne 1 -or $volumes[0].FileSystem -ne 'NTFS' -or
+    if ($volumes.Count -ne 1 -or $volumes[0].FileSystem -notin @('NTFS', 'ReFS') -or
         $volumes[0].HealthStatus -ne 'Healthy' -or
         (ConvertTo-IdentityGuid $volumes[0].UniqueId) -ne $Settings.workspace_volume_id) {
-        throw 'attached NTFS volume identity or health does not match'
+        throw 'attached NTFS/ReFS volume identity or health does not match'
     }
     return $partitions[0]
 }

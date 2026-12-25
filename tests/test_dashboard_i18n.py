@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -573,7 +574,10 @@ def test_tray_running_process_starts_survives_locale_change_and_stops_cleanly(tm
         pytest.skip("Windows PowerShell 5.1 (powershell.exe) not found")
 
     # Start real background tray process on isolated home + ephemeral port, switch locale, stop cleanly.
-    res_start = dashboard_service.start_tray(tmp_path, host="127.0.0.1", port=18765)
+    # Keep the loopback port reserved; the default can belong to a live home.
+    offline = socket.socket()
+    offline.bind(("127.0.0.1", 0))
+    res_start = dashboard_service.start_tray(tmp_path, host="127.0.0.1", port=offline.getsockname()[1])
     try:
         assert res_start["ok"] is True
         assert dashboard_service.is_tray_running(tmp_path) is True
@@ -584,6 +588,7 @@ def test_tray_running_process_starts_survives_locale_change_and_stops_cleanly(tm
         time.sleep(0.3)
         assert dashboard_service.is_tray_running(tmp_path) is True
     finally:
+        offline.close()
         res_stop = dashboard_service.stop_tray(tmp_path)
     assert res_stop["ok"] is True
     assert res_stop["running"] is False

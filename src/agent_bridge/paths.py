@@ -65,7 +65,7 @@ def receipt_path(task_id: str, home: Path | None = None) -> Path:
 
 def log_path(home: Path | None = None) -> Path:
     day = datetime.now().strftime("%Y%m%d")
-    return ensure_home(home) / "logs" / f"bridge-{day}.log"
+    return ensure_home(home) / "logs" / f"bridge-{day}-p{os.getpid()}.log"
 
 
 def bundled_agents_toml() -> Path:

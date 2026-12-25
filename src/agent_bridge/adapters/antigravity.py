@@ -40,6 +40,7 @@ from agent_bridge.processes import (
     resolve_command,
 )
 from agent_bridge.transcript import append_event, flush_session
+from agent_bridge.turn_guard import ToolLoopAborted, ToolWatch
 from agent_bridge.worker_env import build_worker_env
 
 log = logging.getLogger(__name__)
@@ -495,6 +496,10 @@ class AgyAdapter(Adapter):
         sandbox_requested = any(arg in {"--sandbox", "--sandbox=true"} for arg in cmd)
         if sandbox_requested:
             shell_status.state, shell_status.actual = "requested", "unknown"
+        task.last_active_step = "stream"
+        watch = ToolWatch(task)
+        tool_failures: list[str] = []
+        actual_model = None
         saw_init = False
         reported_other_cwd = False
         saw_tool_failure = False
@@ -569,6 +574,13 @@ class AgyAdapter(Adapter):
                     init = obj.get("init")
                     if isinstance(init, dict):
                         saw_init = True
+                        if task.last_active_step == "stream":
+                            task.last_active_step = "init"
+                        model_id = init.get("model")
+                        if isinstance(model_id, str) and model_id.strip():
+                            actual_model = task.observed_model = redact_diagnostic(model_id)[:128]
+                        if task._progress is not None:
+                            task._progress()
                         cwd = init.get("cwd")
                         if isinstance(cwd, str) and cwd and os.path.normcase(os.path.normpath(cwd)) != expected_cwd:
                             reported_other_cwd = True
@@ -578,11 +590,12 @@ class AgyAdapter(Adapter):
                         text_parts.append(chunk)
                 elif step_type == "tool" or event in {"tool", "tool_call"}:
                     event_type = "tool_call"
+                    watch.agy(step or obj)
                     collect_tool_paths(obj, files)
                     info = (step or obj).get("tool_info")
-                    if isinstance(info, dict) and info.get("error"):
+                    if isinstance(info, dict) and watch.failures:
                         saw_tool_failure = True
-                        tool_error = info["error"]
+                        tool_error = info.get("error")
                         if isinstance(tool_error, dict):
                             signals = " ".join(
                                 value
@@ -597,7 +610,11 @@ class AgyAdapter(Adapter):
                             signals = tool_error
                             info["error"] = redact_diagnostic(tool_error)
                         else:
-                            signals = ""
+                            signals = "worker reported a failed tool step"
+                        if len(tool_failures) < 3:
+                            tool_failures.append(
+                                f"step {watch.count} {task.last_tool}: {redact_diagnostic(signals)[:160]}"
+                            )
                         saw_tool_denial |= bool(_PERMISSION_DENIAL.search(signals))
                         saw_unavailable |= bool(_SANDBOX_UNAVAILABLE.search(signals))
                 elif step_type == "checkpoint" or event in {"thought", "reasoning"}:
@@ -655,6 +672,10 @@ class AgyAdapter(Adapter):
             if saw_tool_failure:
                 shell_status.notices.append("tool_failed")
             exit_warnings = [_SHELL_NOTICES[notice] for notice in shell_status.notices]
+            if tool_failures:
+                # Keep the existing tool_failed diagnostic; add up to three
+                # bounded, separately scrubbed summaries in stream order.
+                exit_warnings.extend(tool_failures)
             if proc.returncode not in (0, None):
                 exit_warnings.append(f"agy exited with code {proc.returncode}")
             if session.session_id in self._cancelled:
@@ -665,6 +686,7 @@ class AgyAdapter(Adapter):
                     stop_reason="cancelled",
                     native_session_id=conversation_id,
                     warnings=exit_warnings,
+                    observed_model=actual_model,
                     observed_permission_mode=observed_permission_mode,
                     agy_shell_sandbox=shell_status,
                 )
@@ -696,6 +718,7 @@ class AgyAdapter(Adapter):
                             usage=_scoped_usage(usage, resumed),
                             native_session_id=cid,
                             warnings=[err, *exit_warnings],
+                            observed_model=actual_model,
                             observed_permission_mode=observed_permission_mode,
                             agy_shell_sandbox=shell_status,
                         )
@@ -713,6 +736,7 @@ class AgyAdapter(Adapter):
                         usage=_scoped_usage(usage, resumed),
                         native_session_id=cid,
                         warnings=exit_warnings,
+                        observed_model=actual_model,
                         observed_permission_mode=observed_permission_mode,
                         agy_shell_sandbox=shell_status,
                     )
@@ -724,34 +748,30 @@ class AgyAdapter(Adapter):
                     usage=_scoped_usage(usage, resumed),
                     native_session_id=cid,
                     warnings=exit_warnings,
+                    observed_model=actual_model,
                     observed_permission_mode=observed_permission_mode,
                     agy_shell_sandbox=shell_status,
                 )
-            if proc.returncode not in (0, None) and not text_parts:
-                detail = stderr_tail.strip()
-                error = f"agy exit {proc.returncode}"
-                if detail:
-                    error += f": {detail}"
-                return TurnResult(
-                    text="",
-                    stop_reason="error",
-                    error=error,
-                    warnings=exit_warnings,
-                    observed_permission_mode=observed_permission_mode,
-                    agy_shell_sandbox=shell_status,
-                )
-            session.native_session_id = conversation_id
-            append_event(session.session_id, "turn_end", {"stop_reason": "end_turn"}, self.home)
+            detail = redact_diagnostic(stderr_tail.strip())
+            error = f"agy exit {proc.returncode}; missing final result"
+            if detail:
+                error += f": {detail}"
             return TurnResult(
                 text="".join(text_parts),
-                files_changed=sorted(files),
-                stop_reason="end_turn",
-                usage=_scoped_usage(usage, resumed),
-                native_session_id=conversation_id,
+                stop_reason=(
+                    "error"
+                    if not (saw_init or text_parts or watch.count) and detail and proc.returncode
+                    else "needs_verification"
+                ),
+                error=error,
                 warnings=exit_warnings,
+                observed_model=actual_model,
                 observed_permission_mode=observed_permission_mode,
                 agy_shell_sandbox=shell_status,
             )
+        except ToolLoopAborted:
+            await interrupt_then_reap(proc)
+            raise
         except asyncio.CancelledError:
             await interrupt_then_reap(proc)
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)

@@ -13,6 +13,12 @@ from pathlib import Path
 from uuid import UUID
 
 SKIP_DIR_NAMES = {
+    "Library",
+    "Temp",
+    "Obj",
+    "Logs",
+    "UserSettings",
+    "MemoryCaptures",
     ".git",
     ".sessions",
     "node_modules",

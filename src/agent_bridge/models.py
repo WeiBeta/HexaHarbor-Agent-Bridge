@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 
 def utcnow() -> datetime:
@@ -59,7 +60,7 @@ def normalize_effort(
         if value == "xhigh" and not allow_xhigh:
             target = f" for agent {agent!r}" if agent else ""
             raise ValueError(
-                f"effort='xhigh' is only supported for antigravity (agy){target}; "
+                f"effort='xhigh' is only supported for antigravity (agy) and codex{target}; "
                 f"effort must be one of off, low, medium, high, max (got {raw!r})"
             )
         options = ", ".join(allowed)
@@ -132,6 +133,7 @@ class TaskFailure(BaseModel):
     prompt_may_have_been_sent: bool
     exit_code: int | None = None
     stderr_summary: str | None = None
+    retry_after_sec: int | None = None
 
 
 class AgyShellSandboxStatus(BaseModel):
@@ -144,7 +146,35 @@ class AgyShellSandboxStatus(BaseModel):
     detail: str | None = None
 
 
+class FrozenMetadata(dict[str, str]):
+    """A JSON-serializable envelope, detached from the caller at admission."""
+
+    def _frozen(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("task metadata is immutable")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _frozen
+
+
 class Task(BaseModel):
+    metadata: dict[str, str] = Field(default_factory=FrozenMetadata, frozen=True)
+    acked: bool = False
+    acked_at: str | None = None
+    settled: bool = True
+    readonly: bool = False
+    last_active_step: str | None = None
+    last_tool: str | None = None
+    inbox_home: str | None = None
+    _progress: Callable[[], None] | None = PrivateAttr(default=None)
+
+    @field_validator("metadata")
+    @classmethod
+    def freeze_metadata(cls, value: dict[str, str]) -> dict[str, str]:
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()):
+            raise ValueError("metadata keys and values must be strings")
+        if len(value) > 16 or any(len(v) > 512 or len(k) > 512 for k, v in value.items()):
+            raise ValueError("metadata allows up to 16 string pairs of at most 512 characters each")
+        return FrozenMetadata(value)
+
     task_id: str
     session_id: str
     agent: str
@@ -160,6 +190,7 @@ class Task(BaseModel):
     stop_reason: str | None = None
     result_text: str = ""
     result_chars: int = 0
+    result_stored: bool = False
     files_changed: list[str] = Field(default_factory=list)
     files_changed_total: int = 0
     files_changed_truncated: bool = False

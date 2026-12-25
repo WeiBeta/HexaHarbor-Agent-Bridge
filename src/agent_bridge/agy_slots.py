@@ -44,6 +44,7 @@ from agent_bridge.worker_env import build_worker_env, enforce_env_deny
 log = logging.getLogger(__name__)
 
 CLEANUP_LOCK_TIMEOUT_SEC = 5.0
+ADMISSION_TIMEOUT_SEC = 15.0
 MAX_CLEANUP_BATCHES = agy_slot_worker.MAX_CLEANUP_BATCHES
 _WINDOWS_RESIDUALS = sys.platform == "win32"
 WORKER_COMMAND = "python cleanup_worker.py request.json result.json"
@@ -1235,21 +1236,33 @@ async def admit_slot_turn(
 ) -> None:
     # Queuing concurrent turns is legitimate. Retry briefly on a busy admission lock
     # without blocking this Registry's state flusher. An admitted cleanup wins.
-    deadline = asyncio.get_running_loop().time() + CLEANUP_LOCK_TIMEOUT_SEC
+    deadline = asyncio.get_running_loop().time() + ADMISSION_TIMEOUT_SEC
     while True:
         try:
-            admissions.enter_context(
-                slot_admission(
-                    home,
-                    spec,
-                    projects_dir,
-                    resume_id_after_opt_out=resume_id_after_opt_out,
-                    resume_session_id=resume_session_id,
-                )
+            # Within the same stack keep earlier project locks until the
+            # dispatch checkpoint commits, including on cancellation.
+            admission = slot_admission(
+                home,
+                spec,
+                projects_dir,
+                resume_id_after_opt_out=resume_id_after_opt_out,
+                resume_session_id=resume_session_id,
             )
+            entering = asyncio.create_task(asyncio.to_thread(admission.__enter__))
+            try:
+                await asyncio.shield(entering)
+            except asyncio.CancelledError:
+                # The thread can have acquired the lock after cancellation.
+                # Join it before unwinding (and before releasing earlier locks).
+                with suppress(Exception):
+                    await entering
+                    await asyncio.to_thread(admission.__exit__, None, None, None)
+                raise
+            admissions.push_async_callback(asyncio.to_thread, admission.__exit__, None, None, None)
             return
         except FileLockTimeout:
-            if _unconfirmed_operation(_load_cleanup_receipts(home), spec.project_id):
+            receipts = await asyncio.to_thread(_load_cleanup_receipts, home)
+            if _unconfirmed_operation(receipts, spec.project_id):
                 raise SlotGuardError("AGY slot guard is held by a cleanup") from None
             if asyncio.get_running_loop().time() >= deadline:
                 raise SlotGuardError("AGY slot guard admission timed out") from None

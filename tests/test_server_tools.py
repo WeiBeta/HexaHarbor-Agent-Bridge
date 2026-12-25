@@ -15,9 +15,10 @@ from agent_bridge.registry import Registry
 from agent_bridge.server import INSTRUCTIONS, _error, _registry, dispatch_task, dispatch_ticket, list_sessions, mcp
 
 
-def test_eleven_tools_registered():
+def test_fourteen_tools_registered():
     names = sorted(mcp._tool_manager._tools)
     assert names == [
+        "ack_task",
         "cancel_task",
         "check_task",
         "dispatch_task",
@@ -25,9 +26,11 @@ def test_eleven_tools_registered():
         "end_session",
         "get_result",
         "get_transcript",
+        "list_active_tasks",
         "list_agents",
         "list_sessions",
         "set_preferences",
+        "wait_next_event",
         "wait_task",
     ]
 

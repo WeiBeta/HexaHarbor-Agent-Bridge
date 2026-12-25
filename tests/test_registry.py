@@ -2118,7 +2118,7 @@ async def test_check_task_reports_silent_for_sec(bridge_home, tmp_path, monkeypa
         checked = await registry.check_task(dispatched["task_id"])
         assert isinstance(checked["silent_for_sec"], int)
         assert 0 <= checked["silent_for_sec"] <= 2
-        assert checked["stall_timeout_sec"] == 1800
+        assert checked["stall_timeout_sec"] == 600
         waited = await registry.wait_task(dispatched["task_id"], timeout_sec=5)
         assert waited["status"] == "completed"
         assert waited["silent_for_sec"] is None

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -53,12 +54,14 @@ from agent_bridge.models import (
     ProcState,
     Session,
     Task,
+    TaskFailure,
     TaskStatus,
     iso,
     normalize_effort,
 )
 from agent_bridge.paths import ensure_home, receipt_path, result_path, state_path, transcript_path
 from agent_bridge.persist import (
+    FileLockTimeout,
     atomic_write_json,
     atomic_write_text,
     file_lock,
@@ -80,6 +83,7 @@ from agent_bridge.transcript import (
     recent_activity,
     worker_silence_sec,
 )
+from agent_bridge.turn_guard import ToolLoopAborted, retry_after_seconds
 from agent_bridge.worker_env import build_worker_env, describe_env, install_host_env, is_worker_context
 from agent_bridge.workspace import (
     merge_files_changed,
@@ -122,7 +126,8 @@ STALL_POLL_SEC = 30
 STALL_CANCEL_GRACE_SEC = 15
 STATE_WRITE_ATTEMPTS = 5
 STATE_WRITE_RETRY_BASE_SEC = 0.05
-STATE_LOCK_TIMEOUT_SEC = 5.0
+STATE_LOCK_TIMEOUT_SEC = 15.0
+INBOX_RETAIN_SEC = 14 * 86400
 # flush_state() waits for the saves issued at call time and returns whether
 # that generation reached disk; start()/stop() raise on False, wait_task
 # reports it as ``persisted``.
@@ -172,6 +177,17 @@ def _request_fingerprint(request: tuple) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _decode_task(raw: dict) -> Task:
+    task = Task.model_validate(raw)
+    if task.status in TERMINAL_STATUSES:
+        # Unversioned terminal history predates the inbox. Never replay it.
+        if "acked" not in raw:
+            task.acked = True
+        if "settled" not in raw:
+            task.settled = True
+    return task
+
+
 class Registry:
     def __init__(
         self,
@@ -201,6 +217,10 @@ class Registry:
         self._billing_work: Future[None] | None = None
         self._cancel_requested: set[str] = set()
         self._lock = asyncio.Lock()
+        self._launched: set[str] = set()
+        self._published: set[str] = set()
+        self._any_done_event = asyncio.Event()
+        self._inbox_home = hashlib.sha256(os.path.normcase(str(home.resolve())).encode("utf-8")).hexdigest()[:24]
         self._last_activity = time.monotonic()
         self._watchdog: asyncio.Task[None] | None = None
         self._owner_pid = os.getpid() if owner_pid is None else owner_pid
@@ -299,10 +319,10 @@ class Registry:
     @staticmethod
     def _state_task_row(task: Task) -> dict:
         row = task.model_dump(mode="json")
-        # Full bodies already live in result files and transcripts; writing
-        # them into state.json again grew the payload without bound. Keep
-        # result_text whole: when the artifact write failed it is the only
-        # copy (RESULT_STORE_MAX), and trimming it would lose the tail.
+        # Artifact failures retain the only surviving copy. Legacy rows also
+        # lack the marker and stay intact on adoption.
+        if task.result_stored:
+            row["result_text"] = task.result_text[-512:]
         if len(row["message"]) > STATE_MESSAGE_MAX:
             row["message"] = row["message"][:STATE_MESSAGE_MAX]
         return row
@@ -382,6 +402,18 @@ class Registry:
                     "owner_pid": row["owner_pid"],
                     "owner_create_time": row["owner_create_time"],
                 }
+        # Disk owns the first durable settlement and its acknowledgement.
+        # A sibling can ack while our old generation is waiting for this lock.
+        for raw in disk_tasks:
+            if not isinstance(raw, dict) or raw.get("task_id") not in own_tasks:
+                continue
+            local = own_tasks[raw["task_id"]]
+            if raw.get("status") in TERMINAL_STATUSES and raw.get("settled", True) and "acked" in raw:
+                own_tasks[raw["task_id"]] = {
+                    **raw,
+                    "owner_pid": local["owner_pid"],
+                    "owner_create_time": local["owner_create_time"],
+                }
         own_tasks.update(released_tasks)
         tasks = self._merge_owned(disk_tasks, own_tasks, "task_id")
         disk_requests = disk.get("requests") or []
@@ -414,9 +446,10 @@ class Registry:
         # replacement alone prevents partial JSON, but not sibling lost updates.
         path = state_path(self.home)
         lock_path = path.with_name(f"{path.name}.lock")
+        deadline = time.monotonic() + STATE_LOCK_TIMEOUT_SEC
         for attempt in range(STATE_WRITE_ATTEMPTS):
             try:
-                with file_lock(lock_path, timeout_sec=STATE_LOCK_TIMEOUT_SEC):
+                with file_lock(lock_path, timeout_sec=min(3.0, max(0, deadline - time.monotonic()))):
                     missing = object()
                     disk = read_json_strict(path, missing)
                     if disk is missing and self._slot_rotation:
@@ -465,11 +498,19 @@ class Registry:
                             "requests": requests,
                         },
                     )
+                    # Publish according to the committed rows. A stale snapshot
+                    # can contain records already settled or acked by a sibling.
+                    own["tasks"] = [
+                        row for row in tasks if self._is_mine(row.get("owner_pid"), row.get("owner_create_time"))
+                    ]
                 return
-            except PermissionError:
+            except (PermissionError, FileLockTimeout):
                 if attempt + 1 == STATE_WRITE_ATTEMPTS:
                     raise
-                time.sleep(STATE_WRITE_RETRY_BASE_SEC * (2**attempt))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(remaining, random.uniform(0.5, 1) * STATE_WRITE_RETRY_BASE_SEC * (2**attempt)))
 
     def save(self) -> None:
         self._pending_state = self._own_rows()
@@ -510,6 +551,13 @@ class Registry:
                 log.exception("could not write state.json")
                 return
             self._flushed_gen = gen
+            if any(
+                row.get("settled") and not row.get("acked") and row["task_id"] not in self._published
+                for row in own["tasks"]
+            ):
+                self._published.update(row["task_id"] for row in own["tasks"] if row.get("settled"))
+                self._any_done_event.set()
+                self._any_done_event = asyncio.Event()
             self._state_error = None
 
     async def flush_state(self) -> bool:
@@ -658,14 +706,23 @@ class Registry:
             session.pid = None
             self.sessions[session.session_id] = session
         for raw in payload.get("tasks") or []:
-            task = Task.model_validate(raw)
+            task = _decode_task(raw)
             if self._foreign_live(task.owner_pid, task.owner_create_time):
                 continue
             self._stamp_owner(task)
-            if task.status in {TaskStatus.queued, TaskStatus.running}:
+            if task.status not in TERMINAL_STATUSES or not task.settled:
                 task.status = TaskStatus.failed
+                task.stop_reason = "needs_verification"
+                task.acked = False
+                task.acked_at = None
+                task.settled = True
+                task.last_active_step = task.last_active_step or ("running" if task.started_at else "queued")
                 task.error = "bridge_restarted"
                 task.finished_at = iso()
+                if (recovered := self.sessions.get(task.session_id)) and not receipt_path(
+                    task.task_id, self.home
+                ).exists():
+                    await self._persist_receipt(task, recovered)
             if task.files_changed_state == FilesChangedState.pending and task.status in TERMINAL_STATUSES:
                 task.files_changed_state = (
                     FilesChangedState.collected
@@ -1059,6 +1116,8 @@ class Registry:
         title: str | None = None,
         user_requested: bool = False,
         request_id: str | None = None,
+        metadata: dict[str, str] | None = None,
+        readonly: bool = False,
     ) -> dict:
         if not self.dispatch_enabled:
             raise RuntimeError(NESTED_DISPATCH_ERROR)
@@ -1082,11 +1141,19 @@ class Registry:
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
         if agent_cfg.protocol == "agy" and (issue := agy_shell_config_issue(agent_cfg)):
             raise AgyShellConfigError(issue)
-        # 仅 agy 协议允许显式 xhigh, 避免扩大其他 harness 支持或静默降级
-        allow_xhigh = agent_cfg.protocol == "agy"
+        if not isinstance(readonly, bool):
+            raise ValueError("readonly must be a boolean")
+        if readonly and agent_cfg.protocol != "codex":
+            raise ValueError("readonly requires the codex protocol")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be a string map")
+        envelope = Task.freeze_metadata(dict(metadata or {}))
+        allow_xhigh = agent_cfg.protocol in {"agy", "codex"}
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)
         # Compare supplied arguments, not selections inherited from a mutable session.
-        request = (agent, message, str(resolved_cwd), session_id, model, effort, title, user_requested)
+        request: tuple = (agent, message, str(resolved_cwd), session_id, model, effort, title, user_requested)
+        if envelope or readonly:
+            request += (sorted(envelope.items()), readonly)
         async with self._lock, contextlib.AsyncExitStack() as admissions:
             if request_id is not None and request_id in self._requests:
                 previous_fp, task_id = self._requests[request_id]
@@ -1097,6 +1164,8 @@ class Registry:
                     "task_id": task.task_id,
                     "session_id": task.session_id,
                     "agent": task.agent,
+                    "metadata": dict(task.metadata),
+                    "readonly": task.readonly,
                     "model": task.model,
                     "effort": task.effort,
                     "request_id": request_id,
@@ -1167,6 +1236,10 @@ class Registry:
                 model=model or session.model,
                 effort=effort or session.effort,
                 status=TaskStatus.queued,
+                settled=False,
+                metadata=envelope,
+                inbox_home=self._inbox_home,
+                readonly=readonly,
                 agy_shell_sandbox=agy_shell_config_status(agent_cfg) if agent_cfg.protocol == "agy" else None,
             )
             if agent_cfg.protocol == "agy":
@@ -1179,6 +1252,7 @@ class Registry:
                     session.agy_reused = True
             self._stamp_owner(task)
             self.tasks[task.task_id] = task
+            self._launched.add(task.task_id)
             if request_id is not None:
                 self._requests[request_id] = (_request_fingerprint(request), task.task_id)
             self._done[task.task_id] = asyncio.Event()
@@ -1220,6 +1294,8 @@ class Registry:
             "task_id": task.task_id,
             "session_id": session.session_id,
             "agent": agent,
+            "metadata": dict(task.metadata),
+            "readonly": task.readonly,
             "model": session.model,
             "effort": session.effort,
             "persisted": persisted,
@@ -1229,11 +1305,13 @@ class Registry:
     async def _run_task(self, task_id: str) -> None:
         started_monotonic = time.monotonic()
         task = self.tasks[task_id]
+        if task.status != TaskStatus.queued:
+            return
         session = self.sessions[task.session_id]
         adapter = self._adapter_for(session)
-        if not session.agy_project_id:
-            adapter.prepare_turn(session)
+        agent_cfg = self.config.get(session.agent)
         task.status = TaskStatus.running
+        task.last_active_step = "preparing"
         task.started_at = iso()
         session.proc_state = ProcState.busy
         session.last_active_at = iso()
@@ -1241,9 +1319,13 @@ class Registry:
         watch = None
         before: dict[str, tuple[int, int]] | None = None
         try:
+            if not session.agy_project_id:
+                adapter.prepare_turn(session)
             mark_worker_activity(session.session_id, self.home)
-            before = await asyncio.to_thread(snapshot_workspace, task.cwd)
-            agent_cfg = self.config.get(session.agent)
+            if not task.readonly:
+                before = await asyncio.to_thread(snapshot_workspace, task.cwd)
+            else:
+                task.files_changed_state = FilesChangedState.unavailable
             limit = agent_cfg.stall_timeout_sec
             turn_cap = agent_cfg.turn_timeout_sec
             watch = (
@@ -1254,9 +1336,19 @@ class Registry:
                 if limit > 0 or turn_cap > 0
                 else None
             )
+            if task.settled or task.status != TaskStatus.running:
+                return
+            task.last_active_step = "worker"
+            # ToolWatch emits only sanitized progress. save coalesces bursts
+            # and the writer still serializes with admission/ack checkpoints.
+            task._progress = self.save
             result = await adapter.run_turn(session, task)
+            if task.settled:
+                return
             if result.native_session_id:
                 session.native_session_id = result.native_session_id
+            if result.observed_model:
+                task.observed_model = result.observed_model
             if result.observed_permission_mode:
                 task.observed_permission_mode = result.observed_permission_mode
             if result.agy_shell_sandbox is not None:
@@ -1267,6 +1359,7 @@ class Registry:
             task.warnings = [redact_diagnostic(w) for w in result.warnings]
             try:
                 atomic_write_text(result_path(task.task_id, self.home), result.text)
+                task.result_stored = True
                 task.result_text = _tail(result.text)
             except OSError as exc:
                 task.result_text = _tail(result.text, RESULT_STORE_MAX)
@@ -1274,10 +1367,13 @@ class Registry:
                     f"full result persistence failed: {type(exc).__name__}: {exc}"
                 )
                 log.exception("could not persist full result for task %s", task.task_id)
-            inside_changed, outside_changed = await asyncio.to_thread(
-                merge_files_changed, task.cwd, result.files_changed, before
-            )
-            self._set_files_changed(task, inside_changed, outside_changed)
+            if before is not None:
+                inside_changed, outside_changed = await asyncio.to_thread(
+                    merge_files_changed, task.cwd, result.files_changed, before
+                )
+                if task.settled:
+                    return
+                self._set_files_changed(task, inside_changed, outside_changed)
             task.usage = result.usage
             if session.agent == "grok":
                 observed = await asyncio.to_thread(observe_grok_session, session.cwd, session.native_session_id)
@@ -1297,24 +1393,29 @@ class Registry:
             else:
                 # OpenCode (and any later ACP worker) has no on-disk sampler
                 # log. Report the last model/effort the adapter applied.
-                task.observed_model = result.observed_model
+                task.observed_model = result.observed_model or task.observed_model
                 task.observed_effort = result.observed_effort
             # cancel_task's timeout path may already have finalized this task
             # as cancelled; a late turn result must not overwrite that.
             if task.status not in TERMINAL_STATUSES:
                 task.stop_reason = result.stop_reason
-                if result.error:
+                if result.error or result.stop_reason in {"needs_verification", "tool_loop_aborted"}:
                     if task_id in self._cancel_requested:
                         task.status = TaskStatus.cancelled
                         task.stop_reason = "cancelled"
                     else:
                         task.status = TaskStatus.failed
-                        task.error = redact_diagnostic(result.error)
+                        task.error = redact_diagnostic(result.error or result.stop_reason)
                 elif result.stop_reason == "cancelled":
                     task.status = TaskStatus.cancelled
                 else:
                     task.status = TaskStatus.completed
             session.turns += 1
+        except ToolLoopAborted as exc:
+            if task.status not in TERMINAL_STATUSES:
+                task.status = TaskStatus.failed
+                task.stop_reason = "tool_loop_aborted"
+                task.error = str(exc)
         except asyncio.CancelledError:
             if task.status not in TERMINAL_STATUSES:
                 task.status = TaskStatus.cancelled
@@ -1338,8 +1439,16 @@ class Registry:
                     )
                     if isinstance(exc, AgyShellConfigError):
                         task.agy_shell_sandbox = AgyShellSandboxStatus(state="configuration_conflict", detail=str(exc))
-                    task.stop_reason = "error"
+                    task.stop_reason = (
+                        "error"
+                        if task.failure and not task.failure.prompt_may_have_been_sent
+                        else "needs_verification"
+                        if agent_cfg.protocol in {"codex", "agy"}
+                        and task.last_active_step not in {"preparing", "worker"}
+                        else "error"
+                    )
         finally:
+            task._progress = None
             self._cancel_requested.discard(task_id)
             if watch is not None:
                 watch.cancel()
@@ -1365,6 +1474,15 @@ class Registry:
                         )
             if task.finished_at is None:
                 task.finished_at = iso()
+            if task.status in {TaskStatus.completed, TaskStatus.failed}:
+                cooldown = retry_after_seconds("\n".join([task.error or "", *task.warnings]))
+                if cooldown is not None:
+                    if task.status == TaskStatus.failed:
+                        task.failure = task.failure or TaskFailure(
+                            operation="turn", kind="quota", prompt_may_have_been_sent=True
+                        )
+                        task.failure.retry_after_sec = cooldown
+                    task.warnings.append(f"retry_after_sec={cooldown}")
             # A Kimi quota failure arrives as a warning on a "completed" turn.
             if (task.status == TaskStatus.failed and looks_like_quota_error(task.error)) or any(
                 looks_like_quota_error(w) for w in task.warnings
@@ -1539,6 +1657,12 @@ class Registry:
             "title": session.title,
             "status": task.status.value,
             "stop_reason": task.stop_reason,
+            "metadata": dict(task.metadata),
+            "readonly": task.readonly,
+            "acked": task.acked,
+            "acked_at": task.acked_at,
+            "last_active_step": task.last_active_step,
+            "last_tool": task.last_tool,
             "model": task.model,
             "effort": task.effort,
             "observed_model": task.observed_model,
@@ -1551,6 +1675,7 @@ class Registry:
             "files_outside_cwd_total": task.files_outside_cwd_total,
             "result_chars": task.result_chars,
             "result_preview": _tail(task.result_text),
+            "failure": task.failure.model_dump(mode="json") if task.failure else None,
             "result_file": str(res_file) if res_file.is_file() else None,
             "usage": dict(task.usage),
             "warnings": list(task.warnings),
@@ -1578,6 +1703,7 @@ class Registry:
             payload = await self._persist_receipt(task, session)
         finally:
             self._receipt_writes.pop(task.task_id, None)
+        task.settled = True
         self._done[task.task_id].set()
         try:
             self.save()
@@ -1632,6 +1758,8 @@ class Registry:
         finished.set_result(None)
 
     def _drop_task(self, task_id: str) -> None:
+        self._launched.discard(task_id)
+        self._published.discard(task_id)
         self.tasks.pop(task_id, None)
         self._requests = {
             key: binding for key, binding in self._requests.items() if binding[1] != task_id
@@ -1735,8 +1863,20 @@ class Registry:
                             if index == "task_id":
                                 foreign_tasks.add(row["task_id"])
 
-                drop_sessions = self._expired_sessions(released | foreign_sessions)
-                drop_tasks = self._expired_tasks(released, drop_sessions, foreign_tasks)
+                # Retain only the outstanding deliveries, not all turns of
+                # every session that ever had an inbox envelope.
+                cutoff = time.time() - INBOX_RETAIN_SEC
+                waiting = {
+                    task.task_id
+                    for task in self.tasks.values()
+                    if not task.acked
+                    and task.settled
+                    and _session_last_active_ts(task.created_at) >= cutoff
+                    and (task.metadata or task.stop_reason == "needs_verification")
+                }
+                waiting_sessions = {self.tasks[tid].session_id for tid in waiting}
+                drop_sessions = self._expired_sessions(released | foreign_sessions | waiting_sessions)
+                drop_tasks = self._expired_tasks(released, drop_sessions, foreign_tasks | waiting)
                 if not (drop_sessions or drop_tasks):
                     return
 
@@ -1824,7 +1964,7 @@ class Registry:
         for raw in rows:
             if isinstance(raw, dict) and raw.get("task_id") == task_id:
                 try:
-                    return Task.model_validate(raw)
+                    return _decode_task(raw)
                 except ValueError:
                     return None
         return None
@@ -1840,6 +1980,8 @@ class Registry:
     @staticmethod
     def _result_hint(task: Task, prefix: str) -> str:
         hint = prefix
+        if task.stop_reason == "needs_verification":
+            hint += " Worker outcome is uncertain. Verify external changes before deciding on any retry."
         if task.agent == "grok":
             hint += (
                 " Grok system-prompt identity is not the selected model; "
@@ -1909,6 +2051,12 @@ class Registry:
             "agent": task.agent,
             "status": task.status.value,
             "stop_reason": task.stop_reason,
+            "metadata": dict(task.metadata),
+            "readonly": task.readonly,
+            "acked": task.acked,
+            "acked_at": task.acked_at,
+            "last_active_step": task.last_active_step,
+            "last_tool": task.last_tool,
             "error": task.error,
             "failure": task.failure.model_dump(mode="json") if task.failure else None,
             "warnings": task.warnings,
@@ -2003,6 +2151,8 @@ class Registry:
         max_chars: int = RESULT_PAGE_MAX_CHARS,
         user_requested: bool = False,
         request_id: str | None = None,
+        metadata: dict[str, str] | None = None,
+        readonly: bool = False,
     ) -> dict:
         if timeout_sec <= 0:
             raise ValueError("timeout_sec must be positive")
@@ -2018,6 +2168,8 @@ class Registry:
             title=title or ticket_id,
             user_requested=user_requested,
             request_id=request_id,
+            metadata=metadata,
+            readonly=readonly,
         )
         waited = await self.wait_task(dispatched["task_id"], timeout_sec=timeout_sec)
         session = self.sessions.get(dispatched["session_id"])
@@ -2054,6 +2206,7 @@ class Registry:
                 await asyncio.wait_for(event.wait(), timeout=timeout_sec)
             except TimeoutError:
                 return {"timed_out": True, **self._task_snapshot(self.tasks[task_id])}
+        await self._refresh_ack(task)
         # A terminal answer must also be on disk, not merely queued
         # behind the background flusher.
         return {
@@ -2062,8 +2215,16 @@ class Registry:
             **self._task_snapshot(self.tasks[task_id], include_result=True),
         }
 
+    async def _refresh_ack(self, task: Task) -> None:
+        """Refresh the only mutable inbox fields after another owner has signed."""
+        if task.settled and not task.acked:
+            durable = await asyncio.to_thread(self._task_from_disk, task.task_id)
+            if durable and durable.acked:
+                task.acked, task.acked_at = True, durable.acked_at
+
     async def check_task(self, task_id: str) -> dict:
         task = self._require_task(task_id, allow_disk=True)
+        await self._refresh_ack(task)
         return await self._with_persisted(task, self._task_snapshot(task))
 
     async def get_result(
@@ -2077,6 +2238,7 @@ class Registry:
         if not 1 <= max_chars <= RESULT_PAGE_MAX_CHARS:
             raise ValueError(f"max_chars must be between 1 and {RESULT_PAGE_MAX_CHARS}")
         task = self._require_task(task_id, allow_disk=True)
+        await self._refresh_ack(task)
         path = result_path(task.task_id, self.home)
         artifact = path.is_file()
         try:
@@ -2117,6 +2279,8 @@ class Registry:
         return page_events(events, offset=offset, limit=limit, kinds=kinds)
 
     def _mark_task_cancelled(self, task: Task, session: Session) -> None:
+        if task.status in TERMINAL_STATUSES:
+            return
         task.status = TaskStatus.cancelled
         task.stop_reason = "cancelled"
         task.finished_at = iso()
@@ -2192,6 +2356,159 @@ class Registry:
             "other_live_instances": await self._sibling_count(refresh=True),
         }
 
+    def _inbox_rows(self, filter_agent: str | None = None) -> list[Task]:
+        # Read the atomically replaced index, not an old owner's cached ack.
+        disk = read_json_strict(state_path(self.home), {})
+        enabled = self._active_agents()
+        rows = []
+        cutoff = time.time() - INBOX_RETAIN_SEC
+        for raw in disk.get("tasks", []):
+            if raw.get("inbox_home") not in (None, self._inbox_home):
+                continue
+            if raw["agent"] not in enabled or (filter_agent is not None and raw["agent"] != filter_agent):
+                continue
+            if raw["status"] in TERMINAL_STATUSES:
+                if not raw.get("settled", True) or raw.get("acked", True):
+                    continue
+                if raw["task_id"] not in self._launched and (
+                    _session_last_active_ts(raw.get("created_at", "")) < cutoff
+                    or (not raw.get("metadata") and raw.get("stop_reason") != "needs_verification")
+                ):
+                    continue
+            rows.append(_decode_task(raw))
+        return rows
+
+    @staticmethod
+    def _inbox_item(task: Task) -> dict:
+        now = time.time()
+        start = _session_last_active_ts(task.started_at or task.created_at)
+        end = _session_last_active_ts(task.finished_at) if task.finished_at else now
+        return {
+            "task_id": task.task_id,
+            "session_id": task.session_id,
+            "agent": task.agent,
+            "status": task.status.value,
+            "metadata": dict(task.metadata),
+            "acked": task.acked,
+            "elapsed_sec": max(0, int(end - start)),
+            "silent_for_sec": None,
+        }
+
+    async def list_active_tasks(self, include_unacked: bool = True) -> dict:
+        rows = await asyncio.to_thread(self._inbox_rows)
+        items = []
+        for task in rows:
+            if task.status in TERMINAL_STATUSES and not include_unacked:
+                continue
+            item = self._inbox_item(task)
+            if task.status == TaskStatus.running and task.task_id in self.tasks:
+                item["silent_for_sec"] = int(worker_silence_sec(task.session_id, self.home) or 0)
+            items.append(item)
+        return {"tasks": items}
+
+    async def wait_next_event(self, timeout_sec: float = 45.0, filter_agent: str | None = None) -> dict:
+        if not 1.0 <= timeout_sec <= 180.0:
+            raise ValueError("timeout_sec must be between 1 and 180")
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            # Capture the generation before yielding. A completion during the
+            # disk read sets this event even if another waiter already woke up.
+            changed = self._any_done_event
+            self.touch_activity()
+            rows = await asyncio.to_thread(self._inbox_rows, filter_agent)
+            ready = [t for t in rows if t.status in TERMINAL_STATUSES]
+            active = len(rows) - len(ready)
+            if ready:
+                task = min(ready, key=lambda t: (_session_last_active_ts(t.finished_at or t.created_at), t.task_id))
+                return {
+                    "event": "task_done",
+                    **self._inbox_item(task),
+                    "stop_reason": task.stop_reason,
+                    "error": task.error,
+                    "result_preview": task.result_text[-512:],
+                    "warnings": task.warnings[-3:],
+                    "failure": task.failure.model_dump(mode="json") if task.failure else None,
+                    "last_active_step": task.last_active_step,
+                    "last_tool": task.last_tool,
+                    "files_changed_total": task.files_changed_total,
+                    "unacked_remaining": len(ready) - 1,
+                    "active_count": active,
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"event": "timeout", "active_count": active, "unacked_remaining": 0}
+            # In-process signals are immediate. Sibling processes share only
+            # the state file and cannot set this Registry's asyncio.Event.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(changed.wait(), min(remaining, 1.0))
+
+    def _ack_on_disk(self, task_id: str) -> tuple[Task, bool, bool]:
+        path = state_path(self.home)
+        with file_lock(path.with_name(f"{path.name}.lock"), timeout_sec=STATE_LOCK_TIMEOUT_SEC):
+            disk = read_json_strict(path, {})
+            for row in disk.get("tasks", []):
+                if row.get("inbox_home") not in (None, self._inbox_home):
+                    continue
+                if row["task_id"] != task_id or row["agent"] not in self._active_agents():
+                    continue
+                task = _decode_task(row)
+                if task.status not in TERMINAL_STATUSES or not task.settled:
+                    raise ValueError("task has not settled")
+                if task.acked:
+                    return task, True, False
+                # The disk owner or a guarded follow-up may have changed
+                # while an old local adapter was still around.
+                session = next((s for s in disk.get("sessions", []) if s["session_id"] == task.session_id), None)
+                may_close = (
+                    session is not None
+                    and self._is_mine(session.get("owner_pid"), session.get("owner_create_time"))
+                    and not any(
+                        t.get("session_id") == task.session_id
+                        and (t.get("status") not in TERMINAL_STATUSES or not t.get("settled", True))
+                        for t in disk["tasks"]
+                    )
+                )
+                if self._slot_rotation or "agy_slot_epoch" in disk or "agy_binding_release_epochs" in disk:
+                    validate_slot_state(disk)
+                task.acked = True
+                task.acked_at = iso()
+                row.update(acked=True, acked_at=task.acked_at)
+                atomic_write_json(path, disk)
+                return task, False, may_close
+        raise KeyError(f"unknown task {task_id}")
+
+    async def ack_task(self, task_id: str, end_session: bool = False) -> dict:
+        if not self.dispatch_enabled:
+            raise RuntimeError(NESTED_END_SESSION_ERROR)
+        async with self._lock:
+            current = self.tasks.get(task_id)
+            if current is not None and current.settled and not await self.flush_state():
+                raise RuntimeError("cannot acknowledge before durable settlement")
+            task, already, may_close = await asyncio.to_thread(self._ack_on_disk, task_id)
+            local = self.tasks.get(task_id)
+            if local is not None:
+                local.acked, local.acked_at = True, task.acked_at
+            ended = False
+            sid = task.session_id
+            # Dispatch holds this lock too. Close only an idle local adapter,
+            # never a sibling's connection or an already admitted follow-up.
+            if (
+                end_session
+                and may_close
+                and local is not None
+                and sid in self.sessions
+                and self._busy_task(sid) is None
+            ):
+                await self._close_session(self.sessions[sid])
+                ended = await self.flush_state()
+            return {
+                "task_id": task_id,
+                "already_acked": already,
+                "acked_at": task.acked_at,
+                "ok": True,
+                "session_ended": ended,
+            }
+
     async def end_session(self, session_id: str) -> dict:
         if not self.dispatch_enabled:
             raise RuntimeError(NESTED_END_SESSION_ERROR)
@@ -2201,6 +2518,10 @@ class Registry:
         busy = self._busy_task(session_id)
         if busy is not None:
             await self.cancel_task(busy.task_id)
+        return await self._close_session(session)
+
+    async def _close_session(self, session: Session) -> dict:
+        session_id = session.session_id
         adapter = self._adapters.pop(session_id, None)
         if adapter is not None:
             await adapter.shutdown(session)

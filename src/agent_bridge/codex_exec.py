@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import subprocess
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.processes import resolve_command
@@ -132,6 +135,14 @@ def exec_help_problem(help_text: str) -> str | None:
     return None
 
 
+_exec_flags: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
+def exec_supports(command: list[str], flag: str) -> bool:
+    key = _identity(Path(command[0]))
+    return key is not None and flag in _exec_flags.get(key, frozenset())
+
+
 def codex_command_problem(command: list[str]) -> str | None:
     if not command:
         return "empty command"
@@ -146,6 +157,8 @@ def codex_command_problem(command: list[str]) -> str | None:
             _capability_cache[key] = problem
         return problem
     help_text = _run_text([command[0], "exec", "--help"])
+    if key:
+        _exec_flags[key] = frozenset(re.findall(r"--[a-z][a-z-]+", help_text))
     help_problem = exec_help_problem(help_text)
     if help_problem:
         help_problem = f"{command[0]} {help_problem}"
@@ -199,7 +212,7 @@ def resolve_codex_command(
 
 
 def codex_effort(effort: str | None) -> str | None:
-    if effort in {None, "low", "medium", "high", "max"}:
+    if effort in {None, "low", "medium", "high", "xhigh", "max"}:
         return effort
     if effort == "off":
         return "none"
@@ -213,6 +226,45 @@ def yolo_requested(session_meta: Mapping[str, Any] | None) -> bool:
     return value is True or value == "true" or value == 1
 
 
+def gateway_overrides(path: Path | None = None, env: Mapping[str, str] | None = None) -> list[str]:
+    """Copy only the three supported, non-authentication TOML values."""
+    path = path or default_codex_home(env) / "opencodex.config.toml"
+    if not path.is_absolute():
+        raise ValueError("codex_gateway_path must be absolute")
+    try:
+        with path.open("rb") as stream:
+            source = tomllib.load(stream)
+    except (OSError, ValueError):
+        raise ValueError("cannot read Codex gateway settings") from None
+    result = []
+    for key in ("openai_base_url", "model_catalog_json", "service_tier"):
+        if key not in source:
+            continue
+        value = source[key]
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+            raise ValueError(f"invalid gateway field: {key}")
+        if key == "openai_base_url":
+            try:
+                url = urlsplit(value)
+                _ = url.port
+                valid = (
+                    url.scheme in {"http", "https"}
+                    and url.hostname
+                    and url.username is None
+                    and not (url.query or url.fragment)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError("invalid gateway URL")
+        if key == "model_catalog_json":
+            value = str((path.parent / value).resolve())
+        if key == "service_tier" and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value):
+            raise ValueError("invalid gateway service tier")
+        result.append(f"{key}={json.dumps(value, ensure_ascii=False)}")
+    return result
+
+
 def build_codex_exec_argv(
     command: list[str],
     *,
@@ -222,6 +274,8 @@ def build_codex_exec_argv(
     resume_id: str | None = None,
     yolo: bool = False,
     config_overrides: Sequence[str] = (),
+    readonly: bool = False,
+    no_subagents: bool = False,
 ) -> list[str]:
     cmd = [
         *command,
@@ -231,7 +285,25 @@ def build_codex_exec_argv(
         "-c",
         AUTH_STORE_OVERRIDE,
     ]
-    if yolo:
+    if no_subagents:
+        cmd.append("--no-subagents")
+    if readonly:
+        if any(
+            arg.split("=", 1)[0]
+            in {
+                "--yolo",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--approve-for-me",
+                "-c",
+                "--config",
+                "--sandbox",
+                "-s",
+            }
+            for arg in command[1:]
+        ):
+            raise ValueError("readonly does not allow permission overrides in the launcher")
+        cmd += ["--sandbox", "read-only"]
+    elif yolo:
         cmd.append("--yolo")
     else:
         cmd.append("--approve-for-me")
@@ -243,6 +315,24 @@ def build_codex_exec_argv(
         cwd,
     ]
     for item in config_overrides:
+        if readonly:
+            # Do not let arbitrary TOML (including quoted/dotted keys) select
+            # another permissions profile, review policy or sandbox on resume.
+            try:
+                parsed = tomllib.loads(item)
+            except ValueError:
+                raise ValueError("invalid Codex override in readonly mode") from None
+            if len(parsed) != 1 or not set(parsed) <= {
+                "openai_base_url",
+                "model_catalog_json",
+                "service_tier",
+                "model_provider",
+                "model_providers",
+                "model_reasoning_effort",
+                "model_reasoning_summary",
+                "model_verbosity",
+            }:
+                raise ValueError("unsupported config override in readonly mode")
         # Earlier than the task's -m / effort -c so per-dispatch values win.
         cmd += ["-c", item]
     if model:
@@ -250,7 +340,13 @@ def build_codex_exec_argv(
     mapped = codex_effort(effort)
     if mapped:
         cmd += ["-c", f'model_reasoning_effort="{mapped}"']
+    if readonly:
+        # resume inherits the parent exec options. Reassert the same policy
+        # after all -c arguments so it also wins over the session defaults.
+        cmd += ["-c", 'sandbox_mode="read-only"']
     if resume_id:
+        if resume_id.startswith("-"):
+            raise ValueError("invalid Codex resume ID")
         cmd += ["resume", resume_id]
     cmd.append("-")
     return cmd

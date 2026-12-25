@@ -255,6 +255,10 @@ revivable = true
 idle_unload_sec = 0
 
 [agents.codex]
+# Optional gateway-only passthrough from CODEX_HOME/opencodex.config.toml.
+# Only openai_base_url, model_catalog_json and service_tier are forwarded.
+# codex_gateway_passthrough = true
+# codex_gateway_path = "/absolute/path/to/opencodex.config.toml"
 protocol = "codex"
 # PATH `codex` is last. Bridge prefers Desktop's CODEX_CLI_PATH / Local\\OpenAI\\Codex\\bin.
 command = ["codex"]

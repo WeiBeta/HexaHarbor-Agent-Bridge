@@ -568,8 +568,12 @@ async def test_agy_reports_worker_diagnostics_without_equating_them_to_turn_fail
     assert result.agy_shell_sandbox.state == "requested"
     assert result.agy_shell_sandbox.actual == ("reported_unavailable" if scenario == "downgrade" else "unknown")
     assert result.agy_shell_sandbox.notices == notices
-    assert len(result.warnings) == len(expected)
-    assert all(fragment in warning for fragment, warning in zip(expected, result.warnings, strict=True))
+    assert len(result.warnings) == len(expected) + int(scenario == "tool_failure")
+    assert all(
+        fragment in warning for fragment, warning in zip(expected, result.warnings[: len(expected)], strict=True)
+    )
+    if scenario == "tool_failure":
+        assert "run_command: [redacted]" in result.warnings[-1]
     assert diagnostic_marker not in str(result.warnings)
     assert diagnostic_marker not in transcript_path(session.session_id, tmp_path).read_text(encoding="utf-8")
 

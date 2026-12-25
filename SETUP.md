@@ -594,7 +594,7 @@ The coordinator can pin a worker model and thinking intensity on `dispatch_task`
 dispatch_task(agent="antigravity", model="gemini-3.7-flash", effort="low", ...)
 ```
 
-`agy models` lists slugs such as `gemini-3.7-flash-low`. Either pass that full slug, or pass the family plus `effort=off|low|medium|high|xhigh|max` (`off` maps to `low`; `xhigh` is independent of `max` and supported only on `antigravity`). New agy sessions reuse the existing Antigravity project whose folder is the cwd via `--project <id>` (creating one with `--new-project` only if none exists), plus `--add-dir <cwd>`, so work stays in the requested repo, not `~\.gemini\antigravity-cli\scratch`. Grok accepts a `grok models` slug plus `effort=off|low|medium|high|max` (`off` maps to Grok `none`, `max` to Grok `xhigh`). Grok `/new` still starts on the campaign default (currently grok-4.6 xhigh); Bridge calls `session/setModel` after the session exists. Accept Grok model selection from `get_result.observed_model` (Grok `turn_started.model_id`), not from the worker quoting `You are Grok 4.6`. Kimi accepts one of the slugs its own session advertises (`kimi-code/k3`, `kimi-code/k3-256k`, `kimi-code/kimi-for-coding`, ...) plus `effort=off|low|medium|high|max`. OpenCode accepts a `provider/model` slug the session advertises plus the same five effort tokens mapped onto that model's variants. DSH accepts `model="deepseek-official/deepseek-v4-flash"` and `effort=low|high|max`. Changing DSH model/effort on an existing session respawns the process. Claude Code accepts a slug the session advertises (`sonnet`, `opus`, `haiku`, or a full id) plus `effort=off|low|medium|high|max` mapped onto that model's levels (`off` → `default`, `max` → `xhigh` unless the session lists `max`). Codex CLI accepts a Codex slug plus `effort=off|low|medium|high|max` (`off` → `none`). Bridge runs `codex exec --json` with the prompt on stdin and `--approve-for-me` by default. Devin CLI accepts a model id the session advertises (`swe-1-7-medium`, `claude-opus-5-high`, …); the level is part of the id and `effort` is ignored with a warning.
+`agy models` lists slugs such as `gemini-3.7-flash-low`. Either pass that full slug, or pass the family plus `effort=off|low|medium|high|xhigh|max` (`off` maps to `low`; `xhigh` is independent of `max` and supported on `antigravity` and `codex`). New agy sessions reuse the existing Antigravity project whose folder is the cwd via `--project <id>` (creating one with `--new-project` only if none exists), plus `--add-dir <cwd>`, so work stays in the requested repo, not `~\.gemini\antigravity-cli\scratch`. Grok accepts a `grok models` slug plus `effort=off|low|medium|high|max` (`off` maps to Grok `none`, `max` to Grok `xhigh`). Grok `/new` still starts on the campaign default (currently grok-4.6 xhigh); Bridge calls `session/setModel` after the session exists. Accept Grok model selection from `get_result.observed_model` (Grok `turn_started.model_id`), not from the worker quoting `You are Grok 4.6`. Kimi accepts one of the slugs its own session advertises (`kimi-code/k3`, `kimi-code/k3-256k`, `kimi-code/kimi-for-coding`, ...) plus `effort=off|low|medium|high|max`. OpenCode accepts a `provider/model` slug the session advertises plus the same five effort tokens mapped onto that model's variants. DSH accepts `model="deepseek-official/deepseek-v4-flash"` and `effort=low|high|max`. Changing DSH model/effort on an existing session respawns the process. Claude Code accepts a slug the session advertises (`sonnet`, `opus`, `haiku`, or a full id) plus `effort=off|low|medium|high|max` mapped onto that model's levels (`off` → `default`, `max` → `xhigh` unless the session lists `max`). Codex CLI accepts a Codex slug plus `effort=off|low|medium|high|max` (`off` → `none`). Bridge runs `codex exec --json` with the prompt on stdin and `--approve-for-me` by default. Devin CLI accepts a model id the session advertises (`swe-1-7-medium`, `claude-opus-5-high`, …); the level is part of the id and `effort` is ignored with a warning.
 
 ## Worker: Kimi Code
 
@@ -630,6 +630,20 @@ OpenCode has **no product login**. You connect providers by storing API keys (or
 If OpenCode's configured default model is disabled, the first prompt fails with `Model is disabled`. Pass a slug from `opencode models` for a provider that still has a working key.
 
 ## Worker: Codex CLI
+
+Use `effort="xhigh"` to pass `model_reasoning_effort="xhigh"` to the selected model.
+On each new or resumed turn, `readonly=true` forces `--sandbox read-only`, suppresses
+`--yolo`, rejects conflicting overrides and skips both workspace scans. The CLI
+must advertise sandbox support. Unsupported worker protocols reject this request.
+The worker keeps `--ignore-user-config`. When the resolved executable advertises
+`--no-subagents`, Bridge adds it automatically. Otherwise the log records a warning.
+
+To opt into a local Codex gateway, set `codex_gateway_passthrough = true` under
+`[agents.codex]`. Bridge reads only `openai_base_url`, `model_catalog_json` and
+`service_tier` from `$CODEX_HOME/opencodex.config.toml` (or the absolute file in
+`codex_gateway_path`). The catalog path resolves relative to the file. Keep
+authentication in the CLI's credential store. Bridge rejects gateway URLs with
+embedded credentials or query strings.
 
 Bridge drives Desktop-bundled or PATH `codex` through `codex exec --json`. It does not open ChatGPT.exe. Discovery order: `CODEX_CLI_PATH` (env or `$CODEX_HOME/config.toml` / `~/.codex/config.toml`), then `%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<hash>\\codex.exe` (newest mtime among binaries that pass `exec --help` capability checks), then PATH `codex`.
 

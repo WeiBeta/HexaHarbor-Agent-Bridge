@@ -122,7 +122,7 @@ def test_fake_agent_opt_in(tmp_path, monkeypatch):
 
 
 def test_stall_timeout_default_and_overlay(tmp_path):
-    assert AgentConfig(name="x", protocol="fake", command=["x"]).stall_timeout_sec == 1800
+    assert AgentConfig(name="x", protocol="fake", command=["x"]).stall_timeout_sec == 600
     (tmp_path / "agents.toml").write_text(
         "[agents.grok]\nstall_timeout_sec = 60\n",
         encoding="utf-8",

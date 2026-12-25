@@ -44,7 +44,8 @@ def test_setup_grok_uses_official_toml_and_permission_rules():
     assert "cancel_task" in setup
     assert "end_session" in setup
     assert "nested/" in setup
-    assert "read-only" not in setup
+    assert "`--sandbox read-only`" in setup
+    assert "read-only" not in setup.replace("`--sandbox read-only`", "")
 
 
 def test_setup_claude_uses_mcp_json_and_settings_allow():

@@ -15,7 +15,9 @@ from agent_bridge.codex_exec import (
     apply_codex_event,
     build_codex_exec_argv,
     codex_effort,
+    exec_supports,
     finalize_codex_turn,
+    gateway_overrides,
     resolve_codex_command,
     yolo_requested,
 )
@@ -30,6 +32,7 @@ from agent_bridge.processes import (
     record_pid,
 )
 from agent_bridge.transcript import append_event
+from agent_bridge.turn_guard import ToolLoopAborted, ToolWatch
 from agent_bridge.worker_env import build_worker_env
 
 log = logging.getLogger(__name__)
@@ -55,14 +58,25 @@ class CodexAdapter(Adapter):
         return resolve_codex_command(self.agent.command, self.agent.fallback_commands, env=env)
 
     def _build_cmd(self, session: Session, task: Task, env: dict[str, str] | None = None) -> list[str]:
+        command = self._base_cmd(env)
+        supports_flag = exec_supports(command, "--no-subagents")
+        if not supports_flag:
+            log.warning("Codex exec lacks --no-subagents; subagent disablement not confirmed")
+        if task.readonly and not exec_supports(command, "--sandbox"):
+            raise ValueError("Codex exec does not advertise --sandbox; readonly turn refused")
+        overrides = list(self.agent.config_overrides)
+        if self.agent.codex_gateway_passthrough:
+            overrides.extend(gateway_overrides(self.agent.codex_gateway_path, env))
         return build_codex_exec_argv(
-            self._base_cmd(env),
+            command,
+            readonly=task.readonly,
+            no_subagents=supports_flag,
             cwd=task.cwd or session.cwd,
             model=task.model or session.model,
             effort=task.effort or session.effort,
             resume_id=session.native_session_id,
             yolo=yolo_requested(self.agent.session_meta),
-            config_overrides=self.agent.config_overrides,
+            config_overrides=overrides,
         )
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process, session_id: str) -> str:
@@ -137,6 +151,8 @@ class CodexAdapter(Adapter):
                 process_image_name(proc.pid),
             )
         stderr_task = asyncio.create_task(self._drain_stderr(proc, session.session_id))
+        task.last_active_step = "stream"
+        watch = ToolWatch(task)
         state = CodexTurnState()
         if session.native_session_id:
             state.thread_id = session.native_session_id
@@ -167,6 +183,11 @@ class CodexAdapter(Adapter):
                 if not isinstance(obj, dict):
                     append_event(session.session_id, "raw", {"value": obj}, self.home)
                     continue
+                if obj.get("type") in {"turn.started", "thread.started"} and task.last_active_step == "stream":
+                    task.last_active_step = "turn_started"
+                    if task._progress is not None:
+                        task._progress()
+                watch.codex(obj)
                 apply_codex_event(state, obj)
                 event = str(obj.get("type") or "")
                 event_type = "raw"
@@ -216,7 +237,16 @@ class CodexAdapter(Adapter):
                 return TurnResult(
                     text=state.text,
                     files_changed=sorted(state.files),
-                    stop_reason="error",
+                    stop_reason=(
+                        "error"
+                        if state.turn_failed
+                        or (
+                            task.last_active_step == "stream"
+                            and not state.text
+                            and (state.errors or (proc.returncode and proc.returncode > 0 and stderr_tail.strip()))
+                        )
+                        else "needs_verification"
+                    ),
                     error=error,
                     usage=state.usage,
                     native_session_id=state.thread_id,
@@ -236,6 +266,9 @@ class CodexAdapter(Adapter):
                 observed_model=observed_model,
                 observed_effort=observed_effort,
             )
+        except ToolLoopAborted:
+            await interrupt_then_reap(proc)
+            raise
         except asyncio.CancelledError:
             await interrupt_then_reap(proc)
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)

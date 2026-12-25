@@ -56,9 +56,12 @@ INSTRUCTIONS = (
     "get_result for parallel fan-out; a wait_task timeout is not failure, "
     "call it again). Pass the same session_id to continue a worker "
     "conversation, and verify workspace changes via files_changed and git diff.\n"
+    "For an inbox, attach routing metadata and wait_next_event. Deliver task_done "
+    "before ack_task. Acknowledge each completion once. Use list_active_tasks on handover. "
+    "On needs_verification, check side effects before considering any retry.\n"
     "If dispatch_enabled is false (runtime_context is worker), this Bridge "
     "was inherited inside a worker process — do not call dispatch_ticket, "
-    "dispatch_task, set_preferences, cancel_task, or end_session."
+    "dispatch_task, set_preferences, cancel_task, ack_task, or end_session."
 )
 
 mcp = MCPServer[Registry]("agent-bridge", instructions=INSTRUCTIONS, lifespan=lifespan)
@@ -76,12 +79,14 @@ def _error(exc: Exception) -> dict[str, Any]:
     result: dict[str, Any] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "error_type": type(exc).__name__}
     if isinstance(exc, AgyShellConfigError):
         result["failure"] = exc.failure.model_dump(mode="json")
+        if result["failure"].get("retry_after_sec") is None:
+            result["failure"].pop("retry_after_sec", None)
     return result
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_agents(ctx: Context, include_models: bool = False) -> dict[str, Any]:
-    """List configured workers, the reconstructed host/proxy environment, and the coordinator policy (mode, instructions, runtime_context, dispatch_enabled, and the managed work root and expected volume identity when configured). Call this first. Set include_models=true to query the installed AGY CLI for exact model IDs and dispatch instructions in model_catalog (no model turn). Each agents[] row also carries quota: status ok | exhausted | unknown, windows[] with remaining_percent / resets_at / resets_in_sec, optional balance when reported by the provider, cached / stale flags, and detail. unknown means the quota could not be read (unsupported CLI, API-key login, timeout) — not that it is empty. Custom API/auth endpoints are unsupported; cached readings expire at window reset. Quota never affects available; treat it as information, routing still follows coordinator.instructions. Claude status covers shared 5h/weekly limits only: before dispatch, check the requested model's weekly:opus or weekly:sonnet remaining_percent even if status is ok. Zero means that model is exhausted; report its reset time or use an alternative allowed by coordinator.instructions. Missing or null readings mean unknown; model-specific windows alone cannot establish shared status. If dispatch_enabled is false, this is a nested worker-inherited instance — do not dispatch or set_preferences."""
+    """Call first for workers, env, coordinator rules and optional CLI model IDs. Advisory quota: ok | exhausted | unknown never affects available. Check shared and model-specific remaining_percent and resets_at. Unknown means no evidence."""
     try:
         registry = _registry(ctx)
         agents = await registry.list_agents(include_models=include_models)
@@ -101,7 +106,7 @@ async def set_preferences(
     mode: str | None = None,
     instructions: str | None = None,
 ) -> dict[str, Any]:
-    """Persist the coordinator policy when the user states a lasting preference (e.g. "from now on, research goes to antigravity"). mode is manual/auto/eager; instructions is free routing-preference text that REPLACES the stored text — read coordinator.instructions from list_agents first and write the merged result. Applies to this instance immediately and to others at their next start. Do not call for one-off, this-task-only wishes. Rejected when coordinator.dispatch_enabled is false (nested worker-inherited Bridge)."""
+    """Only for lasting user preferences. Merge existing instructions before replacing them. Modes: manual/auto/eager. Requires coordinator dispatch permission."""
     try:
         result = _registry(ctx).set_preferences(mode=mode, instructions=instructions)
         return {"ok": True, **result}
@@ -121,8 +126,10 @@ async def dispatch_task(
     title: str | None = None,
     user_requested: bool = False,
     request_id: str | None = None,
+    metadata: dict[str, str] | None = None,
+    readonly: bool = False,
 ) -> dict[str, Any]:
-    """Start a worker turn. cwd is the explicitly assigned existing task workspace (absolute). model/effort are optional coordinator choices (off|low|medium|high|max; xhigh is agy-only; agy: --model/--effort/--mode/--project (existing project for cwd, else --new-project); grok: session/setModel after /new; kimi/cursor/opencode/claude/devin/zcode/minimax: session/set_config_option after new/resume, devin has no effort; dsh: legacy demo spawn env + respawn on change, native --profile acp session/set_config_option; codex: exec -m / -c model_reasoning_effort, off->none). Pass session_id to continue. Set user_requested=true only when the user explicitly asked for a worker (required in manual mode). Rejected when coordinator.dispatch_enabled is false, even with user_requested=true. For optional retry deduplication, supply a UUID request_id on the first call and replay the same ID and original arguments on retries; keep session_id omitted if it was originally omitted. Adding an ID only on retry cannot deduplicate the first call. Identical retries reuse the task while retained (persists across single-instance restarts, not shared with concurrent instances); different arguments are rejected. Normal dispatch validation still applies. Returns immediately."""
+    """Start an assigned turn in existing absolute cwd. Set user_requested only for explicit requests (required in manual mode). Continue via session_id. Use the same UUID request_id and original arguments on all retries. metadata: up to 16 string pairs, 512 chars each. xhigh: agy/codex. readonly: Codex only."""
     try:
         result = await _registry(ctx).dispatch_task(
             agent=agent,
@@ -134,6 +141,8 @@ async def dispatch_task(
             title=title,
             user_requested=user_requested,
             request_id=request_id,
+            metadata=metadata,
+            readonly=readonly,
         )
         return {"ok": True, **result}
     except Exception as exc:
@@ -155,8 +164,10 @@ async def dispatch_ticket(
     max_chars: int = RESULT_PAGE_MAX_CHARS,
     user_requested: bool = False,
     request_id: str | None = None,
+    metadata: dict[str, str] | None = None,
+    readonly: bool = False,
 ) -> dict[str, Any]:
-    """Dispatch a self-contained work ticket to a local worker (default antigravity; also supports codex, cursor, etc.), wait up to timeout_sec, and return the structured receipt directly (also saved under receipts/<task_id>.json). Give the explicitly assigned existing task workspace as absolute cwd. Pass session_id to continue/rework in the same worker conversation. Pass a UUID request_id for idempotent retries. If the ticket exceeds timeout_sec, status='running' and task_id are returned so you can continue with wait_task and get_result. Rejected when coordinator.dispatch_enabled is false."""
+    """Dispatch and wait for a structured receipt. Same workspace, metadata and retry rules as dispatch_task. On timeout continue with wait_task."""
     try:
         result = await _registry(ctx).dispatch_ticket(
             agent=agent,
@@ -171,6 +182,8 @@ async def dispatch_ticket(
             max_chars=max_chars,
             user_requested=user_requested,
             request_id=request_id,
+            metadata=metadata,
+            readonly=readonly,
         )
         return {"ok": True, **result}
     except Exception as exc:
@@ -189,7 +202,7 @@ async def wait_task(ctx: Context, task_id: str, timeout_sec: float = DEFAULT_WAI
 
 @mcp.tool(annotations=READ_ONLY)
 async def check_task(ctx: Context, task_id: str) -> dict[str, Any]:
-    """Non-blocking status, elapsed time, and recent activity for a task. files_changed_state is pending until the final workspace diff, collected when the list/count are authoritative, or unavailable if collection could not run. files_changed is capped at 200 paths; files_changed_total carries the real count. silent_for_sec is the time since the worker's last output; Bridge fails the task with stop_reason "stalled" once it passes stall_timeout_sec."""
+    """Read task status, silence and activity. Check files_changed_state before trusting changed paths."""
     try:
         return {"ok": True, **await _registry(ctx).check_task(task_id)}
     except Exception as exc:
@@ -203,7 +216,7 @@ async def get_result(
     cursor: int = 0,
     max_chars: int = RESULT_PAGE_MAX_CHARS,
 ) -> dict[str, Any]:
-    """Return a page of the complete worker result plus changed files, usage, and requested/observed model. Continue with next_cursor while has_more is true. max_chars is capped at 60000. files_changed_state says whether the list/count were collected; files_changed is capped at 200 paths and files_changed_total carries the real count. For Grok, observed_model is the live sampler; the worker saying it is Grok 4.6 is not. ACP failures may include failure (operation, kind, exit_code, prompt_may_have_been_sent, stderr_summary); error stays a string. Missing evidence or prompt_may_have_been_sent=true must not trigger blind replay; false is not proof of safe retry."""
+    """Read result and changed paths. Continue with next_cursor while has_more. Missing evidence never justifies blind replay."""
     try:
         return {
             "ok": True,
@@ -260,6 +273,33 @@ async def end_session(ctx: Context, session_id: str) -> dict[str, Any]:
     """Shut down a worker session process and mark it dead. Rejected when coordinator.dispatch_enabled is false."""
     try:
         return {"ok": True, **await _registry(ctx).end_session(session_id)}
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def wait_next_event(ctx: Context, timeout_sec: float = 45.0, filter_agent: str | None = None) -> dict[str, Any]:
+    """Wait 1-180s for the oldest unacked completion. Ack only after handling it."""
+    try:
+        return {"ok": True, **await _registry(ctx).wait_next_event(timeout_sec, filter_agent)}
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool()
+async def ack_task(ctx: Context, task_id: str, end_session: bool = False) -> dict[str, Any]:
+    """Acknowledge a finished task once and optionally close its idle local session."""
+    try:
+        return await _registry(ctx).ack_task(task_id, end_session)
+    except Exception as exc:
+        return _error(exc)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_active_tasks(ctx: Context, include_unacked: bool = True) -> dict[str, Any]:
+    """List in-flight and optionally unacked tasks in this home."""
+    try:
+        return {"ok": True, **await _registry(ctx).list_active_tasks(include_unacked)}
     except Exception as exc:
         return _error(exc)
 

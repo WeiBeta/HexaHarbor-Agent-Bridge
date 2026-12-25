@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -22,6 +23,7 @@ def bridge_home(tmp_path, monkeypatch):
 
 def _layout_browser_binary() -> str | None:
     candidates = (
+        os.getenv("BRIDGE_TEST_CHROMIUM"),
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",

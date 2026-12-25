@@ -22,7 +22,7 @@ function Get-Volume {
     if ($Partition -or $FilePath) {
         return [pscustomobject]@{
             DriveLetter = $script:current.letter
-            FileSystem = 'NTFS'
+            FileSystem = $script:current.filesystem
             HealthStatus = 'Healthy'
             UniqueId = "\\?\Volume{$($settings.workspace_volume_id)}\"
         }
@@ -93,6 +93,9 @@ function Add-PartitionAccessPath {
 }
 
 $cases = @(
+    @{name='ReFS workspace'; filesystem='ReFS'; phase='verified'; mounts=1; letters=1},
+    @{name='FAT32 rejected'; filesystem='FAT32'; phase='partition_identity'; mounts=1; letters=0},
+    @{name='exFAT rejected'; filesystem='exFAT'; phase='partition_identity'; mounts=1; letters=0},
     @{name='first mount'; phase='verified'; mounts=1; letters=1},
     @{name='already attached and assigned'; attached=$true; letter='X'; phase='verified'; mounts=0; letters=0},
     @{name='already attached without letter'; attached=$true; phase='verified'; mounts=0; letters=1},
@@ -109,6 +112,7 @@ foreach ($case in $cases) {
         missing = [bool]$case['missing']; indirect = [bool]$case['indirect']
         mounts = 0; letters = 0
     }
+    $script:current.filesystem = if ($case['filesystem']) { $case['filesystem'] } else { 'NTFS' }
     if ($case['disk']) { $script:current.disk = $case['disk'] }
     if ($case['volume']) { $script:current.volume = $case['volume'] }
     $result = Invoke-WorkspaceAttachment $settings

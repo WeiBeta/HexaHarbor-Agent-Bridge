@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -15,7 +16,18 @@ def setup_logging(home: Path | None = None) -> None:
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     stderr = logging.StreamHandler(sys.stderr)
     stderr.setFormatter(formatter)
-    file_handler = RotatingFileHandler(log_path(home), maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+    path = log_path(home)
+    cutoff = time.time() - 14 * 86400
+    try:
+        for old in path.parent.glob("bridge-*.log"):
+            try:
+                if old != path and old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+    file_handler = RotatingFileHandler(path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
     file_handler.setFormatter(formatter)
     root.setLevel(logging.INFO)
     root.addHandler(stderr)

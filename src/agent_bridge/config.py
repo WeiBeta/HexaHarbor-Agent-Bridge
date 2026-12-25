@@ -256,7 +256,7 @@ class AgentConfig(BaseModel):
     session_meta: dict[str, Any] = Field(default_factory=dict)
     revivable: bool = False
     idle_unload_sec: int = 0
-    stall_timeout_sec: int = Field(default=1800, ge=0)
+    stall_timeout_sec: int = Field(default=600, ge=0)
     # Hard cap on one turn's wall-clock length (0 = disabled). Catches a
     # worker that stays chatty forever without ever going silent —
     # stall_timeout_sec alone cannot see that case (H-16).
@@ -268,8 +268,10 @@ class AgentConfig(BaseModel):
     # "deny" cancels every request.
     permission_policy: str = "allow_once"
     # Codex only: each item is passed as `codex exec -c <item>` (raw TOML
-    # key=value). No key validation, no filtering, user config.toml is
-    # never read.
+    # key=value). With readonly, reject anything outside approved model
+    # settings. The gateway guard never imports CLI user config.toml.
+    codex_gateway_passthrough: StrictBool = False
+    codex_gateway_path: Path | None = None
     config_overrides: list[str] = Field(default_factory=list)
     # Antigravity CLI only: execution mode (--mode accept-edits|auto|plan),
     # optional terminal sandbox (--sandbox), explicit opt-in for
