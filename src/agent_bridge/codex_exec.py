@@ -424,6 +424,8 @@ def finalize_codex_turn(
     cancelled: bool = False,
     returncode: int | None = 0,
     stderr: str | None = None,
+    loop_error: str | None = None,
+    stderr_clipped: bool = False,
 ) -> tuple[str, str | None, list[str]]:
     """Map Codex JSONL plus process status onto Bridge stop_reason.
 
@@ -434,8 +436,19 @@ def finalize_codex_turn(
     if cancelled:
         return "cancelled", None, []
     warnings: list[str] = []
-    if returncode not in (0, None):
+    # The inbox shows the last three warnings. Keep retry history in the
+    # full receipt, ahead of the command summary, clipping and partial body.
+    if returncode not in (0, None) and not loop_error:
         warnings.append(f"codex exited with code {returncode}")
+    if state.turn_completed and not state.turn_failed:
+        warnings.extend(redact_diagnostic(err) for err in state.errors)
+    if state.pending_commands:
+        warnings.append("Codex command execution did not close")
+    if state.turn_completed and state.turn_failed:
+        warnings.append("Conflicting Codex turn outcomes")
+    warnings.extend(sorted(state.issues))
+    if stderr_clipped and not state.output_clipped:
+        warnings.append("Codex stderr was clipped or interrupted")
     if state.finished_commands or state.pending_commands:
         warnings.append(
             f"Codex commands: total={len(state.finished_commands) + len(state.pending_commands)}, "
@@ -443,16 +456,15 @@ def finalize_codex_turn(
             f"last_exit={state.last_exit if state.last_exit is not None else 'unknown'}"
         )
     if state.output_clipped:
-        warnings.append("Codex reported truncated command output; check the deliverable independently")
-    if state.pending_commands:
-        warnings.append("Codex command execution did not close")
-    if state.turn_completed and state.turn_failed:
-        warnings.append("Conflicting Codex turn outcomes")
-    warnings.extend(sorted(state.issues))
+        clipped = "Codex reported truncated command output; check the deliverable independently"
+        if stderr_clipped:
+            clipped += ". Codex stderr was clipped or interrupted"
+        warnings.append(clipped)
+    if loop_error:
+        return "tool_loop_aborted", loop_error, warnings
     if state.turn_failed:
         return "error", redact_diagnostic(state.error or "codex turn failed"), warnings
     if state.turn_completed:
-        warnings.extend(redact_diagnostic(err) for err in state.errors)
         if state.issues or state.pending_commands or returncode != 0:
             return "needs_verification", "Codex completion is inconsistent; verify the result before retrying", warnings
         # File-only handoffs and tool-only turns can legitimately have no prose.

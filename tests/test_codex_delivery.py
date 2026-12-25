@@ -26,7 +26,7 @@ def done(key="a", code=0, **fields):
         "command_execution",
         key,
         exit_code=code,
-        command="demo tool-private",
+        command=fields.pop("command", "demo tool-private"),
         **{"aggregated_output": "tool-private", **fields},
     )
 
@@ -132,6 +132,7 @@ async def delivered(bridge_home, tmp_path, monkeypatch, frames, outer=0, limit=N
         assert receipt["warnings"] == full["warnings"]
         assert receipt["result_preview"] == event["result_preview"] == full["result_text"][-512:]
         assert event["warnings"] == full["warnings"][-3:]
+        assert receipt["result_chars"] == len(full["result_text"])
         for row in (event, receipt):
             assert (row["status"], row["stop_reason"], row["error"]) == (
                 full["status"],
@@ -274,6 +275,69 @@ async def test_loss_with_turn_completed_is_still_delivered_as_incomplete(bridge_
     }
     result = await delivered(bridge_home, tmp_path, monkeypatch, [message("first"), lost[mode], message("second"), OK])
     assert result["status"] == "failed" and result["stop_reason"] == VERIFY and result["result_text"] == PARTIAL
+
+
+@pytest.mark.parametrize(
+    "failed, count, trips", [(True, 7, False), (True, 8, True), (False, 11, False), (False, 12, True)]
+)
+async def test_tool_guard_delivers_through_the_triggering_command(
+    bridge_home, tmp_path, monkeypatch, failed, count, trips
+):
+    frames = [*ANSWER]
+    for n in range(count):
+        cmd = f"tool-private {n}" if failed else "tool-private identical"
+        frames += [start(str(n)), done(str(n), int(failed), command=cmd, output_truncated=n == count - 1)]
+    result = await delivered(bridge_home, tmp_path, monkeypatch, frames, outer=7)
+    assert result["status"] == "failed" and result["result_text"] == PARTIAL
+    assert result["stop_reason"] == ("tool_loop_aborted" if trips else VERIFY)
+    warnings = result["warnings"]
+    assert warnings[-3:] == [
+        f"Codex commands: total={count}, failed={count if failed else 0}, pending=0, last_exit={int(failed)}",
+        "Codex reported truncated command output; check the deliverable independently",
+        "Partial Codex response: verify the work before retrying",
+    ]
+    if trips:
+        assert result["error"] == ("8 consecutive tool errors" if failed else "12 identical tool calls")
+        outcome = "failed" if failed else "completed"
+        steps = [w for w in warnings if w.startswith("step ")]
+        assert steps == [f"step {i} command_execution: {outcome}" for i in range(count - 2, count + 1)]
+
+
+def test_cancellation_wins_over_guard_during_reaping():
+    state = CodexTurnState()
+    apply_codex_event(state, done(code=1))
+    reason, error, _ = finalize_codex_turn(state, cancelled=True, loop_error="8 consecutive tool errors")
+    assert (reason, error) == ("cancelled", None)
+
+
+async def test_guard_does_not_invent_an_empty_partial(bridge_home, tmp_path, monkeypatch):
+    result = await delivered(bridge_home, tmp_path, monkeypatch, [done(str(i), 1) for i in range(8)])
+    assert result["stop_reason"] == "tool_loop_aborted" and result["result_text"] == ""
+    assert not any("Partial Codex" in w for w in result["warnings"])
+    assert "total=8, failed=8" in result["warnings"][-1]
+
+
+@pytest.mark.parametrize("case", ["mixed_clip", "repaired", "denial"])
+async def test_retry_keeps_command_evidence_in_three_warning_inbox(bridge_home, tmp_path, monkeypatch, case):
+    retry = [f"temporary retry {i}" for i in range(3)]
+    denied = case == "denial"
+    clipped = case == "mixed_clip"
+    frames = [*ANSWER, start("a"), done(code=-1 if denied else 1, output_truncated=clipped)]
+    frames.extend({"type": "error", "message": note} for note in retry)
+    if case == "repaired":
+        frames.append(done("b"))
+    result = await delivered(bridge_home, tmp_path, monkeypatch, [*frames, OK])
+    assert result["stop_reason"] == (VERIFY if denied else "end_turn")
+    assert result["result_text"] == (PARTIAL if denied else OK_BODY)
+    warnings = result["warnings"]
+    assert [line for line in warnings if line in retry] == retry
+    last = {"mixed_clip": 1, "repaired": 0, "denial": -1}[case]
+    summary = f"Codex commands: total={2 if case == 'repaired' else 1}, failed=1, pending=0, last_exit={last}"
+    assert summary in warnings[-3:] and warnings.count(summary) == 1
+    assert ("truncated command output" in str(warnings[-3:])) == clipped
+    assert ("Partial Codex response" in str(warnings[-3:])) == denied
+    if denied:
+        assert "command launch or execution not confirmed" in warnings[-3:]
 
 
 async def test_readonly_rejected_runtime_is_not_reinvoked(bridge_home, tmp_path, monkeypatch):

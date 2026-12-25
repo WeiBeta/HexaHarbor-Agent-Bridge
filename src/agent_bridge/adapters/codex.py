@@ -146,6 +146,7 @@ class CodexAdapter(Adapter):
         stderr_task = asyncio.create_task(self._drain_stderr(proc, session.session_id))
         task.last_active_step = "stream"
         watch = ToolWatch(task)
+        loop_error: str | None = None
         state = CodexTurnState()
         if session.native_session_id:
             state.thread_id = session.native_session_id
@@ -192,8 +193,15 @@ class CodexAdapter(Adapter):
                     task.last_active_step = "turn_started"
                     if task._progress is not None:
                         task._progress()
-                watch.codex(obj)
+                # Account for the triggering completion exactly once before
+                # the watchdog can interrupt delivery of this turn.
                 apply_codex_event(state, obj)
+                try:
+                    watch.codex(obj)
+                except ToolLoopAborted as exc:
+                    loop_error = str(exc)
+                    await interrupt_then_reap(proc)
+                    break
                 event = str(obj.get("type") or "")
                 event_type = "raw"
                 if event == "item.completed":
@@ -224,15 +232,19 @@ class CodexAdapter(Adapter):
                 cancelled=session.session_id in self._cancelled,
                 returncode=proc.returncode,
                 stderr=stderr_tail,
+                loop_error=loop_error,
+                stderr_clipped=stderr_clipped,
             )
-            if stderr_clipped:
-                warnings.append("Codex stderr was clipped or interrupted")
+            if loop_error:
+                # Registry replaces task.warnings when it saves a TurnResult.
+                # Keep the guard's sanitized last three steps in the full receipt.
+                warnings = [*task.warnings, *warnings]
             if stop_reason == "end_turn":
                 session.native_session_id = state.thread_id
             elif state.agent_messages:
                 warnings.append("Partial Codex response: verify the work before retrying")
 
-            if stop_reason not in {"cancelled", "end_turn"}:
+            if stop_reason in {"error", "needs_verification"}:
                 # A rejected launch before any work is a known failure. After
                 # admission, a missing terminal frame can hide side effects.
                 rejected = (
@@ -257,9 +269,6 @@ class CodexAdapter(Adapter):
                 observed_model=observed_model,
                 observed_effort=observed_effort,
             )
-        except ToolLoopAborted:
-            await interrupt_then_reap(proc)
-            raise
         except asyncio.CancelledError:
             await interrupt_then_reap(proc)
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)
