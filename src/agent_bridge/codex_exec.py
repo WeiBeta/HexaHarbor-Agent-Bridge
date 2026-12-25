@@ -343,7 +343,9 @@ def build_codex_exec_argv(
     if readonly:
         # resume inherits the parent exec options. Reassert the same policy
         # after all -c arguments so it also wins over the session defaults.
-        cmd += ["-c", 'sandbox_mode="read-only"']
+        cmd += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+        if os.name == "nt":
+            cmd += ["-c", 'windows.sandbox="elevated"']
     if resume_id:
         if resume_id.startswith("-"):
             raise ValueError("invalid Codex resume ID")

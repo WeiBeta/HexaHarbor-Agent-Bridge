@@ -203,6 +203,67 @@ def test_gateway_is_opt_in_and_readonly_is_not_yolo(tmp_path):
         gateway_overrides(path)
 
 
+@pytest.mark.parametrize("platform", ["nt", "posix"])
+@pytest.mark.parametrize("resume_id", [None, "resume-demo"])
+@pytest.mark.parametrize("no_subagents", [False, True])
+def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resume_id, no_subagents):
+    from types import SimpleNamespace
+
+    from agent_bridge import codex_exec
+
+    # Avoid changing the process-wide os.name (including pytest's Path factory).
+    monkeypatch.setattr(codex_exec, "os", SimpleNamespace(name=platform))
+    overrides = ['service_tier="fast"', 'model_reasoning_effort="low"', 'model_verbosity="medium"']
+    options = dict(
+        cwd="fixture",
+        model="fixture-id",
+        effort="xhigh",
+        config_overrides=overrides,
+        resume_id=resume_id,
+        no_subagents=no_subagents,
+    )
+    prefix = ["codex", "exec", "--json", "--ignore-user-config", "-c", codex_exec.AUTH_STORE_OVERRIDE]
+    if no_subagents:
+        prefix.append("--no-subagents")
+    middle = ["--skip-git-repo-check", "--thread-source", "subagent", "-C", "fixture"]
+    for override in overrides:
+        middle += ["-c", override]
+    middle += ["-m", "fixture-id", "-c", 'model_reasoning_effort="xhigh"']
+    suffix = ["resume", resume_id, "-"] if resume_id else ["-"]
+    policy = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    if platform == "nt":
+        policy += ["-c", 'windows.sandbox="elevated"']
+    assert build_codex_exec_argv(["codex"], readonly=True, yolo=True, **options) == (
+        [*prefix, "--sandbox", "read-only", *middle, *policy, *suffix]
+    )
+    assert build_codex_exec_argv(["codex"], **options) == [*prefix, "--approve-for-me", *middle, *suffix]
+    assert build_codex_exec_argv(["codex"], yolo=True, **options) == [*prefix, "--yolo", *middle, *suffix]
+
+
+@pytest.mark.parametrize("resume_id", [None, "resume-demo"])
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        'approval_policy="on-request"',
+        '"approval_policy"="on-failure"',
+        'windows.sandbox="unelevated"',
+        '"windows"."sandbox"="off"',
+        'windows={sandbox="unelevated"}',
+        'model_reasoning_summary="auto"\napproval_policy="on-request"',
+        'service_tier="fast"\n[windows]\nsandbox="unelevated"',
+    ],
+)
+def test_readonly_rejects_policy_overrides_on_admission_and_resume(resume_id, conflict):
+    with pytest.raises(ValueError, match="readonly"):
+        build_codex_exec_argv(
+            ["codex"],
+            cwd="fixture",
+            readonly=True,
+            resume_id=resume_id,
+            config_overrides=['model_verbosity="low"', conflict],
+        )
+
+
 def test_state_retry_lock_and_permission(bridge_home, monkeypatch):
     import agent_bridge.registry as reg
 
