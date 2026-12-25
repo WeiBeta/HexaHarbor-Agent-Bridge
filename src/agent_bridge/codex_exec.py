@@ -265,6 +265,19 @@ def gateway_overrides(path: Path | None = None, env: Mapping[str, str] | None = 
     return result
 
 
+def _codex_thread_key(value: object) -> str | None:
+    # Match uuid::Uuid::parse_str. Python's UUID also accepts misplaced hyphens
+    # and braces, which Codex treats as a title lookup (and may start afresh).
+    if not isinstance(value, str):
+        return None
+    if re.fullmatch("[0-9a-fA-F]{32}", value):
+        return value.lower()
+    value = value[1:-1] if value.startswith("{") and value.endswith("}") else value.removeprefix("urn:uuid:")
+    if re.fullmatch("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        return value.replace("-", "").lower()
+    return None
+
+
 def build_codex_exec_argv(
     command: list[str],
     *,
@@ -286,8 +299,8 @@ def build_codex_exec_argv(
         AUTH_STORE_OVERRIDE,
     ]
     if resume_id is not None:
-        if not resume_id.strip() or resume_id.lstrip().startswith("-") or "\x00" in resume_id:
-            raise ValueError("invalid Codex resume ID")
+        if _codex_thread_key(resume_id) is None:
+            raise ValueError("invalid Codex resume ID: a thread UUID is required")
         if any(arg.split("=", 1)[0] in {"--subagents", "--no-subagents"} for arg in command[1:]):
             raise ValueError("Codex resume does not accept fresh-only subagent flags in the launcher")
     elif no_subagents:
@@ -367,6 +380,7 @@ def build_codex_exec_argv(
 class CodexTurnState:
     def __init__(self) -> None:
         self.thread_id: str | None = None
+        self.thread_conflict = False
         self.agent_messages: list[str] = []
         self.files: set[str] = set()
         self.usage: dict[str, Any] = {}
@@ -470,6 +484,8 @@ def finalize_codex_turn(
         if stderr_clipped:
             clipped += ". Codex stderr was clipped or interrupted"
         warnings.append(clipped)
+    if state.thread_conflict:
+        return "needs_verification", "Codex thread identity mismatch; verify before retrying", warnings
     if loop_error:
         return "tool_loop_aborted", loop_error, warnings
     if state.turn_failed:
@@ -509,11 +525,20 @@ def _error_message(value: Any) -> str | None:
 
 
 def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
+    if state.thread_conflict:
+        return
     event_type = str(obj.get("type") or "")
     if event_type == "thread.started":
         thread_id = obj.get("thread_id")
-        if isinstance(thread_id, str) and thread_id.strip():
-            state.thread_id = thread_id
+        if state.thread_id is None:
+            # Keep the original spelling, including opaque IDs from legacy
+            # workers. Only UUIDs can be used for a subsequent native resume.
+            if isinstance(thread_id, str) and thread_id.strip():
+                state.thread_id = thread_id
+        else:
+            echoed = _codex_thread_key(thread_id)
+            if echoed is None or echoed != _codex_thread_key(state.thread_id):
+                state.thread_conflict = True
         return
     if (state.turn_completed or state.turn_failed) and event_type in {
         "turn.started",

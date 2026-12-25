@@ -79,12 +79,12 @@ def test_build_argv_resume_and_yolo():
     cmd = build_codex_exec_argv(
         ["codex.exe"],
         cwd="/tmp/p",
-        resume_id="thread-1",
+        resume_id="12345678-9abc-7def-8123-010000000000",
         yolo=True,
     )
     assert "--yolo" in cmd
     assert "--approve-for-me" not in cmd
-    assert cmd[-3:] == ["resume", "thread-1", "-"]
+    assert cmd[-3:] == ["resume", "12345678-9abc-7def-8123-010000000000", "-"]
 
 
 def test_build_argv_config_overrides_sit_before_task_flags():
@@ -149,7 +149,7 @@ def test_adapter_config_overrides_reach_argv(tmp_path: Path, monkeypatch):
 
 def test_jsonl_takes_last_agent_message_and_requires_turn_completed():
     state = CodexTurnState()
-    apply_codex_event(state, {"type": "thread.started", "thread_id": "t1"})
+    apply_codex_event(state, {"type": "thread.started", "thread_id": "12345678-9abc-7def-8123-010000000000"})
     apply_codex_event(
         state,
         {
@@ -316,7 +316,7 @@ async def test_adapter_new_resume_fail_and_long_stdin(tmp_path: Path, monkeypatc
         Task(task_id="t1", session_id="s1", agent="codex", message=long_prompt, cwd=str(tmp_path)),
     )
     assert first.stop_reason == "end_turn"
-    assert first.native_session_id == "thread-new"
+    assert first.native_session_id == "12345678-9abc-7def-8123-010000000000"
     assert first.text.startswith("done:")
     assert first.files_changed == ["src/app.py"]
     assert first.observed_effort == "none"
@@ -339,7 +339,7 @@ async def test_adapter_new_resume_fail_and_long_stdin(tmp_path: Path, monkeypatc
         Task(task_id="t2", session_id="s1", agent="codex", message="again", cwd=str(tmp_path)),
     )
     payload = json.loads(dump.read_text(encoding="utf-8"))
-    assert payload["argv"][-3:] == ["resume", "thread-new", "-"]
+    assert payload["argv"][-3:] == ["resume", "12345678-9abc-7def-8123-010000000000", "-"]
     assert second.stop_reason == "end_turn"
 
     monkeypatch.setenv("FAKE_CODEX_FAIL", "1")

@@ -84,7 +84,7 @@ def main(argv: list[str]) -> int:
         print("codex startup failed: invalid config", file=sys.stderr, flush=True)
         return 2
 
-    thread_id = "thread-new"
+    thread_id = "12345678-9abc-7def-8123-010000000000"
     if "resume" in args:
         index = args.index("resume")
         if index + 1 < len(args) and args[index + 1] != "-":

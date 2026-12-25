@@ -113,6 +113,8 @@ class CodexAdapter(Adapter):
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         env = self._worker_env()
         cmd = self._build_cmd(session, task, env)
+        state = CodexTurnState()
+        state.thread_id = session.native_session_id
         env = self._enforce_spawn_env(env)
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
@@ -147,9 +149,6 @@ class CodexAdapter(Adapter):
         task.last_active_step = "stream"
         watch = ToolWatch(task)
         loop_error: str | None = None
-        state = CodexTurnState()
-        if session.native_session_id:
-            state.thread_id = session.native_session_id
         observed_model = task.model or session.model
         observed_effort = codex_effort(task.effort or session.effort)
         try:
@@ -196,6 +195,11 @@ class CodexAdapter(Adapter):
                 # Account for the triggering completion exactly once before
                 # the watchdog can interrupt delivery of this turn.
                 apply_codex_event(state, obj)
+                if state.thread_conflict:
+                    # Never publish the other thread's data as this session's
+                    # transcript, tool progress, or result (including on cancel).
+                    await interrupt_then_reap(proc)
+                    break
                 try:
                     watch.codex(obj)
                 except ToolLoopAborted as exc:
@@ -253,7 +257,8 @@ class CodexAdapter(Adapter):
                     and not state.agent_messages
                     and (state.errors or (proc.returncode and proc.returncode > 0 and stderr_tail.strip()))
                 )
-                stop_reason = "error" if state.turn_failed or rejected else "needs_verification"
+                if not state.thread_conflict:
+                    stop_reason = "error" if state.turn_failed or rejected else "needs_verification"
                 append_event(session.session_id, "error", {"error": redact_diagnostic(error or "")}, self.home)
             else:
                 append_event(session.session_id, "turn_end", {"stop_reason": stop_reason}, self.home)

@@ -17,6 +17,8 @@ from agent_bridge.registry import Registry
 from agent_bridge.server import mcp
 from agent_bridge.turn_guard import ToolLoopAborted, ToolWatch, retry_after_seconds
 
+CODEX_THREAD = "12345678-9abc-7def-8123-010000000000"
+
 
 async def test_real_tool_schema_budget():
     tools = await mcp.list_tools()
@@ -177,7 +179,7 @@ def test_gateway_is_opt_in_and_readonly_is_not_yolo(tmp_path):
     overrides = gateway_overrides(path)
     assert len(overrides) == 3 and not any("private" in s for s in overrides)
     assert str(tmp_path / "catalog.json") == json.loads(overrides[1].split("=", 1)[1])
-    for resume in [None, "thread-123"]:
+    for resume in [None, CODEX_THREAD]:
         cmd = build_codex_exec_argv(
             ["codex"],
             cwd=str(tmp_path),
@@ -207,7 +209,7 @@ def test_gateway_is_opt_in_and_readonly_is_not_yolo(tmp_path):
 
 
 @pytest.mark.parametrize("platform", ["nt", "posix"])
-@pytest.mark.parametrize("resume_id", [None, "resume-demo"])
+@pytest.mark.parametrize("resume_id", [None, CODEX_THREAD])
 @pytest.mark.parametrize("no_subagents", [False, True])
 def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resume_id, no_subagents):
     from types import SimpleNamespace
@@ -247,7 +249,7 @@ def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resum
     assert build_codex_exec_argv(["codex"], yolo=True, **options) == [*prefix, "--yolo", *middle, *suffix]
 
 
-@pytest.mark.parametrize("resume_id", [None, "resume-demo"])
+@pytest.mark.parametrize("resume_id", [None, CODEX_THREAD])
 @pytest.mark.parametrize(
     "conflict",
     [
@@ -371,7 +373,7 @@ async def test_real_adapter_stream_interfaces_no_model(bridge_home, tmp_path, mo
     fixture = tmp_path / "emit.py"
     transcript = []
     if channel == "codex":
-        transcript.append({"type": "thread.started", "thread_id": "thread-fixture"})
+        transcript.append({"type": "thread.started", "thread_id": CODEX_THREAD})
     else:
         transcript.append({"event": "init", "init": {"model": "fixture-id", "cwd": str(tmp_path)}})
     threshold = 8 if mode == "failed" else 12
@@ -738,7 +740,7 @@ def test_cli_support_and_gateway_adapter_wire(bridge_home, tmp_path, monkeypatch
     adapter = CodexAdapter(agent, bridge_home)
     monkeypatch.setattr(adapter, "_base_cmd", lambda *a: ["fixture.exe"])
     monkeypatch.setattr("agent_bridge.adapters.codex.exec_supports", lambda cmd, key: flag or key == "--sandbox")
-    session = Session(session_id="sess_a", agent="codex", cwd=str(tmp_path), native_session_id="resume")
+    session = Session(session_id="sess_a", agent="codex", cwd=str(tmp_path), native_session_id=CODEX_THREAD)
     task = Task(
         task_id="task_b",
         session_id="sess_a",
@@ -755,7 +757,7 @@ def test_cli_support_and_gateway_adapter_wire(bridge_home, tmp_path, monkeypatch
     assert any(x.startswith("openai_base_url=") for x in command) == flag
     assert not any("extra" in x or "not_forwarded" in x for x in command)
     assert "--yolo" not in command and "read-only" in command and "--ignore-user-config" in command
-    assert command[-3:] == ["resume", "resume", "-"]
+    assert command[-3:] == ["resume", CODEX_THREAD, "-"]
     assert ("lacks --no-subagents" in caplog.text) != flag
     monkeypatch.setattr("agent_bridge.adapters.codex.exec_supports", lambda *a: False)
     with pytest.raises(ValueError):
@@ -909,16 +911,51 @@ def test_exact_version_and_effort():
     assert normalize_effort("xhigh", agent="codex", allow_xhigh=True) == "xhigh"
 
 
-@pytest.mark.parametrize("malformed", ["--yolo", "-", "", " ", " --last", "bad\x00id"])
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "--yolo",
+        "-",
+        "",
+        " ",
+        " --last",
+        "bad\x00id",
+        "synthetic-thread",
+        "resume",
+        "123456789abc-7def-8123-010000000000",
+        "12345678-9abc7-def-8123-010000000000",
+        "12345678-9abc-7def-8123-01000000000g",
+        "12345678-9abc-7def-8123-010000000000\n",
+        "{123456789abc7def8123010000000000}",
+        "URN:UUID:12345678-9abc-7def-8123-010000000000",
+        "urn:uuid:123456789abc7def8123010000000000",
+        "\uff192345678-9abc-7def-8123-010000000000",
+    ],
+)
 def test_invalid_resume_id_never_starts_a_new_thread(malformed):
     with pytest.raises(ValueError, match="resume"):
         build_codex_exec_argv(["codex"], cwd=".", resume_id=malformed, readonly=True, no_subagents=True)
 
 
+@pytest.mark.parametrize(
+    "thread",
+    [
+        "00000000-0000-0000-0000-000000000000",
+        "12345678-9ABC-7DEF-8123-010000000000",
+        "00000000000040008000010000000000",
+        "{12345678-9abc-7def-8123-010000000000}",
+        "urn:uuid:ffffffff-ffff-ffff-ffff-ffffffffffff",
+    ],
+)
+def test_codex_resume_keeps_uuid_spelling_without_version_filter(thread):
+    argv = build_codex_exec_argv(["codex"], cwd=".", resume_id=thread, readonly=True, no_subagents=True)
+    assert argv[-3:] == ["resume", thread, "-"]
+
+
 def test_resume_disables_subagents_after_write_mode_overrides():
     overrides = ["agents.enabled=true", "features.multi_agent_v2=true"]
     argv = build_codex_exec_argv(
-        ["codex"], cwd=".", resume_id="thread-id", no_subagents=True, config_overrides=overrides
+        ["codex"], cwd=".", resume_id=CODEX_THREAD, no_subagents=True, config_overrides=overrides
     )
     assert argv[-7:] == [
         "-c",
@@ -926,7 +963,7 @@ def test_resume_disables_subagents_after_write_mode_overrides():
         "-c",
         "features.multi_agent_v2=false",
         "resume",
-        "thread-id",
+        CODEX_THREAD,
         "-",
     ]
     assert all(argv.index(value) < len(argv) - 7 for value in overrides)
@@ -935,7 +972,7 @@ def test_resume_disables_subagents_after_write_mode_overrides():
 @pytest.mark.parametrize("flag", ["--subagents", "--no-subagents"])
 def test_resume_rejects_fresh_only_flags_in_launcher(flag):
     with pytest.raises(ValueError, match="resume"):
-        build_codex_exec_argv(["codex", flag], cwd=".", resume_id="thread-id", no_subagents=True)
+        build_codex_exec_argv(["codex", flag], cwd=".", resume_id=CODEX_THREAD, no_subagents=True)
 
 
 async def test_admission_cancellation_late_release(bridge_home, tmp_path, monkeypatch):

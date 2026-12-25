@@ -11,6 +11,10 @@ from agent_bridge.adapters.codex import CodexAdapter
 from agent_bridge.codex_exec import CodexTurnState, apply_codex_event, finalize_codex_turn
 from agent_bridge.paths import receipt_path, result_path, state_path
 from agent_bridge.registry import Registry
+from agent_bridge.transcript import read_events
+
+THREAD_A = "12345678-9abc-7def-8123-010000000000"
+THREAD_B = "12345678-9abc-7def-8123-010000000001"
 
 
 def item(kind, key, **fields):
@@ -188,7 +192,7 @@ async def delivered(bridge_home, tmp_path, monkeypatch, frames, outer=0, limit=N
     ],
 )
 async def test_codex_inbox_terminal_evidence(bridge_home, tmp_path, monkeypatch, tool, tail, outer, stop, body, notice):
-    frames = [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"}, *tool, *ANSWER, *tail]
+    frames = [{"type": "thread.started", "thread_id": THREAD_A}, {"type": "turn.started"}, *tool, *ANSWER, *tail]
     result = await delivered(bridge_home, tmp_path, monkeypatch, frames, outer)
     assert result["stop_reason"] == stop
     assert result["status"] == ("completed" if stop == "end_turn" else "failed")
@@ -340,15 +344,39 @@ async def test_retry_keeps_command_evidence_in_three_warning_inbox(bridge_home, 
         assert "command launch or execution not confirmed" in warnings[-3:]
 
 
-@pytest.mark.parametrize("reject_resume", [False, True])
-async def test_codex_strict_two_turn_resume(bridge_home, tmp_path, monkeypatch, reject_resume):
+@pytest.mark.parametrize("unexpected", [THREAD_B, None, 1, "", "synthetic-thread"])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_codex_identity_conflict_is_sticky_even_after_terminal(unexpected, returncode):
+    state = CodexTurnState()
+    state.thread_id = THREAD_A
+    for frame in [
+        {"type": "thread.started", "thread_id": THREAD_A.upper()},
+        message("partial"),
+        start("trusted"),
+        OK,
+        {"type": "thread.started", "thread_id": unexpected},
+        message("foreign"),
+        item("file_change", "f", changes=[{"path": "foreign.txt"}]),
+        done("trusted"),
+        {"type": "thread.started", "thread_id": THREAD_A},
+        FAIL,
+        OK,
+    ]:
+        apply_codex_event(state, frame)
+    assert state.thread_id == THREAD_A and state.agent_messages == ["partial"] and not state.files
+    assert state.pending_commands == {"trusted"}
+    stop, error, warnings = finalize_codex_turn(state, returncode=returncode, stderr="foreign")
+    assert stop == VERIFY and "thread identity mismatch" in error
+    assert "did not close" in str(warnings) and "foreign" not in str((error, warnings))
+    assert finalize_codex_turn(state, cancelled=True)[0] == "cancelled"
+
+
+@pytest.fixture
+def strict_exec(tmp_path, monkeypatch):
     """Use real stdin, JSONL and receipts. Reject launch-only flags just as the CLI does."""
-    import sys
-
-    from agent_bridge.adapters.codex import CodexAdapter
-
     worker = tmp_path / "strict_exec.py"
     worker.write_text(
+        f"thread_a = {THREAD_A!r}\nthread_b = {THREAD_B!r}\n"
         """import json, pathlib, sys
 args = sys.argv[1:]
 turn = sys.stdin.read().strip()
@@ -358,13 +386,25 @@ with (root / "calls.jsonl").open("a", encoding="utf8") as trace:
 if "resume" in args:
     if "--no-subagents" in args or "--subagents" in args:
         sys.exit("Error: --subagents and --no-subagents require a fresh local exec prompt")
-    assert args[-3:] == ["resume", "synthetic-thread", "-"]
+    assert args[-3:] == ["resume", thread_a, "-"]
     assert "agents.enabled=false" in args
     if turn == "reject":
         sys.exit("fixture: resume rejected")
+    if turn != "follow":
+        print(json.dumps({"type": "thread.started", "thread_id": thread_a.upper()}))
+    if turn.startswith("conflict"):
+        print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "partial A"}}))
+        print(json.dumps({"type": "thread.started", "thread_id": thread_b}))
+        print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "body B"}}))
+        print(json.dumps({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "foreign.txt"}]}}))
+        print(json.dumps({"type": "thread.started", "thread_id": thread_a}))
+        if turn == "conflict-exit":
+            sys.exit("foreign stderr")
+        if turn == "conflict-failed":
+            print(json.dumps({"type": "turn.failed", "error": {"message": "foreign failure"}}))
 else:
     assert turn == "first" and args[-1] == "-" and "--no-subagents" in args
-    print(json.dumps({"type": "thread.started", "thread_id": "synthetic-thread"}))
+    print(json.dumps({"type": "thread.started", "thread_id": thread_a}))
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": turn}}))
 print(json.dumps({"type": "turn.completed"}))
 """,
@@ -372,10 +412,20 @@ print(json.dumps({"type": "turn.completed"}))
     )
     monkeypatch.setattr(CodexAdapter, "_base_cmd", lambda *_: [sys.executable, "-I", "-B", str(worker)])
     monkeypatch.setattr("agent_bridge.adapters.codex.exec_supports", lambda *_: True)
+    return tmp_path / "calls.jsonl"
+
+
+def codex_registry(bridge_home):
     registry = Registry.create(bridge_home)
     agent = registry.config.get("codex")
     agent.codex_gateway_passthrough = False
     agent.config_overrides = []
+    return registry
+
+
+@pytest.mark.parametrize("reject_resume", [False, True])
+async def test_codex_strict_two_turn_resume(bridge_home, tmp_path, strict_exec, reject_resume):
+    registry = codex_registry(bridge_home)
     await registry.start()
     try:
         sid = None
@@ -391,7 +441,7 @@ print(json.dumps({"type": "turn.completed"}))
             result = await registry.get_result(sent["task_id"])
             receipt = json.loads(receipt_path(sent["task_id"], bridge_home).read_text(encoding="utf8"))
             assert result["session_id"] == receipt["session_id"] == sid
-            assert receipt["native_session_id"] == registry.sessions[sid].native_session_id == "synthetic-thread"
+            assert receipt["native_session_id"] == registry.sessions[sid].native_session_id == THREAD_A
             assert (event["status"], event["stop_reason"]) == (result["status"], result["stop_reason"])
             assert receipt["status"] == result["status"] and receipt["stop_reason"] == result["stop_reason"]
             assert result["readonly"] and result["result_complete"]
@@ -406,7 +456,7 @@ print(json.dumps({"type": "turn.completed"}))
             assert ack["ok"] and ack["session_ended"] == (turn != "first")
             assert (await registry.wait_task(sent["task_id"]))["acked"]
 
-        calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf8").splitlines()]
+        calls = [json.loads(line) for line in strict_exec.read_text(encoding="utf8").splitlines()]
         assert [turn for turn, _ in calls] == turns
         for turn, args in calls:
             expected = ["exec", "--json", "--ignore-user-config", "-c", 'cli_auth_credentials_store="auto"']
@@ -427,8 +477,109 @@ print(json.dumps({"type": "turn.completed"}))
             if sys.platform == "win32":
                 expected += ["-c", 'windows.sandbox="mxc"']
             if turn != "first":
-                expected += ["resume", "synthetic-thread"]
+                expected += ["resume", THREAD_A]
             assert args == [*expected, "-"]
+    finally:
+        await registry.stop()
+
+
+@pytest.mark.parametrize(
+    "mode", ["echo", "conflict", "conflict-exit", "conflict-failed", "conflict-cancel", "legacy-name"]
+)
+async def test_codex_resume_keeps_original_binding_across_restart(
+    bridge_home, tmp_path, strict_exec, mode, monkeypatch
+):
+    import asyncio
+
+    from agent_bridge.adapters import codex
+
+    if mode == "conflict-cancel":
+        # Inject a cancellation precisely while disposing of the conflicting
+        # worker. Keep real process cleanup and the adapter's cancellation path.
+        cleanup = codex.interrupt_then_reap
+        conflicted = asyncio.Event()
+
+        async def cancel_on_conflict(proc):
+            if not conflicted.is_set():
+                conflicted.set()
+                await asyncio.Future()
+            await cleanup(proc)
+
+        monkeypatch.setattr(codex, "interrupt_then_reap", cancel_on_conflict)
+    registry = codex_registry(bridge_home)
+    await registry.start()
+
+    async def run(turn, sid=None):
+        sent = await registry.dispatch_task(
+            "codex", turn, str(tmp_path), session_id=sid, readonly=True, user_requested=True
+        )
+        task_id = sent["task_id"]
+        if turn == "conflict-cancel":
+            await asyncio.wait_for(conflicted.wait(), 5)
+            await registry.cancel_task(task_id)
+        event = await registry.wait_next_event(10, "codex")
+        assert event["task_id"] == task_id
+        result = await registry.get_result(task_id)
+        receipt = json.loads(receipt_path(task_id, bridge_home).read_text(encoding="utf8"))
+        assert receipt["session_id"] == result["session_id"] == sent["session_id"]
+        assert event["status"] == receipt["status"] == result["status"]
+        assert event["stop_reason"] == receipt["stop_reason"] == result["stop_reason"]
+        assert receipt["native_session_id"] == registry.sessions[sent["session_id"]].native_session_id
+        assert (await registry.ack_task(task_id, end_session=turn == "next"))["ok"]
+        assert (await registry.wait_task(task_id))["acked"]
+        return result, receipt
+
+    try:
+        first, original = await run("first")
+        sid = first["session_id"]
+        assert first["status"] == "completed" and original["native_session_id"] == THREAD_A
+        if mode == "legacy-name":
+            # Simulate a record saved by an older worker. No subprocess should
+            # see this name, even when the caller explicitly retries on disk.
+            registry.sessions[sid].native_session_id = "synthetic-thread"
+            assert await registry.flush_state()
+        native = registry.sessions[sid].native_session_id
+        second, receipt = await run(mode, sid)
+        assert second["session_id"] == sid and receipt["native_session_id"] == native
+        if mode == "echo":
+            assert second["status"] == "completed" and second["result_text"] == mode
+        elif mode == "legacy-name":
+            assert second["status"] == "failed" and second["stop_reason"] == "error"
+            assert "resume ID" in second["error"] and not second["result_text"]
+        else:
+            if mode == "conflict-cancel":
+                assert second["status"] == second["stop_reason"] == "cancelled"
+            else:
+                assert second["status"] == "failed" and second["stop_reason"] == VERIFY
+                assert "thread identity mismatch" in second["error"]
+                assert "Partial Codex response" in str(second["warnings"])
+            assert second["result_text"] == "partial A"
+            assert not second["files_changed"] and not registry._adapters[sid]._procs
+            assert second["result_complete"] and "foreign" not in str(second["warnings"])
+            events = read_events(sid, bridge_home)
+            records = str((events, second, receipt))
+            assert events and THREAD_B not in records and "body B" not in records and "foreign" not in records
+        await registry.stop()
+        disk = json.loads(state_path(bridge_home).read_text(encoding="utf8"))
+        assert next(row for row in disk["sessions"] if row["session_id"] == sid)["native_session_id"] == native
+        assert all(row["acked"] and row["settled"] for row in disk["tasks"])
+        assert THREAD_B not in str(disk) and "body B" not in str(disk)
+        registry = codex_registry(bridge_home)
+        await registry.start()
+        assert registry.sessions[sid].native_session_id == native
+        assert (await registry.get_result(receipt["task_id"]))["acked"]
+        restored = json.loads(receipt_path(receipt["task_id"], bridge_home).read_text(encoding="utf8"))
+        assert restored["native_session_id"] == native and restored["status"] == second["status"]
+        third, last = await run("next", sid)
+        assert third["session_id"] == sid and last["native_session_id"] == native
+        calls = [json.loads(line) for line in strict_exec.read_text(encoding="utf8").splitlines()]
+        if mode == "legacy-name":
+            assert third["status"] == "failed" and "resume ID" in third["error"]
+            assert len(calls) == 1
+        else:
+            assert third["status"] == "completed" and third["result_text"] == "next"
+            assert [turn for turn, _ in calls] == ["first", mode, "next"]
+            assert all(args[-3:] == ["resume", THREAD_A, "-"] for _, args in calls[1:])
     finally:
         await registry.stop()
 
