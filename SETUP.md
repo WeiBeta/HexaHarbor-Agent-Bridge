@@ -643,6 +643,16 @@ Use `effort="xhigh"` to pass `model_reasoning_effort="xhigh"` to the selected mo
 On each new or resumed turn, `readonly=true` forces `--sandbox read-only`, suppresses
 `--yolo`, rejects conflicting overrides and skips both workspace scans. The CLI
 must advertise sandbox support. Unsupported worker protocols reject this request.
+On Windows these turns request MXC with approval disabled. If MXC cannot run,
+Bridge does not retry with a different backend. Run native PowerShell, Git or
+Python commands in the foreground, wait for required children and propagate
+their exit codes. A background child may be reclaimed when its parent exits.
+
+Check status, stop reason and warnings before accepting a result. The command
+summary reports counts and the most recent exit code. A nonzero command can be
+expected, such as a search with no match. A failed turn can include partial
+messages in order. Verify deliverables independently: a well-formed zero exit
+cannot prove that every expected output byte arrived.
 The worker keeps `--ignore-user-config`. When the resolved executable advertises
 `--no-subagents`, Bridge adds it automatically. Otherwise the log records a warning.
 

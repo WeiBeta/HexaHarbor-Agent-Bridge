@@ -345,7 +345,7 @@ def build_codex_exec_argv(
         # after all -c arguments so it also wins over the session defaults.
         cmd += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
         if os.name == "nt":
-            cmd += ["-c", 'windows.sandbox="elevated"']
+            cmd += ["-c", 'windows.sandbox="mxc"']
     if resume_id:
         if resume_id.startswith("-"):
             raise ValueError("invalid Codex resume ID")
@@ -363,6 +363,51 @@ class CodexTurnState:
         self.turn_completed = False
         self.turn_failed = False
         self.errors: list[str] = []
+        self.pending_commands: set[str] = set()
+        self.finished_commands: set[str] = set()
+        self.failed_commands = 0
+        self.last_exit: int | None = None
+        self.output_clipped = False
+        self.issues: set[str] = set()
+
+    def command_event(self, event_type: str, item: dict[str, Any]) -> None:
+        """Only protocol evidence, never command strings, tool output or agent prose."""
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            self.issues.add("command missing item id")
+            return
+        if item_id in self.finished_commands:
+            self.issues.add("command event after completion")
+            return
+        if event_type == "item.started":
+            if item.get("exit_code") is not None or item.get("status") not in (None, "in_progress"):
+                self.issues.add("command began with a terminal outcome")
+            if item_id in self.pending_commands:
+                self.issues.add("repeated command start")
+            self.pending_commands.add(item_id)
+            return
+        # Some CLI streams only contain the completion. It cannot close any
+        # *other* command that was observed starting.
+        self.pending_commands.discard(item_id)
+        self.finished_commands.add(item_id)
+        code = item.get("exit_code")
+        self.last_exit = code if type(code) is int else None
+        status = item.get("status")
+        if (
+            self.last_exit is None
+            or self.last_exit == -1
+            or item.get("error")
+            or status in ("error", "declined", "denied")
+        ):
+            self.issues.add("command launch or execution not confirmed")
+        elif status not in (None, "completed", "failed") or (
+            status is not None and (status == "failed") != (self.last_exit != 0)
+        ):
+            self.issues.add("inconsistent command completion")
+        if self.last_exit != 0 or status == "failed" or item.get("error"):
+            self.failed_commands += 1
+        if item.get("output_truncated") is True or item.get("truncated") is True:
+            self.output_clipped = True
 
     @property
     def text(self) -> str:
@@ -391,13 +436,33 @@ def finalize_codex_turn(
     warnings: list[str] = []
     if returncode not in (0, None):
         warnings.append(f"codex exited with code {returncode}")
+    if state.finished_commands or state.pending_commands:
+        warnings.append(
+            f"Codex commands: total={len(state.finished_commands) + len(state.pending_commands)}, "
+            f"failed={state.failed_commands}, pending={len(state.pending_commands)}, "
+            f"last_exit={state.last_exit if state.last_exit is not None else 'unknown'}"
+        )
+    if state.output_clipped:
+        warnings.append("Codex reported truncated command output; check the deliverable independently")
+    if state.pending_commands:
+        warnings.append("Codex command execution did not close")
+    if state.turn_completed and state.turn_failed:
+        warnings.append("Conflicting Codex turn outcomes")
+    warnings.extend(sorted(state.issues))
     if state.turn_failed:
         return "error", redact_diagnostic(state.error or "codex turn failed"), warnings
     if state.turn_completed:
         warnings.extend(redact_diagnostic(err) for err in state.errors)
+        if state.issues or state.pending_commands or returncode != 0:
+            return "needs_verification", "Codex completion is inconsistent; verify the result before retrying", warnings
+        # File-only handoffs and tool-only turns can legitimately have no prose.
+        if not state.text.strip():
+            warnings.append("Codex completed without a final agent message")
         return "end_turn", None, warnings
     if state.errors:
         return "error", redact_diagnostic(state.error or "codex turn failed"), warnings
+    if state.issues or state.pending_commands:
+        return "needs_verification", "Codex stream incomplete; verify the result before retrying", warnings
     # Codex stderr is raw worker output (may echo env secrets it read);
     # sanitize before it becomes the task's error text.
     stderr_error = redact_diagnostic((stderr or "").strip())
@@ -428,15 +493,32 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
         if isinstance(thread_id, str) and thread_id.strip():
             state.thread_id = thread_id
         return
-    if event_type == "item.completed":
+    if (state.turn_completed or state.turn_failed) and event_type in {
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.completed",
+        "error",
+    }:
+        state.issues.add("Codex event after terminal turn")
+    if event_type in {"item.started", "item.completed"}:
         item = obj.get("item")
         if not isinstance(item, dict):
+            state.issues.add("invalid Codex item frame")
             return
         item_type = str(item.get("type") or "")
+        if item_type == "command_execution":
+            state.command_event(event_type, item)
+            return
+        if event_type == "item.started":
+            return
         if item_type == "agent_message":
             text = item.get("text")
-            if isinstance(text, str) and text:
+            if isinstance(text, str):
                 state.agent_messages.append(text)
+            else:
+                state.issues.add("invalid Codex agent message")
             return
         if item_type == "file_change":
             for change in item.get("changes") or []:

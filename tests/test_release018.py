@@ -232,7 +232,7 @@ def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resum
     suffix = ["resume", resume_id, "-"] if resume_id else ["-"]
     policy = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
     if platform == "nt":
-        policy += ["-c", 'windows.sandbox="elevated"']
+        policy += ["-c", 'windows.sandbox="mxc"']
     assert build_codex_exec_argv(["codex"], readonly=True, yolo=True, **options) == (
         [*prefix, "--sandbox", "read-only", *middle, *policy, *suffix]
     )

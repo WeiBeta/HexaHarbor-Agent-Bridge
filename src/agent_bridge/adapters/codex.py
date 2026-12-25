@@ -79,27 +79,20 @@ class CodexAdapter(Adapter):
             config_overrides=overrides,
         )
 
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process, session_id: str) -> str:
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process, session_id: str) -> tuple[str, bool]:
+        """Keep draining even after a huge diagnostic, or a full pipe can block exit."""
         if proc.stderr is None:
-            return ""
-        tail = ""
+            return "", False
+        tail = b""
+        clipped = False
         try:
-            while True:
-                line = await proc.stderr.readline()
-                if not line:
-                    return tail
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    tail = f"{tail}\n{text}"[-STDERR_TAIL_LIMIT:]
-        except (ValueError, OSError):
-            log.warning(
-                "stderr drain aborted for %s (line over %s MiB or stream closed); "
-                "later stderr evidence is lost",
-                session_id,
-                STDIO_LIMIT // (1024 * 1024),
-                exc_info=True,
-            )
-            return tail
+            while block := await proc.stderr.read(64 * 1024):
+                clipped |= len(tail) + len(block) > STDERR_TAIL_LIMIT
+                tail = (tail + block)[-STDERR_TAIL_LIMIT:]
+        except OSError:
+            log.warning("Codex diagnostic stream interrupted for %s", session_id)
+            clipped = True
+        return tail.decode("utf-8", errors="replace"), clipped
 
     async def _write_prompt(self, proc: asyncio.subprocess.Process, message: str) -> None:
         if proc.stdin is None:
@@ -164,28 +157,36 @@ class CodexAdapter(Adapter):
             while True:
                 try:
                     line = await proc.stdout.readline()
-                except ValueError as exc:
-                    raise RuntimeError(
-                        f"codex emitted a stdout line longer than "
-                        f"{STDIO_LIMIT // (1024 * 1024)} MiB (asyncio stream limit); "
-                        "the turn cannot continue"
-                    ) from exc
+                except ValueError:
+                    state.issues.add(f"Codex JSONL line exceeded the {STDIO_LIMIT // (1024 * 1024)} MiB stream limit")
+                    await reap_subprocess(proc)
+                    break
+                except OSError:
+                    state.issues.add("Codex JSONL stream interrupted")
+                    await reap_subprocess(proc)
+                    break
                 if not line:
                     break
-                raw = line.decode("utf-8", errors="replace").rstrip()
-                if not raw:
+                if not line.strip():
                     continue
                 try:
+                    raw = line.decode("utf-8").rstrip()
                     obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    if watch.truncated_tool(raw):
+                except UnicodeDecodeError:
+                    state.issues.add("invalid UTF-8 in Codex JSONL stream")
+                    append_event(session.session_id, "raw", {"malformed": True}, self.home)
+                    continue
+                except (ValueError, RecursionError) as exc:
+                    state.issues.add("malformed or truncated Codex JSONL frame")
+                    if isinstance(exc, json.JSONDecodeError) and watch.truncated_tool(raw):
                         append_event(session.session_id, "raw", {"truncated_tool": True}, self.home)
                         continue
                     # Broken JSON can contain arbitrary partial arguments.
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 if not isinstance(obj, dict):
-                    append_event(session.session_id, "raw", {"value": obj}, self.home)
+                    state.issues.add("invalid Codex JSONL frame")
+                    append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 if obj.get("type") in {"turn.started", "thread.started"} and task.last_active_step == "stream":
                     task.last_active_step = "turn_started"
@@ -214,56 +215,42 @@ class CodexAdapter(Adapter):
             try:
                 await asyncio.wait_for(proc.wait(), timeout=60)
             except TimeoutError:
+                state.issues.add("Codex did not exit after closing stdout")
                 log.warning("codex stdout closed but process lingered; killing %s", proc.pid)
                 await reap_subprocess(proc)
-            stderr_tail = await stderr_task
+            stderr_tail, stderr_clipped = await stderr_task
             stop_reason, error, warnings = finalize_codex_turn(
                 state,
                 cancelled=session.session_id in self._cancelled,
                 returncode=proc.returncode,
                 stderr=stderr_tail,
             )
-            if stop_reason == "cancelled":
-                append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)
-                return TurnResult(
-                    text=state.text,
-                    files_changed=sorted(state.files),
-                    stop_reason="cancelled",
-                    native_session_id=state.thread_id,
-                    usage=state.usage,
-                    observed_model=observed_model,
-                    observed_effort=observed_effort,
+            if stderr_clipped:
+                warnings.append("Codex stderr was clipped or interrupted")
+            if stop_reason == "end_turn":
+                session.native_session_id = state.thread_id
+            elif state.agent_messages:
+                warnings.append("Partial Codex response: verify the work before retrying")
+
+            if stop_reason not in {"cancelled", "end_turn"}:
+                # A rejected launch before any work is a known failure. After
+                # admission, a missing terminal frame can hide side effects.
+                rejected = (
+                    task.last_active_step == "stream"
+                    and not state.turn_completed
+                    and not state.agent_messages
+                    and (state.errors or (proc.returncode and proc.returncode > 0 and stderr_tail.strip()))
                 )
-            if stop_reason == "error":
-                append_event(
-                    session.session_id, "error", {"error": redact_diagnostic(error or "")}, self.home
-                )
-                return TurnResult(
-                    text=state.text,
-                    files_changed=sorted(state.files),
-                    stop_reason=(
-                        "error"
-                        if state.turn_failed
-                        or (
-                            task.last_active_step == "stream"
-                            and not state.text
-                            and (state.errors or (proc.returncode and proc.returncode > 0 and stderr_tail.strip()))
-                        )
-                        else "needs_verification"
-                    ),
-                    error=error,
-                    usage=state.usage,
-                    native_session_id=state.thread_id,
-                    warnings=warnings,
-                    observed_model=observed_model,
-                    observed_effort=observed_effort,
-                )
-            session.native_session_id = state.thread_id
-            append_event(session.session_id, "turn_end", {"stop_reason": "end_turn"}, self.home)
+                stop_reason = "error" if state.turn_failed or rejected else "needs_verification"
+                append_event(session.session_id, "error", {"error": redact_diagnostic(error or "")}, self.home)
+            else:
+                append_event(session.session_id, "turn_end", {"stop_reason": stop_reason}, self.home)
+
             return TurnResult(
-                text=state.text,
+                text=state.text if stop_reason == "end_turn" else "\n\n".join(state.agent_messages),
                 files_changed=sorted(state.files),
-                stop_reason="end_turn",
+                stop_reason=stop_reason,
+                error=error,
                 usage=state.usage,
                 native_session_id=state.thread_id,
                 warnings=warnings,
@@ -277,9 +264,10 @@ class CodexAdapter(Adapter):
             await interrupt_then_reap(proc)
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)
             return TurnResult(
-                text=state.text,
+                text="\n\n".join(state.agent_messages),
                 files_changed=sorted(state.files),
                 stop_reason="cancelled",
+                warnings=["Partial Codex response: turn cancelled"] if state.agent_messages else [],
                 native_session_id=state.thread_id,
                 usage=state.usage,
                 observed_model=observed_model,
