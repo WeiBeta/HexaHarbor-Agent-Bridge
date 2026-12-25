@@ -653,8 +653,11 @@ summary reports counts and the most recent exit code. A nonzero command can be
 expected, such as a search with no match. A failed turn can include partial
 messages in order. Verify deliverables independently: a well-formed zero exit
 cannot prove that every expected output byte arrived.
-The worker keeps `--ignore-user-config`. When the resolved executable advertises
-`--no-subagents`, Bridge adds it automatically. Otherwise the log records a warning.
+The worker keeps `--ignore-user-config`. When the CLI advertises `--no-subagents`,
+Bridge uses it on fresh turns and sets `-c agents.enabled=false` on resume, where
+the flag is invalid. Both turns also set `-c features.multi_agent_v2=false` because
+V2 takes precedence over that preference. Older CLIs without the flag still log
+a warning that subagent disablement is unconfirmed.
 
 To opt into a local Codex gateway, set `codex_gateway_passthrough = true` under
 `[agents.codex]`. Bridge reads only `openai_base_url`, `model_catalog_json` and

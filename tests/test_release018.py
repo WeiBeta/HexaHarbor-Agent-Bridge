@@ -188,7 +188,10 @@ def test_gateway_is_opt_in_and_readonly_is_not_yolo(tmp_path):
             no_subagents=True,
             resume_id=resume,
         )
-        assert "--ignore-user-config" in cmd and "--no-subagents" in cmd
+        assert "--ignore-user-config" in cmd and "--subagents" not in cmd
+        assert ("--no-subagents" in cmd) == (resume is None)
+        assert ("agents.enabled=false" in cmd) == bool(resume)
+        assert "features.multi_agent_v2=false" in cmd
         assert "--approve-for-me" not in cmd and "--yolo" not in cmd
         assert cmd[cmd.index("--sandbox") + 1] == "read-only"
         assert 'model_reasoning_effort="xhigh"' in cmd
@@ -223,12 +226,16 @@ def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resum
         no_subagents=no_subagents,
     )
     prefix = ["codex", "exec", "--json", "--ignore-user-config", "-c", codex_exec.AUTH_STORE_OVERRIDE]
-    if no_subagents:
+    if no_subagents and resume_id is None:
         prefix.append("--no-subagents")
     middle = ["--skip-git-repo-check", "--thread-source", "subagent", "-C", "fixture"]
     for override in overrides:
         middle += ["-c", override]
     middle += ["-m", "fixture-id", "-c", 'model_reasoning_effort="xhigh"']
+    if no_subagents:
+        if resume_id:
+            middle += ["-c", "agents.enabled=false"]
+        middle += ["-c", "features.multi_agent_v2=false"]
     suffix = ["resume", resume_id, "-"] if resume_id else ["-"]
     policy = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
     if platform == "nt":
@@ -244,6 +251,8 @@ def test_readonly_exec_has_last_word_on_permissions(monkeypatch, platform, resum
 @pytest.mark.parametrize(
     "conflict",
     [
+        "agents.enabled=true",
+        "features.multi_agent_v2=true",
         'approval_policy="on-request"',
         '"approval_policy"="on-failure"',
         'windows.sandbox="unelevated"',
@@ -740,7 +749,9 @@ def test_cli_support_and_gateway_adapter_wire(bridge_home, tmp_path, monkeypatch
         effort="xhigh",
     )
     command = adapter._build_cmd(session, task)
-    assert ("--no-subagents" in command) == flag
+    assert "--no-subagents" not in command and "--subagents" not in command
+    assert ("agents.enabled=false" in command) == flag
+    assert ("features.multi_agent_v2=false" in command) == flag
     assert any(x.startswith("openai_base_url=") for x in command) == flag
     assert not any("extra" in x or "not_forwarded" in x for x in command)
     assert "--yolo" not in command and "read-only" in command and "--ignore-user-config" in command
@@ -898,13 +909,33 @@ def test_exact_version_and_effort():
     assert normalize_effort("xhigh", agent="codex", allow_xhigh=True) == "xhigh"
 
 
-@pytest.mark.parametrize("malformed", ["--yolo", "not-a-thread"])
-def test_only_unsafe_resume_id_rejected(malformed):
-    if malformed.startswith("-"):
-        with pytest.raises(ValueError, match="resume"):
-            build_codex_exec_argv(["codex"], cwd=".", resume_id=malformed, readonly=True)
-    else:
-        assert build_codex_exec_argv(["codex"], cwd=".", resume_id=malformed, readonly=True)[-2] == malformed
+@pytest.mark.parametrize("malformed", ["--yolo", "-", "", " ", " --last", "bad\x00id"])
+def test_invalid_resume_id_never_starts_a_new_thread(malformed):
+    with pytest.raises(ValueError, match="resume"):
+        build_codex_exec_argv(["codex"], cwd=".", resume_id=malformed, readonly=True, no_subagents=True)
+
+
+def test_resume_disables_subagents_after_write_mode_overrides():
+    overrides = ["agents.enabled=true", "features.multi_agent_v2=true"]
+    argv = build_codex_exec_argv(
+        ["codex"], cwd=".", resume_id="thread-id", no_subagents=True, config_overrides=overrides
+    )
+    assert argv[-7:] == [
+        "-c",
+        "agents.enabled=false",
+        "-c",
+        "features.multi_agent_v2=false",
+        "resume",
+        "thread-id",
+        "-",
+    ]
+    assert all(argv.index(value) < len(argv) - 7 for value in overrides)
+
+
+@pytest.mark.parametrize("flag", ["--subagents", "--no-subagents"])
+def test_resume_rejects_fresh_only_flags_in_launcher(flag):
+    with pytest.raises(ValueError, match="resume"):
+        build_codex_exec_argv(["codex", flag], cwd=".", resume_id="thread-id", no_subagents=True)
 
 
 async def test_admission_cancellation_late_release(bridge_home, tmp_path, monkeypatch):

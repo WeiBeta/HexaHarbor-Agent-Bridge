@@ -285,7 +285,12 @@ def build_codex_exec_argv(
         "-c",
         AUTH_STORE_OVERRIDE,
     ]
-    if no_subagents:
+    if resume_id is not None:
+        if not resume_id.strip() or resume_id.lstrip().startswith("-") or "\x00" in resume_id:
+            raise ValueError("invalid Codex resume ID")
+        if any(arg.split("=", 1)[0] in {"--subagents", "--no-subagents"} for arg in command[1:]):
+            raise ValueError("Codex resume does not accept fresh-only subagent flags in the launcher")
+    elif no_subagents:
         cmd.append("--no-subagents")
     if readonly:
         if any(
@@ -340,15 +345,20 @@ def build_codex_exec_argv(
     mapped = codex_effort(effort)
     if mapped:
         cmd += ["-c", f'model_reasoning_effort="{mapped}"']
+    if no_subagents:
+        # The launch flag maps to agents.enabled but is illegal on resume.
+        # Pin its equivalent even for older threads. V2 takes precedence over
+        # both forms, so turn it off after the caller's overrides on every turn.
+        if resume_id is not None:
+            cmd += ["-c", "agents.enabled=false"]
+        cmd += ["-c", "features.multi_agent_v2=false"]
     if readonly:
         # resume inherits the parent exec options. Reassert the same policy
         # after all -c arguments so it also wins over the session defaults.
         cmd += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
         if os.name == "nt":
             cmd += ["-c", 'windows.sandbox="mxc"']
-    if resume_id:
-        if resume_id.startswith("-"):
-            raise ValueError("invalid Codex resume ID")
+    if resume_id is not None:
         cmd += ["resume", resume_id]
     cmd.append("-")
     return cmd

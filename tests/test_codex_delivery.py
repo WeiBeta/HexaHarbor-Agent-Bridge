@@ -340,6 +340,99 @@ async def test_retry_keeps_command_evidence_in_three_warning_inbox(bridge_home, 
         assert "command launch or execution not confirmed" in warnings[-3:]
 
 
+@pytest.mark.parametrize("reject_resume", [False, True])
+async def test_codex_strict_two_turn_resume(bridge_home, tmp_path, monkeypatch, reject_resume):
+    """Use real stdin, JSONL and receipts. Reject launch-only flags just as the CLI does."""
+    import sys
+
+    from agent_bridge.adapters.codex import CodexAdapter
+
+    worker = tmp_path / "strict_exec.py"
+    worker.write_text(
+        """import json, pathlib, sys
+args = sys.argv[1:]
+turn = sys.stdin.read().strip()
+root = pathlib.Path(__file__).parent
+with (root / "calls.jsonl").open("a", encoding="utf8") as trace:
+    print(json.dumps([turn, args]), file=trace)
+if "resume" in args:
+    if "--no-subagents" in args or "--subagents" in args:
+        sys.exit("Error: --subagents and --no-subagents require a fresh local exec prompt")
+    assert args[-3:] == ["resume", "synthetic-thread", "-"]
+    assert "agents.enabled=false" in args
+    if turn == "reject":
+        sys.exit("fixture: resume rejected")
+else:
+    assert turn == "first" and args[-1] == "-" and "--no-subagents" in args
+    print(json.dumps({"type": "thread.started", "thread_id": "synthetic-thread"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": turn}}))
+print(json.dumps({"type": "turn.completed"}))
+""",
+        encoding="utf8",
+    )
+    monkeypatch.setattr(CodexAdapter, "_base_cmd", lambda *_: [sys.executable, "-I", "-B", str(worker)])
+    monkeypatch.setattr("agent_bridge.adapters.codex.exec_supports", lambda *_: True)
+    registry = Registry.create(bridge_home)
+    agent = registry.config.get("codex")
+    agent.codex_gateway_passthrough = False
+    agent.config_overrides = []
+    await registry.start()
+    try:
+        sid = None
+        turns = ["first", "reject" if reject_resume else "follow"]
+        for turn in turns:
+            sent = await registry.dispatch_task(
+                "codex", turn, str(tmp_path), session_id=sid, readonly=True, user_requested=True
+            )
+            if sid is None:
+                sid = sent["session_id"]
+            event = await registry.wait_next_event(10, "codex")
+            assert event["task_id"] == sent["task_id"]
+            result = await registry.get_result(sent["task_id"])
+            receipt = json.loads(receipt_path(sent["task_id"], bridge_home).read_text(encoding="utf8"))
+            assert result["session_id"] == receipt["session_id"] == sid
+            assert receipt["native_session_id"] == registry.sessions[sid].native_session_id == "synthetic-thread"
+            assert (event["status"], event["stop_reason"]) == (result["status"], result["stop_reason"])
+            assert receipt["status"] == result["status"] and receipt["stop_reason"] == result["stop_reason"]
+            assert result["readonly"] and result["result_complete"]
+            if turn == "reject":
+                assert result["status"] == "failed" and result["stop_reason"] == "error"
+                assert "resume rejected" in result["error"] and not result["result_text"]
+                assert "codex exited with code 1" in result["warnings"]
+            else:
+                assert result["status"] == "completed", result["error"]
+                assert result["stop_reason"] == "end_turn" and result["result_text"] == turn
+            ack = await registry.ack_task(sent["task_id"], end_session=turn != "first")
+            assert ack["ok"] and ack["session_ended"] == (turn != "first")
+            assert (await registry.wait_task(sent["task_id"]))["acked"]
+
+        calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text(encoding="utf8").splitlines()]
+        assert [turn for turn, _ in calls] == turns
+        for turn, args in calls:
+            expected = ["exec", "--json", "--ignore-user-config", "-c", 'cli_auth_credentials_store="auto"']
+            if turn == "first":
+                expected.append("--no-subagents")
+            expected += ["--sandbox", "read-only", "--skip-git-repo-check", "--thread-source", "subagent"]
+            expected += ["-C", str(tmp_path.resolve())]
+            if turn != "first":
+                expected += ["-c", "agents.enabled=false"]
+            expected += [
+                "-c",
+                "features.multi_agent_v2=false",
+                "-c",
+                'sandbox_mode="read-only"',
+                "-c",
+                'approval_policy="never"',
+            ]
+            if sys.platform == "win32":
+                expected += ["-c", 'windows.sandbox="mxc"']
+            if turn != "first":
+                expected += ["resume", "synthetic-thread"]
+            assert args == [*expected, "-"]
+    finally:
+        await registry.stop()
+
+
 async def test_readonly_rejected_runtime_is_not_reinvoked(bridge_home, tmp_path, monkeypatch):
     # Capability discovery is stubbed; exercise the real adapter's policy,
     # child launch, stderr and failure delivery. The fixture cannot run Codex.
