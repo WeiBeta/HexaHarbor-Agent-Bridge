@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -135,6 +136,316 @@ def _fixture(home, status=TaskStatus.running):
         created_at=iso(utcnow() - timedelta(days=15)),
     )
     return session.model_dump(mode="json"), task.model_dump(mode="json")
+
+
+@pytest.fixture
+def windows_index(monkeypatch):
+    import agent_bridge.registry as module
+
+    # Inject the Windows retry schedule on POSIX CI without changing global os.name.
+    if os.name != "nt":
+        monkeypatch.setattr(module, "INBOX_READ_DELAYS_SEC", (0.005, 0.01, 0.02), raising=False)
+    return module
+
+
+async def test_event_read_denial_does_not_cancel_or_replay_accepted_turn(
+    bridge_home, tmp_path, monkeypatch, windows_index
+):
+    from types import SimpleNamespace
+
+    from agent_bridge import server
+    from agent_bridge.adapters.fake import FakeAdapter
+    from agent_bridge.models import TurnResult
+
+    registry = Registry.create(bridge_home)
+    live, finish = asyncio.Event(), asyncio.Event()
+    launches = []
+    sample = tmp_path / "synthetic-writeback.txt"
+    proof = uuid.uuid4().hex
+
+    async def controlled(self, session, task):
+        launches.append(task.task_id)
+        live.set()
+        await finish.wait()
+        assert not task.readonly
+        with sample.open("x", encoding="ascii") as handle:
+            handle.write(proof)
+        return TurnResult(text=sample.read_text(encoding="ascii"))
+
+    monkeypatch.setattr(FakeAdapter, "run_turn", controlled)
+    await registry.start()
+    try:
+        posted = await registry.dispatch_task("fake", "ordinary write", str(tmp_path), request_id=str(uuid.uuid4()))
+        tid = posted["task_id"]
+        await asyncio.wait_for(live.wait(), 5)
+        assert await registry.flush_state()
+        path = state_path(bridge_home)
+        original = windows_index.read_json_strict
+        failures = []
+
+        def denied(p, default):
+            if p == path:
+                failure = PermissionError(13, "Permission denied", str(path))
+                assert getattr(failure, "winerror", None) is None
+                failures.append(failure)
+                raise failure
+            return original(p, default)
+
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=registry))
+        with monkeypatch.context() as m:
+            m.setattr(windows_index, "read_json_strict", denied)
+            error = await asyncio.wait_for(server.wait_next_event(ctx, 1), timeout=2)
+            assert error["error_type"] == "PermissionError" and "[Errno 13]" in error["error"]
+            assert 1 < len(failures) <= 4
+            assert registry.tasks[tid].status == TaskStatus.running
+            assert not _read(path)["tasks"][0]["acked"] and launches == [tid] and not sample.exists()
+        # Keep the original client and task alive; only the synthetic read fault changes.
+        finish.set()
+        event = await server.wait_next_event(ctx, 3)
+        assert event["event"] == "task_done" and event["task_id"] == tid and not event["acked"]
+        assert (await server.get_result(ctx, tid))["result_text"] == sample.read_text("ascii") == proof
+        assert not (await server.ack_task(ctx, tid))["already_acked"]
+        assert (await registry.list_active_tasks())["tasks"] == []
+        assert launches == [tid] and _read(path)["tasks"][0]["acked"]
+    finally:
+        finish.set()
+        await registry.stop()
+
+
+async def test_event_observes_generation_during_index_retry(bridge_home, tmp_path, monkeypatch, windows_index):
+    from agent_bridge.adapters.fake import FakeAdapter
+    from agent_bridge.models import TurnResult
+
+    r = Registry.create(bridge_home)
+    release = asyncio.Event()
+    committed = threading.Event()
+    path = state_path(bridge_home)
+    original = windows_index.read_json_strict
+    launches = []
+
+    async def commit(self, session, task):
+        launches.append(task.task_id)
+        await release.wait()
+        return TurnResult(text="committed during read")
+
+    monkeypatch.setattr(FakeAdapter, "run_turn", commit)
+    await r.start()
+    try:
+        posted = await r.dispatch_task("fake", "fixture", str(tmp_path))
+        tid = posted["task_id"]
+        assert await r.flush_state()
+        generation = r._any_done_event
+        loop = asyncio.get_running_loop()
+        reads = 0
+
+        def overlap(p, default):
+            nonlocal reads
+            if p != path or (reads and not committed.is_set()):
+                return original(p, default)
+            reads += 1
+            if reads == 1:
+                # Deliver the completion while the event reader still owns the old snapshot.
+                snapshot = original(p, default)
+                assert snapshot["tasks"][0]["status"] in ("queued", "running")
+                loop.call_soon_threadsafe(release.set)
+                assert committed.wait(5)
+                return snapshot
+            if reads == 2:
+                raise PermissionError(13, "Permission denied", str(path))
+            return original(p, default)
+
+        async def observe_commit():
+            await generation.wait()
+            committed.set()
+
+        observer = asyncio.create_task(observe_commit())
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(windows_index, "read_json_strict", overlap)
+                event = await asyncio.wait_for(r.wait_next_event(3), timeout=0.9)
+            assert event["task_id"] == tid and event["status"] == "completed"
+            assert event["result_preview"] == "committed during read" and event["unacked_remaining"] == 0
+            assert launches == [tid] and reads >= 3
+            assert not (await r.ack_task(tid))["already_acked"]
+        finally:
+            committed.set()
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
+    finally:
+        release.set()
+        await r.stop()
+
+
+async def test_locked_inbox_recheck_retries_only_read_before_recovery(bridge_home, monkeypatch, windows_index):
+    r = Registry.create(bridge_home)
+    await r.start()
+    session, row = _fixture(bridge_home)
+    row.update(inbox_home=r._inbox_home, owner_pid=1234, owner_create_time=10.0, settled=False)
+    path = state_path(bridge_home)
+    atomic_write_json(path, {"sessions": [session], "tasks": [row]})
+    strict = windows_index.read_json_strict
+    recover = r._recover_locked
+    attempts, recoveries = [], []
+
+    def transient(p, default):
+        if p == path:
+            attempts.append(p)
+            if len(attempts) == 2:
+                raise PermissionError(13, "Permission denied", str(path))
+        return strict(p, default)
+
+    def publish(*args, **kwargs):
+        recoveries.append(kwargs["candidates"])
+        return recover(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(windows_index, "owner_exit_confirmed", lambda pid, birth: pid == 1234)
+            m.setattr(windows_index, "read_json_strict", transient)
+            m.setattr(r, "_recover_locked", publish)
+            first = await r.wait_next_event(2)
+            assert first["task_id"] == row["task_id"] and first["stop_reason"] == "needs_verification"
+            assert len(attempts) == 3 and recoveries == [{row["task_id"]}]
+            assert not (await r.ack_task(row["task_id"]))["already_acked"]
+            assert (await r.list_active_tasks())["tasks"] == []
+            assert recoveries == [{row["task_id"]}]
+    finally:
+        await r.stop()
+
+
+@pytest.mark.parametrize(
+    "denial", [PermissionError(13, "access denied"), OSError(5, "I/O"), json.JSONDecodeError("bad", "", 0)]
+)
+async def test_inbox_does_not_retry_other_errors(bridge_home, monkeypatch, windows_index, denial):
+    r = Registry.create(bridge_home)
+    await r.start()
+    try:
+        # The explicit access-denied code must not be labelled a sharing violation.
+        if isinstance(denial, PermissionError):
+            denial.winerror = 5
+        attempts = []
+
+        def fault(path, default):
+            attempts.append(path)
+            raise denial
+
+        with monkeypatch.context() as m, pytest.raises(type(denial)) as caught:
+            m.setattr(windows_index, "read_json_strict", fault)
+            await r.wait_next_event(1)
+        assert caught.value is denial and attempts == [state_path(bridge_home)]
+    finally:
+        await r.stop()
+
+
+async def test_inbox_retry_respects_deadline_and_preserves_read_error(bridge_home, monkeypatch, windows_index):
+    from types import SimpleNamespace
+
+    r = Registry.create(bridge_home)
+    await r.start()
+    calls = []
+    failure = PermissionError(13, "index denied")
+
+    def deny(path, default):
+        calls.append(path)
+        raise failure
+
+    try:
+        # Exhaust the remaining event budget in the executor before the first retry.
+        with monkeypatch.context() as m, pytest.raises(PermissionError) as caught:
+            clock = SimpleNamespace(monotonic=lambda: 0.9999 if calls else 0.0, sleep=pytest.fail, time=time.time)
+            m.setattr(windows_index, "time", clock)
+            m.setattr(windows_index, "read_json_strict", deny)
+            await r.wait_next_event(1)
+        assert caught.value is failure and calls == [state_path(bridge_home)]
+    finally:
+        await r.stop()
+
+
+@pytest.mark.parametrize("winerror", [None, 32, 33])
+async def test_inbox_retry_rereads_committed_ack_and_home(bridge_home, monkeypatch, windows_index, winerror):
+    r = Registry.create(bridge_home)
+    await r.start()
+    try:
+        session, row = _fixture(bridge_home, TaskStatus.completed)
+        row.update(
+            inbox_home=r._inbox_home,
+            created_at=iso(),
+            finished_at=iso(),
+            settled=True,
+            acked=False,
+            metadata={"source": "synthetic"},
+        )
+        path = state_path(bridge_home)
+        stale = {**row, "task_id": "task_acked"}
+        foreign = {**row, "task_id": "task_foreign", "inbox_home": "other-home"}
+        atomic_write_json(path, {"sessions": [session], "tasks": [stale]})
+        real = windows_index.read_json_strict
+        reads = []
+
+        def replace(p, default):
+            reads.append(p)
+            if len(reads) == 1:
+                # A sibling publishes a different generation while this read fails.
+                atomic_write_json(p, {"sessions": [session], "tasks": [{**stale, "acked": True}, foreign, row]})
+                fault = PermissionError(13, "Permission denied", str(p))
+                if winerror is not None:
+                    fault.winerror = winerror
+                raise fault
+            return real(p, default)
+
+        with monkeypatch.context() as m:
+            m.setattr(windows_index, "read_json_strict", replace)
+            event = await r.wait_next_event(1)
+        assert reads == [path, path]
+        assert event["task_id"] == row["task_id"] and event["unacked_remaining"] == 0
+        assert not (await r.ack_task(row["task_id"]))["already_acked"]
+        assert (await r.list_active_tasks())["tasks"] == []
+        assert {t["task_id"] for t in _read(path)["tasks"] if not t["acked"]} == {"task_foreign"}
+    finally:
+        await r.stop()
+
+
+async def test_locked_inbox_recheck_failure_cannot_replay_recovery(bridge_home, monkeypatch, windows_index):
+    r = Registry.create(bridge_home)
+    await r.start()
+    session, row = _fixture(bridge_home)
+    row.update(inbox_home=r._inbox_home, owner_pid=1234, owner_create_time=10.0, settled=False)
+    path = state_path(bridge_home)
+    atomic_write_json(path, {"sessions": [session], "tasks": [row]})
+    before = path.read_bytes()
+    original = windows_index.read_json_strict
+    calls = []
+    denied = PermissionError(13, "persistent read denial", str(path))
+
+    def cannot_read(p, default):
+        calls.append(p)
+        if len(calls) > 1:
+            raise denied
+        return original(p, default)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(windows_index, "owner_exit_confirmed", lambda pid, birth: pid == 1234)
+            m.setattr(windows_index, "read_json_strict", cannot_read)
+            m.setattr(r, "_recover_locked", lambda *a, **kw: pytest.fail("no readable locked snapshot"))
+            with pytest.raises(PermissionError) as caught:
+                await r.wait_next_event(1)
+            assert caught.value is denied and calls == [path] * 3
+            assert path.read_bytes() == before and not receipt_path(row["task_id"], bridge_home).exists()
+            publications = []
+
+            def write_fault(*args, **kwargs):
+                publications.append(kwargs["candidates"])
+                raise PermissionError(13, "publishing receipt")
+
+            m.setattr(windows_index, "read_json_strict", original)
+            m.setattr(r, "_recover_locked", write_fault)
+            with pytest.raises(PermissionError, match="publishing receipt"):
+                await r.wait_next_event(1)
+            assert publications == [{row["task_id"]}]
+            assert path.read_bytes() == before
+    finally:
+        await r.stop()
 
 
 async def test_legacy_recovery_window_starts_now_no_history_replay(bridge_home):

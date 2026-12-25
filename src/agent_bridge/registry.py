@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -133,6 +134,7 @@ STALL_CANCEL_GRACE_SEC = 15
 STATE_WRITE_ATTEMPTS = 5
 STATE_WRITE_RETRY_BASE_SEC = 0.05
 STATE_LOCK_TIMEOUT_SEC = 15.0
+INBOX_READ_DELAYS_SEC = (0.005, 0.01, 0.02) if os.name == "nt" else ()
 INBOX_RETAIN_SEC = 14 * 86400
 # flush_state() waits for the saves issued at call time and returns whether
 # that generation reached disk; start()/stop() raise on False, wait_task
@@ -181,6 +183,26 @@ def _tail(text: str, limit: int = RESULT_TAIL) -> str:
 def _request_fingerprint(request: tuple) -> str:
     blob = json.dumps(list(request), ensure_ascii=False, default=str, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _read_inbox_state(path: Path, deadline: float | None, *, locked: bool = False) -> dict:
+    # On Windows an open during index replacement can surface as bare EACCES
+    # without a WinError. This is ambiguous, so bound the re-read even for a
+    # permanent denial. Under the writer lock allow only the shortest delay.
+    delays = INBOX_READ_DELAYS_SEC[:1] if locked else INBOX_READ_DELAYS_SEC
+    for delay in delays:
+        try:
+            return read_json_strict(path, {})
+        except PermissionError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in (32, 33) and not (winerror is None and exc.errno == errno.EACCES):
+                raise
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                raise
+            time.sleep(delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+    return read_json_strict(path, {})
 
 
 def _decode_task(raw: dict) -> Task:
@@ -2443,7 +2465,7 @@ class Registry:
                     # cancellation, process or session ownership by waiting.
                     while self._task_pending(task):
                         changed = self._any_done_event
-                        await self._read_inbox(task.agent)
+                        await self._read_inbox(task.agent, deadline=deadline)
                         task = self._require_task(task_id, allow_disk=True)
                         if not self._task_pending(task):
                             break
@@ -2646,17 +2668,20 @@ class Registry:
         since = raw.get("finished_at") if interrupted else raw.get("created_at")
         return _session_last_active_ts(since or raw.get("created_at", "")) >= cutoff
 
-    async def _read_inbox(self, filter_agent: str | None = None) -> list[Task]:
-        rows, recovered = await asyncio.to_thread(self._inbox_rows, filter_agent)
+    async def _read_inbox(self, filter_agent: str | None = None, *, deadline: float | None = None) -> list[Task]:
+        rows, recovered = await asyncio.to_thread(self._inbox_rows, filter_agent, deadline=deadline)
         if recovered:
             self._published.update(recovered)
             self._any_done_event.set()
             self._any_done_event = asyncio.Event()
         return rows
 
-    def _inbox_rows(self, filter_agent: str | None = None) -> tuple[list[Task], set[str]]:
+    def _inbox_rows(
+        self, filter_agent: str | None = None, *, deadline: float | None = None
+    ) -> tuple[list[Task], set[str]]:
         # Read the atomically replaced index, not an old owner's cached ack.
-        disk = read_json_strict(state_path(self.home), {})
+        path = state_path(self.home)
+        disk = _read_inbox_state(path, deadline)
         enabled = self._active_agents()
         # Keep ordinary reads lock-free. A snapshot is only a hint: the
         # writer may settle, the PID may change or a sibling may win the lock.
@@ -2670,9 +2695,11 @@ class Registry:
         }
         recovered: set[str] = set()
         if candidates:
-            path = state_path(self.home)
-            with file_lock(path.with_name(f"{path.name}.lock"), timeout_sec=STATE_LOCK_TIMEOUT_SEC):
-                disk = read_json_strict(path, {})
+            timeout = STATE_LOCK_TIMEOUT_SEC
+            if deadline is not None:
+                timeout = min(timeout, max(0.0, deadline - time.monotonic()))
+            with file_lock(path.with_name(f"{path.name}.lock"), timeout_sec=timeout):
+                disk = _read_inbox_state(path, deadline, locked=True)
                 if self._slot_rotation or "agy_slot_epoch" in disk or "agy_binding_release_epochs" in disk:
                     validate_slot_state(disk)
                 recovered = self._recover_locked(disk, startup=False, candidates=candidates)
@@ -2726,7 +2753,7 @@ class Registry:
             # disk read sets this event even if another waiter already woke up.
             changed = self._any_done_event
             self.touch_activity()
-            rows = await self._read_inbox(filter_agent)
+            rows = await self._read_inbox(filter_agent, deadline=deadline)
             ready = [t for t in rows if t.status in TERMINAL_STATUSES]
             active = len(rows) - len(ready)
             if ready:
