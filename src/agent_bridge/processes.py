@@ -279,6 +279,26 @@ def drop_pid(home, session_id: str) -> None:
     _update_pids(home, mutate)
 
 
+def owner_exit_confirmed(pid: int | None, create_time: float | None) -> bool:
+    """Only a missing process or a reused PID proves that this writer is gone."""
+    if (
+        type(pid) is not int
+        or pid <= 0
+        or not isinstance(create_time, (int, float))
+        or not 0 < create_time < float("inf")
+    ):
+        return False
+    try:
+        actual = psutil.Process(pid).create_time()
+        return 0 < actual < float("inf") and abs(actual - create_time) >= 1.0
+    except psutil.ZombieProcess:
+        return False
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def owner_alive(pid: int | None, create_time: float | None) -> bool:
     if not isinstance(pid, int):
         return False

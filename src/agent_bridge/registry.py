@@ -68,7 +68,13 @@ from agent_bridge.persist import (
     read_json_strict,
 )
 from agent_bridge.probes import probe_agent
-from agent_bridge.processes import count_sibling_servers, owner_alive, process_create_time, reap_orphans
+from agent_bridge.processes import (
+    count_sibling_servers,
+    owner_alive,
+    owner_exit_confirmed,
+    process_create_time,
+    reap_orphans,
+)
 from agent_bridge.quota import QuotaCache, fetch_quota, looks_like_quota_error, provider_table, unknown_quota
 from agent_bridge.transcript import (
     append_event,
@@ -218,6 +224,9 @@ class Registry:
         self._cancel_requested: set[str] = set()
         self._lock = asyncio.Lock()
         self._launched: set[str] = set()
+        self._staged_receipts: set[str] = set()
+        self._sibling_sessions: set[str] = set()
+        self._sibling_tasks: set[str] = set()
         self._published: set[str] = set()
         self._any_done_event = asyncio.Event()
         self._inbox_home = hashlib.sha256(os.path.normcase(str(home.resolve())).encode("utf-8")).hexdigest()[:24]
@@ -271,7 +280,7 @@ class Registry:
             return False
         if self._is_mine(owner_pid, owner_create_time):
             return False
-        return owner_alive(owner_pid, owner_create_time)
+        return owner_alive(owner_pid, owner_create_time) or not owner_exit_confirmed(owner_pid, owner_create_time)
 
     def _merge_owned(
         self,
@@ -305,6 +314,14 @@ class Registry:
                         if raw.get(field):
                             mine[key][field] = True
             if self._is_mine(owner_pid, owner_create_time):
+                # A second reader can share a process with a live writer but
+                # has no adapter or worker for its unfinished records.
+                if key not in mine and (
+                    (id_key == "task_id" and key in self._sibling_tasks)
+                    or (id_key == "session_id" and key in self._sibling_sessions)
+                    or (id_key == "request_id" and raw.get("task_id") in self._sibling_tasks)
+                ):
+                    merged[key] = raw
                 continue
             foreign = self._foreign_live(owner_pid, owner_create_time)
             if foreign and key in mine and (raw.get("agy_project_id") or mine[key].get("agy_project_id")):
@@ -343,6 +360,9 @@ class Registry:
         return {
             "sessions": [s.model_dump(mode="json") for s in self.sessions.values()],
             "tasks": [self._state_task_row(t) for t in self.tasks.values()],
+            # A generation can be coalesced into a newer save. Include every
+            # staged receipt until the corresponding state commit has completed.
+            "staged": [{"task_id": tid} for tid in self._staged_receipts],
             "requests": request_rows,
         }
 
@@ -498,6 +518,15 @@ class Registry:
                             "requests": requests,
                         },
                     )
+                    staged = {row["task_id"] for row in own.get("staged", [])}
+                    if staged:
+                        published = []
+                        for row in tasks:
+                            if row["task_id"] in staged and row.get("settled"):
+                                receipt = self._publish_receipt(row)
+                                if receipt is not None:
+                                    published.append(receipt)
+                        own["published_receipts"] = published
                     # Publish according to the committed rows. A stale snapshot
                     # can contain records already settled or acked by a sibling.
                     own["tasks"] = [
@@ -551,6 +580,9 @@ class Registry:
                 log.exception("could not write state.json")
                 return
             self._flushed_gen = gen
+            self._staged_receipts.difference_update(row["task_id"] for row in own.get("staged", []))
+            for receipt in own.get("published_receipts", []):
+                self._enqueue_billing(receipt)
             if any(
                 row.get("settled") and not row.get("acked") and row["task_id"] not in self._published
                 for row in own["tasks"]
@@ -636,7 +668,102 @@ class Registry:
         except asyncio.CancelledError:
             raise
 
-    def _load_state(self) -> dict[str, Any]:
+    @staticmethod
+    def _unfinished(row: dict) -> bool:
+        return row.get("status") not in TERMINAL_STATUSES or not row.get("settled", True)
+
+    def _interrupted(self, row: dict, *, startup: bool) -> bool:
+        if not self._unfinished(row) or row.get("inbox_home") not in (None, self._inbox_home):
+            return False
+        if not startup and row.get("inbox_home") != self._inbox_home:
+            return False
+        pid, created = row.get("owner_pid"), row.get("owner_create_time")
+        if pid is None and created is None:
+            # Only the cold loader adopts pre-ownership records. A missing
+            # identity in the live protocol does not prove the writer died.
+            return startup and not row.get("inbox_home")
+        return not self._is_mine(pid, created) and owner_exit_confirmed(pid, created)
+
+    def _pending_receipt_ids(self) -> set[str]:
+        return {f.name.removesuffix(".json.pending") for f in (self.home / "receipts").glob("*.json.pending")}
+
+    def _recover_locked(self, disk: dict, *, startup: bool, candidates: set[str] | None = None) -> set[str]:
+        """Recheck ownership on the locked snapshot. No restart or worker action here."""
+        sessions = {s["session_id"]: s for s in disk.get("sessions") or [] if isinstance(s, dict)}
+        recovered = []
+        staged = self._pending_receipt_ids()
+        for row in disk.get("tasks") or []:
+            if not isinstance(row, dict):
+                continue
+            if candidates is not None and row.get("task_id") not in candidates:
+                continue
+            if row.get("inbox_home") not in (None, self._inbox_home):
+                continue
+            if not self._unfinished(row):
+                # Upgrade the old crash shape as well: a restart may already
+                # have settled the index while leaving a premature public file.
+                if (
+                    startup
+                    and row.get("error") == "bridge_restarted"
+                    and row.get("stop_reason") == "needs_verification"
+                ):
+                    self._repair_legacy_receipt(row, sessions.get(row["session_id"]))
+                if row.get("task_id") in staged:
+                    self._publish_receipt(row)
+                continue
+            if not self._interrupted(row, startup=startup):
+                continue
+            task = _decode_task(row)
+            task.status = TaskStatus.failed
+            task.stop_reason = "needs_verification"
+            task.acked = False
+            task.acked_at = None
+            task.settled = True
+            task.last_active_step = task.last_active_step or ("running" if task.started_at else "queued")
+            task.error = "bridge_restarted"
+            task.finished_at = iso()
+            if task.files_changed_state == FilesChangedState.pending:
+                task.files_changed_state = (
+                    FilesChangedState.collected
+                    if task.files_changed or task.files_changed_total > 0
+                    else FilesChangedState.unavailable
+                )
+            session_row = sessions.get(task.session_id)
+            session = Session.model_validate(session_row) if session_row else None
+            self._interrupted_receipt(task, session)
+            row.update(self._state_task_row(task))
+            recovered.append(row)
+        if recovered:
+            atomic_write_json(state_path(self.home), disk)
+            for row in recovered:
+                self._publish_receipt(row)
+        return {row["task_id"] for row in recovered}
+
+    def _repair_legacy_receipt(self, row: dict, session_row: dict | None) -> None:
+        dest = receipt_path(row["task_id"], self.home)
+        try:
+            existing = read_json_strict(dest, None)
+        except ValueError:
+            return
+        if not isinstance(existing, dict) or existing.get("task_id") != row["task_id"]:
+            return
+        if all(existing.get(key) == row.get(key) for key in ("status", "stop_reason")):
+            return
+        task = _decode_task(row)
+        session = Session.model_validate(session_row) if session_row else None
+        self._interrupted_receipt(task, session)
+        self._publish_receipt(row)
+
+    def _interrupted_receipt(self, task: Task, session: Session | None) -> None:
+        # Pre-staging versions may already have exposed success for an
+        # unsettled turn. Keep the exact bytes outside the *.json export set.
+        dest = receipt_path(task.task_id, self.home)
+        for path in (dest, dest.with_suffix(".json.pending")):
+            if path.exists():
+                os.replace(path, dest.with_suffix(f".uncommitted-{uuid.uuid4().hex}"))
+        atomic_write_json(dest.with_suffix(".json.pending"), self._receipt_payload(task, session))
+
+    def _load_state(self, *, startup: bool = False) -> dict[str, Any]:
         """Read state.json, isolating unparsable data instead of deadlocking on it.
 
         _write_state refuses to treat invalid JSON as empty, so a corrupt file is
@@ -670,6 +797,10 @@ class Registry:
                 log.warning("moved unreadable %s to %s; starting from empty state", path, quarantine)
                 self._state_quarantined = True
                 return {}
+            if startup and isinstance(payload, dict):
+                if "agy_slot_epoch" in payload or "agy_binding_release_epochs" in payload:
+                    validate_slot_state(payload)
+                self._recover_locked(payload, startup=True)
         if not isinstance(payload, dict):
             log.warning("ignoring non-object %s; starting from empty state", path)
             return {}
@@ -679,12 +810,12 @@ class Registry:
         self._stopping = False
         install_host_env(self.config.env)
         reap_orphans(self.home)
-        payload = self._load_state()
+        payload = await asyncio.to_thread(self._load_state, startup=True)
         pending_sessions = {
             row["session_id"]
             for row in payload.get("tasks") or []
             if isinstance(row, dict)
-            and row.get("status") in (TaskStatus.queued, TaskStatus.running)
+            and (self._unfinished(row) or row.get("error") == "bridge_restarted")
             and isinstance(row.get("session_id"), str)
         }
         foreign_task_ids = {
@@ -692,11 +823,14 @@ class Registry:
             for raw in payload.get("tasks") or []
             if isinstance(raw, dict)
             and isinstance(raw.get("task_id"), str)
-            and self._foreign_live(raw.get("owner_pid"), raw.get("owner_create_time"))
+            and (self._unfinished(raw) or self._foreign_live(raw.get("owner_pid"), raw.get("owner_create_time")))
         }
+        held_sessions = {raw["session_id"] for raw in payload.get("tasks") or [] if self._unfinished(raw)}
+        self._sibling_sessions = held_sessions
+        self._sibling_tasks = foreign_task_ids
         for raw in payload.get("sessions") or []:
             session = Session.model_validate(raw)
-            if self._foreign_live(session.owner_pid, session.owner_create_time):
+            if session.session_id in held_sessions or self._foreign_live(session.owner_pid, session.owner_create_time):
                 continue
             self._stamp_owner(session)
             if session.proc_state in {ProcState.busy, ProcState.spawning, ProcState.ready}:
@@ -707,22 +841,9 @@ class Registry:
             self.sessions[session.session_id] = session
         for raw in payload.get("tasks") or []:
             task = _decode_task(raw)
-            if self._foreign_live(task.owner_pid, task.owner_create_time):
+            if task.task_id in foreign_task_ids:
                 continue
             self._stamp_owner(task)
-            if task.status not in TERMINAL_STATUSES or not task.settled:
-                task.status = TaskStatus.failed
-                task.stop_reason = "needs_verification"
-                task.acked = False
-                task.acked_at = None
-                task.settled = True
-                task.last_active_step = task.last_active_step or ("running" if task.started_at else "queued")
-                task.error = "bridge_restarted"
-                task.finished_at = iso()
-                if (recovered := self.sessions.get(task.session_id)) and not receipt_path(
-                    task.task_id, self.home
-                ).exists():
-                    await self._persist_receipt(task, recovered)
             if task.files_changed_state == FilesChangedState.pending and task.status in TERMINAL_STATUSES:
                 task.files_changed_state = (
                     FilesChangedState.collected
@@ -1496,10 +1617,10 @@ class Registry:
                 flush_session(session.session_id, self.home)
             except OSError:
                 log.exception("could not flush transcript for task %s", task.task_id)
-            try:
-                await self._finish_receipt(task, session)
-            finally:
-                self._bg.pop(task_id, None)
+            # The worker and final snapshot are finished. Transfer ownership
+            # to the shielded receipt writer before signalling any waiter.
+            self._bg.pop(task_id, None)
+            await self._finish_receipt(task, session)
             duration_ms = int((time.monotonic() - started_monotonic) * 1000)
             log_method = log.warning if task.status == TaskStatus.failed else log.info
             log_method(
@@ -1646,15 +1767,15 @@ class Registry:
             else:
                 log.info("removed orphan result %s (no task row)", orphan.name)
 
-    def _receipt_payload(self, task: Task, session: Session) -> dict[str, Any]:
+    def _receipt_payload(self, task: Task, session: Session | None) -> dict[str, Any]:
         res_file = result_path(task.task_id, self.home)
         return {
             "task_id": task.task_id,
             "session_id": task.session_id,
-            "native_session_id": session.native_session_id,
+            "native_session_id": session.native_session_id if session else None,
             "agent": task.agent,
             "cwd": task.cwd,
-            "title": session.title,
+            "title": session.title if session else None,
             "status": task.status.value,
             "stop_reason": task.stop_reason,
             "metadata": dict(task.metadata),
@@ -1701,20 +1822,23 @@ class Registry:
     async def _persist_and_signal(self, task: Task, session: Session) -> None:
         try:
             payload = await self._persist_receipt(task, session)
+            if payload is not None:
+                self._staged_receipts.add(task.task_id)
+            task.settled = True
+            self.save()
+            self._done[task.task_id].set()
+            # Direct finalizers (including cancellation) must also wait for
+            # the canonical receipt before returning to their caller.
+            await self.flush_state()
         finally:
             self._receipt_writes.pop(task.task_id, None)
-        task.settled = True
-        self._done[task.task_id].set()
-        try:
-            self.save()
-        finally:
-            if payload is not None:
-                self._enqueue_billing(payload)
 
     async def _persist_receipt(self, task: Task, session: Session) -> dict[str, Any] | None:
         if task.status not in TERMINAL_STATUSES:
             return None
-        dest = receipt_path(task.task_id, self.home)
+        # Only state.json can commit a terminal outcome. Receipt readers
+        # and the ledger must not see success between staging and that commit.
+        dest = receipt_path(task.task_id, self.home).with_suffix(".json.pending")
         try:
             payload = self._receipt_payload(task, session)
             await asyncio.to_thread(atomic_write_json, dest, payload)
@@ -1722,6 +1846,31 @@ class Registry:
             log.exception("could not persist receipt for task %s", task.task_id)
             return None
         return payload
+
+    def _publish_receipt(self, row: dict) -> dict[str, Any] | None:
+        """Finish the committed generation, including a restart after state replacement."""
+        dest = receipt_path(row["task_id"], self.home)
+        staged = dest.with_suffix(".json.pending")
+        try:
+            payload = read_json_strict(staged, None)
+            if payload is None:
+                return None
+            if (
+                not isinstance(payload, dict)
+                or dest.exists()
+                or any(
+                    payload.get(k) != row.get(k)
+                    for k in ("task_id", "session_id", "status", "stop_reason", "finished_at")
+                )
+            ):
+                # A different settlement won. Never export the losing draft.
+                os.replace(staged, dest.with_suffix(f".uncommitted-{uuid.uuid4().hex}"))
+                return None
+            os.replace(staged, dest)
+            return payload
+        except (OSError, ValueError):
+            log.exception("could not publish receipt for task %s", row["task_id"])
+            return None
 
     def _enqueue_billing(self, payload: dict[str, Any]) -> None:
         # Receipt order is also turn order for a session. Only one ledger
@@ -1867,12 +2016,9 @@ class Registry:
                 # every session that ever had an inbox envelope.
                 cutoff = time.time() - INBOX_RETAIN_SEC
                 waiting = {
-                    task.task_id
-                    for task in self.tasks.values()
-                    if not task.acked
-                    and task.settled
-                    and _session_last_active_ts(task.created_at) >= cutoff
-                    and (task.metadata or task.stop_reason == "needs_verification")
+                    row["task_id"]
+                    for row in disk_tasks
+                    if row["task_id"] in self.tasks and self._delivery_open(row, cutoff)
                 }
                 waiting_sessions = {self.tasks[tid].session_id for tid in waiting}
                 drop_sessions = self._expired_sessions(released | foreign_sessions | waiting_sessions)
@@ -2356,10 +2502,49 @@ class Registry:
             "other_live_instances": await self._sibling_count(refresh=True),
         }
 
-    def _inbox_rows(self, filter_agent: str | None = None) -> list[Task]:
+    def _delivery_open(self, raw: dict, cutoff: float) -> bool:
+        """Use the same delivery horizon for history retention and the inbox."""
+        if self._unfinished(raw) or raw.get("acked", True):
+            return False
+        if raw.get("inbox_home") not in (None, self._inbox_home):
+            return False
+        interrupted = raw.get("stop_reason") == "needs_verification"
+        if raw["task_id"] not in self._launched and not raw.get("metadata") and not interrupted:
+            return False
+        # An old in-flight turn was only made deliverable when recovery ran.
+        since = raw.get("finished_at") if interrupted else raw.get("created_at")
+        return _session_last_active_ts(since or raw.get("created_at", "")) >= cutoff
+
+    async def _read_inbox(self, filter_agent: str | None = None) -> list[Task]:
+        rows, recovered = await asyncio.to_thread(self._inbox_rows, filter_agent)
+        if recovered:
+            self._published.update(recovered)
+            self._any_done_event.set()
+            self._any_done_event = asyncio.Event()
+        return rows
+
+    def _inbox_rows(self, filter_agent: str | None = None) -> tuple[list[Task], set[str]]:
         # Read the atomically replaced index, not an old owner's cached ack.
         disk = read_json_strict(state_path(self.home), {})
         enabled = self._active_agents()
+        # Keep ordinary reads lock-free. A snapshot is only a hint: the
+        # writer may settle, the PID may change or a sibling may win the lock.
+        pending = self._pending_receipt_ids()
+        candidates = {
+            raw["task_id"]
+            for raw in disk.get("tasks", [])
+            if raw["agent"] in enabled
+            and (filter_agent is None or raw["agent"] == filter_agent)
+            and (self._interrupted(raw, startup=False) or (raw["task_id"] in pending and not self._unfinished(raw)))
+        }
+        recovered: set[str] = set()
+        if candidates:
+            path = state_path(self.home)
+            with file_lock(path.with_name(f"{path.name}.lock"), timeout_sec=STATE_LOCK_TIMEOUT_SEC):
+                disk = read_json_strict(path, {})
+                if self._slot_rotation or "agy_slot_epoch" in disk or "agy_binding_release_epochs" in disk:
+                    validate_slot_state(disk)
+                recovered = self._recover_locked(disk, startup=False, candidates=candidates)
         rows = []
         cutoff = time.time() - INBOX_RETAIN_SEC
         for raw in disk.get("tasks", []):
@@ -2367,16 +2552,10 @@ class Registry:
                 continue
             if raw["agent"] not in enabled or (filter_agent is not None and raw["agent"] != filter_agent):
                 continue
-            if raw["status"] in TERMINAL_STATUSES:
-                if not raw.get("settled", True) or raw.get("acked", True):
-                    continue
-                if raw["task_id"] not in self._launched and (
-                    _session_last_active_ts(raw.get("created_at", "")) < cutoff
-                    or (not raw.get("metadata") and raw.get("stop_reason") != "needs_verification")
-                ):
-                    continue
+            if raw["status"] in TERMINAL_STATUSES and not self._delivery_open(raw, cutoff):
+                continue
             rows.append(_decode_task(raw))
-        return rows
+        return rows, recovered
 
     @staticmethod
     def _inbox_item(task: Task) -> dict:
@@ -2395,7 +2574,7 @@ class Registry:
         }
 
     async def list_active_tasks(self, include_unacked: bool = True) -> dict:
-        rows = await asyncio.to_thread(self._inbox_rows)
+        rows = await self._read_inbox()
         items = []
         for task in rows:
             if task.status in TERMINAL_STATUSES and not include_unacked:
@@ -2415,7 +2594,7 @@ class Registry:
             # disk read sets this event even if another waiter already woke up.
             changed = self._any_done_event
             self.touch_activity()
-            rows = await asyncio.to_thread(self._inbox_rows, filter_agent)
+            rows = await self._read_inbox(filter_agent)
             ready = [t for t in rows if t.status in TERMINAL_STATUSES]
             active = len(rows) - len(ready)
             if ready:

@@ -11,6 +11,16 @@ from typing import Any
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import TERMINAL_STATUSES, Task
 
+_CODEX_TOOL_TYPES = {
+    "command_execution",
+    "mcp_tool_call",
+    "file_change",
+    "dynamic_tool_call",
+    "web_search",
+    "collab_tool_call",
+    "tool_call",
+}
+
 _DURATION = re.compile(
     r"\b(?:resets?\s+in|retry[- ]after\s*:?)\s*(?:(\d{1,6})\s*h(?:ours?)?\s*)?"
     r"(?:(\d{1,6})\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d{1,6})\s*s(?:ec(?:ond)?s?)?)?(?!\w)",
@@ -54,7 +64,27 @@ class ToolWatch:
         if self.task._progress is not None:
             self.task._progress()
 
-    def completed(self, name: str, args: Any, failed: bool, call_id: Any = None) -> None:
+    def truncated_tool(self, raw: str) -> bool:
+        """Recognise a broken tool frame without logging its partial arguments."""
+        if not raw.lstrip().startswith("{"):
+            return False
+        # Bound the search to the header. Ignore names and values embedded
+        # in a partially written command or argument object.
+        header = re.split(r'"(?:parameters|arguments|command|input)"\s*:', raw[:4096], maxsplit=1)[0]
+        tags = re.findall(r'"(?:type|event|step_type)"\s*:\s*"([\w.]+)"', header)
+        kind = next((tag for tag in tags if tag in _CODEX_TOOL_TYPES), None)
+        if not (
+            (kind and ("item.started" in tags or "item.completed" in tags))
+            or "tool" in tags
+            or "tool_call" in tags
+            or ("step_update" in tags and '"tool_info"' in header)
+        ):
+            return False
+        name = re.search(r'"(?:tool|name)"\s*:\s*"([\w.-]{1,64})"', header)
+        self.started(name[1] if name else kind or "tool")
+        return True
+
+    def completed(self, name: str, args: Any, failed: bool, call_id: Any = None, *, server: str | None = None) -> None:
         if self.task.status in TERMINAL_STATUSES:
             return
         if isinstance(call_id, str) and call_id:
@@ -66,7 +96,7 @@ class ToolWatch:
                 args = json.loads(args)
             except ValueError:
                 args = args.strip()
-        signature = json.dumps([name, args], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        signature = json.dumps([server, name, args], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
         digest = hashlib.sha256(signature.encode()).digest()
         self.count += 1
         self.failures = self.failures + 1 if failed else 0
@@ -96,15 +126,7 @@ class ToolWatch:
         if not isinstance(item, dict):
             return
         kind = str(item.get("type") or "")
-        if kind not in {
-            "command_execution",
-            "mcp_tool_call",
-            "file_change",
-            "dynamic_tool_call",
-            "web_search",
-            "collab_tool_call",
-            "tool_call",
-        }:
+        if kind not in _CODEX_TOOL_TYPES:
             return
         if obj["type"] == "item.started":
             self.started(str(item.get("tool") or item.get("name") or kind))
@@ -117,11 +139,14 @@ class ToolWatch:
             or item.get("exit_code") not in (None, 0)
             or (isinstance(result, dict) and (result.get("isError") or result.get("is_error")))
         )
-        self.completed(str(item.get("tool") or item.get("name") or kind), args, failed, item.get("id"))
+        server = item.get("server") if kind == "mcp_tool_call" else None
+        self.completed(str(item.get("tool") or item.get("name") or kind), args, failed, item.get("id"), server=server)
 
     def agy(self, step: dict[str, Any]) -> None:
         info = step.get("tool_info")
         if not isinstance(info, dict):
+            # An early frame can identify the tool step before its details.
+            self.started(str(step.get("tool_name") or "tool"))
             return
         status = str(step.get("status") or info.get("status") or "").lower()
         if status in {"running", "pending", "in_progress", "started", "streaming"} and not info.get("error"):

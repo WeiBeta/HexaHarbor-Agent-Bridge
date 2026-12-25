@@ -73,11 +73,17 @@ async def test_pruning_drops_binding(bridge_home, tmp_path, monkeypatch):
     try:
         first = await registry.dispatch_task(**args)
         await registry.wait_task(first["task_id"], timeout_sec=5)
+        turns = [first["task_id"]]
         for message in ("two", "three"):
             next_task = await registry.dispatch_task(
                 agent="fake", message=message, cwd=str(tmp_path), session_id=first["session_id"]
             )
             await registry.wait_task(next_task["task_id"], timeout_sec=5)
+            turns.append(next_task["task_id"])
+        registry._prune()
+        assert (await registry.dispatch_task(**args))["task_id"] == first["task_id"]
+        for tid in turns:
+            await registry.ack_task(tid)
         registry._prune()
         assert first["task_id"] not in registry.tasks
         assert args["request_id"] not in registry._requests

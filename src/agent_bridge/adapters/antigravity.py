@@ -536,6 +536,9 @@ class AgyAdapter(Adapter):
                 try:
                     obj = json.loads(raw)
                 except json.JSONDecodeError:
+                    if watch.truncated_tool(raw):
+                        append_event(session.session_id, "raw", {"truncated_tool": True}, self.home)
+                        continue
                     append_event(session.session_id, "raw", {"text": raw[:2000]}, self.home)
                     text_parts.append(raw)
                     continue
@@ -760,7 +763,7 @@ class AgyAdapter(Adapter):
                 text="".join(text_parts),
                 stop_reason=(
                     "error"
-                    if not (saw_init or text_parts or watch.count) and detail and proc.returncode
+                    if not (saw_init or text_parts or task.last_tool) and detail and proc.returncode
                     else "needs_verification"
                 ),
                 error=error,

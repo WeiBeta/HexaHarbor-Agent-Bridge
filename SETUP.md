@@ -24,6 +24,14 @@ the Carbon orchestrator, not a Neon alias. Catalog availability is not a complet
 
 `dispatch_ticket` combines dispatch, bounded waiting (480 seconds by default), and result collection. Keep its wait below the host MCP timeout. A `timed_out` response does not cancel or restart the worker: use its `task_id` with `wait_task` and `get_result`. While finalization is pending, task status can already be terminal; wait for collection to finish before treating a receipt as available. A retained UUID `request_id` deduplicates identical submissions, not different work tickets.
 
+State settlement commits the outcome before the public receipt appears.
+Read only the final `receipts/<task_id>.json`. A `.json.pending` file is a draft.
+Recovery preserves contradictory drafts or older premature receipts under
+`.uncommitted-<id>` for inspection. If a worker disappears before settlement,
+check the last observed tool and its effects before deciding whether to retry.
+An online inbox reader can detect confirmed writer exits in the same home.
+An inaccessible process or partial owner identity alone cannot establish an exit.
+
 Terminal receipts are written atomically to `$AGENT_BRIDGE_HOME/receipts/<task_id>.json` (default `~/.agent-bridge/receipts/`). A missing `receipt_path` is not evidence that the worker failed or never ran. Results, transcripts, and receipts are **plaintext local files**, not encrypted shadow storage; keep this runtime home outside Git and review any material before sharing it.
 
 For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers. An empty list exposes all configured workers.

@@ -297,12 +297,7 @@ def test_logger_uses_process_id(tmp_path):
 @pytest.mark.parametrize("channel", ["antigravity", "codex"])
 @pytest.mark.parametrize("mode", ["failed", "same", "alternating", "progress", "crash"])
 async def test_real_adapter_stream_interfaces_no_model(bridge_home, tmp_path, monkeypatch, channel, mode):
-    import sys
-
-    from agent_bridge.adapters.antigravity import AgyAdapter
-    from agent_bridge.adapters.codex import CodexAdapter
-
-    # Start only our JSON fixture, through the production stdin/stdout adapters.
+    # Run only a synthetic JSON fixture via both production stream adapters.
     fixture = tmp_path / "emit.py"
     transcript = []
     if channel == "codex":
@@ -336,6 +331,28 @@ async def test_real_adapter_stream_interfaces_no_model(bridge_home, tmp_path, mo
         + ("sys.exit(7)\n" if mode == "crash" else "time.sleep(15)\n" if mode != "progress" else ""),
         encoding="utf8",
     )
+    event, item = await _adapter_fixture(bridge_home, tmp_path, monkeypatch, channel, fixture)
+    if mode == "crash":
+        assert item.status == TaskStatus.failed and item.stop_reason == "needs_verification"
+        assert event["last_tool"] and item.last_active_step
+    elif mode == "progress":
+        assert item.status == TaskStatus.completed
+        if channel == "antigravity":
+            assert item.observed_model == "fixture-id"
+            assert any("step 1" in warn for warn in item.warnings)
+            assert "demo_MARKER" not in str(item.warnings)
+    else:
+        assert item.status == TaskStatus.failed and item.stop_reason == "tool_loop_aborted"
+        assert len(item.warnings) >= 3 and item.last_active_step == f"tool {threshold}"
+        assert "demo_MARKER" not in str(item.warnings)
+
+
+async def _adapter_fixture(bridge_home, tmp_path, monkeypatch, channel, fixture):
+    import sys
+
+    from agent_bridge.adapters.antigravity import AgyAdapter
+    from agent_bridge.adapters.codex import CodexAdapter
+
     monkeypatch.setattr(AgyAdapter, "_build_cmd", lambda *a: [sys.executable, str(fixture)])
     monkeypatch.setattr(CodexAdapter, "_build_cmd", lambda *a: [sys.executable, str(fixture)])
     monkeypatch.setattr("agent_bridge.registry.snapshot_workspace", lambda *a: {})
@@ -348,21 +365,9 @@ async def test_real_adapter_stream_interfaces_no_model(bridge_home, tmp_path, mo
         event = await r.wait_next_event(7)
         assert event["task_id"] == tid
         item = r.tasks[tid]
-        if mode == "crash":
-            assert item.status == TaskStatus.failed and item.stop_reason == "needs_verification"
-            assert event["last_tool"] and item.last_active_step
-        elif mode == "progress":
-            assert item.status == TaskStatus.completed
-            if channel == "antigravity":
-                assert item.observed_model == "fixture-id"
-                assert any("step 1" in warn for warn in item.warnings)
-                assert "demo_MARKER" not in str(item.warnings)
-        else:
-            assert item.status == TaskStatus.failed and item.stop_reason == "tool_loop_aborted"
-            assert len(item.warnings) >= 3 and item.last_active_step == f"tool {threshold}"
-            assert "demo_MARKER" not in str(item.warnings)
         assert receipt_path(tid, bridge_home).exists()
         assert not r._adapters[item.session_id]._procs
+        return event, item
     finally:
         await r.stop()
 
@@ -941,3 +946,77 @@ def test_progress_manifest_no_real_permissions(tmp_path):
     with pytest.raises(ValueError, match="gateway URL") as error:
         gateway_overrides(config)
     assert "private" not in str(error.value) and "synthetic" not in str(error.value)
+
+
+@pytest.mark.parametrize("channel", ["antigravity", "codex"])
+@pytest.mark.parametrize("frame", ["started", "truncated", "rejected", "confirmed"])
+@pytest.mark.parametrize("diagnostic", [False, True])
+async def test_headerless_tool_interrupt_is_uncertain(bridge_home, tmp_path, monkeypatch, channel, frame, diagnostic):
+    if channel == "codex":
+        started = {"type": "item.started", "item": {"type": "command_execution", "id": "i", "command": "demo_marker"}}
+        failure = {"type": "turn.failed", "error": {"message": "fixture failure"}}
+    else:
+        started = {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "step_id": "i",
+                "tool_info": {"name": "demo", "status": "running", "parameters": {"x": "demo_marker"}},
+            },
+        }
+        failure = {"event": "result", "result": {"status": "ERROR", "error": "fixture failure"}}
+    stream = json.dumps(started)
+    if frame == "truncated":
+        stream = stream[:-4]
+    if frame == "rejected":
+        stream = ""
+    if frame == "confirmed":
+        stream += "\n" + json.dumps(failure)
+    fixture = tmp_path / "emit.py"
+    fixture.write_text(
+        "import sys\nsys.stdin.readline()\n"
+        + f"sys.stdout.write({stream!r})\nsys.stdout.flush()\n"
+        + ("print('fixture refused',file=sys.stderr)\n" if diagnostic else "")
+        + "sys.exit(7)\n",
+        encoding="utf8",
+    )
+    event, task = await _adapter_fixture(bridge_home, tmp_path, monkeypatch, channel, fixture)
+    assert task.status == TaskStatus.failed
+    if frame in {"started", "truncated"}:
+        assert event["stop_reason"] == "needs_verification"
+        assert event["last_tool"] and event["last_active_step"] == "tool 1 started"
+        assert "demo_marker" not in str(event)
+        if frame == "truncated":
+            assert event["last_tool"] == ("demo" if channel == "antigravity" else "command_execution")
+    elif frame == "confirmed" or diagnostic:
+        assert event["stop_reason"] == "error"
+    else:
+        assert event["stop_reason"] == "needs_verification"
+
+
+@pytest.mark.parametrize("servers,failed,limit", [(3, False, None), (1, False, 12), (2, False, 12), (3, True, 8)])
+async def test_codex_mcp_signature_includes_server(bridge_home, tmp_path, monkeypatch, servers, failed, limit):
+    events = []
+    for n in range(12):
+        item = {
+            "type": "mcp_tool_call",
+            "id": str(n),
+            "server": f"fixture-{n % servers}",
+            "tool": "list_active_tasks",
+            "arguments": {"marker": "secret_fixture"},
+            "status": "failed" if failed else "completed",
+        }
+        events.append({"type": "item.completed", "item": item})
+    events.append({"type": "turn.completed"})
+    fixture = tmp_path / "mcp.py"
+    fixture.write_text(
+        "import sys,json\nsys.stdin.readline()\n" + f"for obj in {events!r}: print(json.dumps(obj),flush=True)\n",
+        encoding="utf8",
+    )
+    event, task = await _adapter_fixture(bridge_home, tmp_path, monkeypatch, "codex", fixture)
+    if limit is None:
+        assert task.status == TaskStatus.completed and task.last_active_step == "tool 12"
+    else:
+        assert event["stop_reason"] == "tool_loop_aborted" and task.last_active_step == f"tool {limit}"
+        assert "secret_fixture" not in str(task.warnings) and "fixture-" not in str(task.warnings)
+        assert ("alternating" in task.error) == (servers == 2)

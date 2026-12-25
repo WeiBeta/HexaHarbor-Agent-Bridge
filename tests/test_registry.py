@@ -1379,6 +1379,7 @@ async def test_old_terminal_tasks_are_pruned(bridge_home, tmp_path, monkeypatch)
         first = await registry.dispatch_task("fake", "t0", cwd=str(work.resolve()))
         await registry.wait_task(first["task_id"], timeout_sec=5)
         task_ids = [first["task_id"]]
+        await registry.ack_task(first["task_id"])
         for index in range(3):
             more = await registry.dispatch_task(
                 "fake",
@@ -1388,6 +1389,7 @@ async def test_old_terminal_tasks_are_pruned(bridge_home, tmp_path, monkeypatch)
             )
             await registry.wait_task(more["task_id"], timeout_sec=5)
             task_ids.append(more["task_id"])
+            await registry.ack_task(more["task_id"])
         assert task_ids[0] not in registry.tasks
         assert task_ids[-1] in registry.tasks
         assert not result_path(task_ids[0], bridge_home).exists()

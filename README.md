@@ -55,8 +55,12 @@ oldest unacknowledged completion in this home, or a timeout with the active coun
 Call `get_result` as needed and `ack_task(task_id)` **after** handling the result.
 A timeout and an unacknowledged replay both refer to the original dispatch.
 `list_active_tasks()` includes queued, running and unacknowledged tasks. After
-restart, this inbox retains recent tagged completions for up to 14 days. An
-interruption marked `needs_verification` requires checking the worker's last step
+restart, this inbox retains recent tagged completions for up to 14 days.
+The ordinary history limits also protect unacknowledged, untagged turns in
+the instance that dispatched them during that window. An online reader can
+report a lost writer in the same home when the recorded process identity
+is confirmed gone. The 14-day window for newly recovered turns starts at
+recovery. An interruption marked `needs_verification` requires checking the worker's last step
 and actual changes before considering a retry. `ack_task(..., end_session=True)`
 also closes a locally owned idle session when possible. Check `session_ended`
 in the response. For Codex workers, `readonly=True` requests a read-only sandbox.
