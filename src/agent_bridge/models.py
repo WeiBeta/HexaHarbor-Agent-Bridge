@@ -176,6 +176,13 @@ class CodexCommandSummary(BaseModel):
     incomplete: bool
     output_truncated: bool
     authority: Literal["unknown"] = "unknown"
+    # Legacy summaries and incomplete streams cannot establish exact counts.
+    nonzero_exit: int | None = None
+    reported_denial: int | None = None
+    first_denial_event: int | None = None
+    # No command frame currently distinguishes a pre-launch fault from an
+    # execution error. Neither the sentinel exit nor a denial proves one.
+    pre_launch_error: Literal["unknown"] | None = None
 
 
 class CodexFinalAnswer(BaseModel):
@@ -241,6 +248,7 @@ class Task(BaseModel):
     observed_model: str | None = None
     observed_effort: str | None = None
     observed_permission_mode: str | None = None
+    requested_permission_mode: Literal["read_only", "approve_for_me", "yolo"] | None = None
     agy_shell_sandbox: AgyShellSandboxStatus | None = None
     status: TaskStatus = TaskStatus.queued
     stop_reason: str | None = None
@@ -253,6 +261,7 @@ class Task(BaseModel):
     files_changed_total: int = 0
     files_changed_truncated: bool = False
     files_changed_state: FilesChangedState = FilesChangedState.pending
+    files_changed_scope: Literal["cwd_snapshot_and_reports", "cwd_snapshot_only"] | None = None
     # Paths the worker REPORTED that resolve outside task.cwd. Kept separate
     # so an escape is never silently folded into an in-workspace path (E3).
     files_outside_cwd: list[str] = Field(default_factory=list)

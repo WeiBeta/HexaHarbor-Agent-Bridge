@@ -544,6 +544,169 @@ async def surfaces(reg, tid, home):
     return event, result, receipt, trace, reopened
 
 
+async def assert_observations(reg, tid, home, **expected):
+    _, result, receipt, _, reopened = await surfaces(reg, tid, home)
+    for row in (receipt, reopened, await reg.check_task(tid), await reg.wait_task(tid, timeout_sec=10)):
+        assert row["command_summary"] == result["command_summary"]
+        for key, value in expected.items():
+            assert row[key] == result[key] == value
+    assert not result["acked"] and PROTECTED not in str(result["command_summary"])
+    return result
+
+
+async def test_distinct_exits_and_denials_preserve_partial_answer(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    frames = [
+        *OPEN,
+        command(0, 7, "failed"),
+        command(1, -1, "denied"),
+        command(2, None, "declined"),
+        command(3, 0),
+        message(text="partial answer"),
+        ERROR,
+    ]
+    tid = await dispatch(frames, readonly=False)
+    result = await assert_observations(
+        reg,
+        tid,
+        bridge_home,
+        requested_permission_mode="approve_for_me",
+        observed_permission_mode=None,
+        files_changed_state="collected",
+        files_changed_scope="cwd_snapshot_and_reports",
+        files_outside_cwd_state="reported_only",
+    )
+    summary = result["command_summary"]
+    assert not summary["incomplete"]
+    assert summary["first_identified"]["kind"] == "nonzero_exit"
+    assert summary["nonzero_exit"] == 1 and summary["reported_denial"] == 2
+    assert summary["first_denial_event"] == 4 and summary["last_exit"] == 0
+    assert summary["pre_launch_error"] == summary["authority"] == "unknown"
+    assert result["status"] == "failed" and result["stop_reason"] == "needs_verification"
+    assert result["final_answer"]["task_id"] == tid and result["result_text"] == "partial answer"
+    assert len(calls) == 1
+    await reg.ack_task(tid)
+    assert (await page(reg, tid))["acked"]
+
+
+async def test_successful_frames_do_not_certify_unseen_launch_or_delivery(codex_fake, bridge_home, tmp_path):
+    reg, dispatch, _ = codex_fake
+    reg.config.get("codex").session_meta["yolo"] = True
+    tid = await dispatch([*OPEN, *(command(n, 0) for n in range(29)), message(text="429 denied"), END])
+    result = await assert_observations(
+        reg,
+        tid,
+        bridge_home,
+        requested_permission_mode="read_only",
+        observed_permission_mode=None,
+        files_changed_state="unavailable",
+        files_changed_scope=None,
+        files_outside_cwd_state="unavailable",
+    )
+    summary = result["command_summary"]
+    assert result["status"] == "completed" and "final_answer" not in result
+    assert (summary["total"], summary["failed"], summary["pending"]) == (29, 0, 0)
+    assert summary["nonzero_exit"] == summary["reported_denial"] == 0
+    assert summary["first_denial_event"] is None and summary["pre_launch_error"] == "unknown"
+    # The three synthetic deliverables are solely the caller's acceptance condition.
+    assert not any((tmp_path / "synthetic-repo" / f"output-{i}").exists() for i in range(3))
+    await reg.ack_task(tid)
+    second = await dispatch([*OPEN, command(1, 0), END], sid=result["session_id"], readonly=False)
+    await reg.wait_task(second, timeout_sec=10)
+    reg.config.get("codex").session_meta["yolo"] = False
+    current = await assert_observations(
+        reg, second, bridge_home, requested_permission_mode="yolo", observed_permission_mode=None
+    )
+    assert current["session_id"] == result["session_id"] and "final_answer" not in current
+    assert (await page(reg, tid))["requested_permission_mode"] == "read_only"
+
+
+@pytest.mark.parametrize("code", [-1, None, False, 2**32, -(2**31) - 1])
+def test_missing_or_invalid_execution_evidence_never_attributes_launch(code):
+    state = run_frames([*OPEN, command(1, code, "failed"), command(2, -1, "denied"), END])
+    summary = state.command_summary("t", "s")
+    assert summary.incomplete and summary.nonzero_exit is None and summary.reported_denial is None
+    assert summary.first_denial_event == 4 and summary.pre_launch_error == summary.authority == "unknown"
+
+
+@pytest.mark.parametrize(
+    "tail", [command(1, 0), {"type": "item.started", "item": {"id": f"{PROTECTED}_1", "type": "file_change"}}, {}]
+)
+def test_conflicts_and_frame_loss_do_not_certify_counts(tail):
+    row = command(1, -1, "denied")
+    state = run_frames([*OPEN, row, tail, command(2, -1, "denied"), END])
+    summary = state.command_summary("t", "s")
+    assert summary.incomplete and summary.nonzero_exit is None and summary.reported_denial is None
+    assert summary.first_denial_event == (3 if not tail else 5)
+
+
+@pytest.mark.parametrize("untrusted", [{"item_id": "another"}, {"exit_code": False}, {"status": "failed"}])
+def test_unbound_denial_cannot_supply_a_first_event(untrusted):
+    suspect = {**command(1, -1, "denied"), **untrusted}
+    summary = run_frames([*OPEN, suspect, END]).command_summary("t", "s")
+    assert summary.incomplete and summary.first_denial_event is None
+    assert summary.nonzero_exit is summary.reported_denial is None
+
+
+async def test_non_codex_remains_unattributed(bridge_home, tmp_path, monkeypatch):
+    from agent_bridge.adapters.fake import FakeAdapter
+    from agent_bridge.models import TurnResult
+
+    async def fake(self, session, task):
+        return TurnResult(text="synthetic", files_changed=[str(tmp_path / "outside.fixture")])
+
+    monkeypatch.setattr(FakeAdapter, "run_turn", fake)
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+    reg = Registry.create(bridge_home)
+    await reg.start()
+    try:
+        ticket = await reg.dispatch_task("fake", "synthetic", str(cwd), user_requested=True)
+        tid = ticket["task_id"]
+        await reg.wait_task(tid, timeout_sec=10)
+        row = await page(reg, tid)
+        assert row["requested_permission_mode"] is None and "command_summary" not in row
+        assert row["files_outside_cwd_total"] == 1 and row["files_outside_cwd_state"] == "reported_only"
+    finally:
+        await reg.stop()
+
+
+async def test_missing_request_and_historical_counts_never_come_from_current_config(codex_fake, bridge_home):
+    reg, dispatch, _ = codex_fake
+    tid = await dispatch([*OPEN, command(1, 7, "failed"), END], readonly=False)
+    await reg.wait_task(tid, timeout_sec=10)
+    await reg.stop()
+    disk = json.loads(state_path(bridge_home).read_text(encoding="utf8"))
+    row = next(row for row in disk["tasks"] if row["task_id"] == tid)
+    row.pop("requested_permission_mode")
+    row.pop("files_changed_scope")
+    for key in ("reported_denial", "nonzero_exit", "first_denial_event", "pre_launch_error"):
+        row["codex_commands"].pop(key)
+    state_path(bridge_home).write_text(json.dumps(disk), encoding="utf8")
+    peer = Registry.create(bridge_home)
+    peer.config.get("codex").session_meta["yolo"] = True
+    old = await page(peer, tid)
+    assert old["requested_permission_mode"] is None and old["observed_permission_mode"] is None
+    assert old["files_changed_scope"] is None and old["files_outside_cwd_state"] == "unknown"
+    assert old["command_summary"]["reported_denial"] is old["command_summary"]["nonzero_exit"] is None
+    assert old["command_summary"]["first_identified"]["kind"] == "nonzero_exit"
+
+
+async def test_spawn_failure_does_not_establish_a_request(codex_fake, bridge_home, monkeypatch):
+    reg, dispatch, _ = codex_fake
+
+    async def spawn(*args, **kwargs):
+        raise FileNotFoundError("synthetic launcher missing")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    tid = await dispatch([], readonly=False)
+    _, result, receipt, _, reopened = await surfaces(reg, tid, bridge_home)
+    for row in (receipt, result, reopened):
+        assert row["status"] == "failed" and row["requested_permission_mode"] is None
+        assert row["observed_permission_mode"] is None and "command_summary" not in row
+        assert row["files_changed_scope"] == "cwd_snapshot_only" and row["files_outside_cwd_state"] == "unavailable"
+
+
 @pytest.mark.parametrize("terminal", [None, END, {"type": "turn.failed"}])
 @pytest.mark.parametrize("tail", [END, ERROR])
 @pytest.mark.parametrize("rebind", [True, False, "unlabelled"])

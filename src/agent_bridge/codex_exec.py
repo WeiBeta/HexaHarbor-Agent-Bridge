@@ -612,6 +612,11 @@ class CodexTurnState:
             return None
         if not (self.finished_commands or self.pending_commands or self.command_incomplete):
             return None
+        # Derive observations after item ownership has settled: a repeated ID
+        # can invalidate an earlier completion, including the first denial.
+        issues = self.command_issues.values()
+        incomplete = self.command_incomplete or self.frame_loss or bool(self.pending_commands)
+        denials = [issue.event_index for issue in issues if issue.kind == "reported_denial"]
         return CodexCommandSummary(
             task_id=task_id,
             session_id=session_id,
@@ -621,7 +626,11 @@ class CodexTurnState:
             last_exit=_safe_exit(self.last_exit) if self.last_exit_id is not None else None,
             first_failure=next(iter(self.command_issues.values()), None),
             first_identified=next((issue for issue in self.command_issues.values() if issue.kind != "unknown"), None),
-            incomplete=self.command_incomplete or self.frame_loss or bool(self.pending_commands),
+            incomplete=incomplete,
+            nonzero_exit=None if incomplete else sum(issue.kind == "nonzero_exit" for issue in issues),
+            reported_denial=None if incomplete else len(denials),
+            first_denial_event=denials[0] if denials else None,
+            pre_launch_error="unknown",
             output_truncated=self.command_clipped,
         )
 

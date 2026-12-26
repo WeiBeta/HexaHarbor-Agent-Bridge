@@ -113,6 +113,9 @@ class CodexAdapter(Adapter):
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         env = self._worker_env()
         cmd = self._build_cmd(session, task, env)
+        # Snapshot the same per-turn selection as the argv builder before any
+        # await. A failed spawn is not evidence that the worker was asked.
+        yolo = yolo_requested(self.agent.session_meta)
         state = CodexTurnState()
         state.thread_id = session.native_session_id
         env = self._enforce_spawn_env(env)
@@ -136,6 +139,7 @@ class CodexAdapter(Adapter):
             **kwargs,
         )
         self._procs[session.session_id] = proc
+        task.requested_permission_mode = "read_only" if task.readonly else "yolo" if yolo else "approve_for_me"
         self._cancelled.discard(session.session_id)
         if proc.pid:
             record_pid(

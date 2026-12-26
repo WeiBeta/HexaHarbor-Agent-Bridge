@@ -372,6 +372,8 @@ class Registry:
                 "result_stored": False,
                 "codex_final": None,
                 "codex_commands": None,
+                "requested_permission_mode": None,
+                "files_changed_scope": None,
                 "usage": {},
                 "warnings": [],
                 "files_changed_state": FilesChangedState.pending,
@@ -1705,6 +1707,7 @@ class Registry:
                             merge_files_changed, task.cwd, [], before
                         )
                         self._set_files_changed(task, inside_changed, outside_changed)
+                        task.files_changed_scope = "cwd_snapshot_only"
                     except Exception as exc:
                         task.files_changed_state = FilesChangedState.unavailable
                         task.warnings.append(
@@ -1759,6 +1762,7 @@ class Registry:
 
     @staticmethod
     def _set_files_changed(task: Task, paths: list[str], outside: list[str] | None = None) -> None:
+        task.files_changed_scope = "cwd_snapshot_and_reports"
         task.files_changed_total = len(paths)
         task.files_changed = paths[:FILES_CHANGED_MAX]
         task.files_changed_truncated = len(paths) > FILES_CHANGED_MAX
@@ -1888,14 +1892,34 @@ class Registry:
             else:
                 log.info("removed orphan result %s (no task row)", orphan.name)
 
+    def _receipt_observations(self, task: Task) -> dict[str, Any]:
+        # No out-of-workspace scan. An empty list cannot establish absence of writes.
+        outside = "unknown"
+        if task.files_changed_scope == "cwd_snapshot_and_reports":
+            outside = "reported_only"
+        elif (
+            task.files_changed_scope == "cwd_snapshot_only" or task.files_changed_state == FilesChangedState.unavailable
+        ):
+            outside = "unavailable"
+        fields: dict[str, Any] = {
+            "requested_permission_mode": task.requested_permission_mode,
+            "files_changed_state": task.files_changed_state.value,
+            "files_changed_scope": task.files_changed_scope,
+            "files_outside_cwd_state": outside,
+        }
+        if task.inbox_home != self._inbox_home or task.error == "bridge_restarted":
+            fields["requested_permission_mode"] = None
+            return fields
+        summary = task.codex_commands
+        if summary and (summary.task_id, summary.session_id) == (task.task_id, task.session_id):
+            fields["command_summary"] = summary.model_dump(mode="json")
+        return fields
+
     def _codex_projection(self, task: Task, *, artifact: bool) -> dict[str, Any]:
         """The receipt records a locator. Live pages must still match the committed artifact."""
         if task.inbox_home != self._inbox_home or task.error == "bridge_restarted":
             return {}
         fields: dict[str, Any] = {}
-        summary = task.codex_commands
-        if summary and (summary.task_id, summary.session_id) == (task.task_id, task.session_id):
-            fields["command_summary"] = summary.model_dump(mode="json")
         source = task.codex_final
         if (
             source
@@ -1929,6 +1953,7 @@ class Registry:
             "observed_model": task.observed_model,
             "observed_effort": task.observed_effort,
             "observed_permission_mode": task.observed_permission_mode,
+            **self._receipt_observations(task),
             **({"agy_shell_sandbox": task.agy_shell_sandbox.model_dump(mode="json")} if task.agy_shell_sandbox else {}),
             "files_changed": list(task.files_changed),
             "files_changed_total": task.files_changed_total,
@@ -2357,7 +2382,7 @@ class Registry:
             "files_changed": task.files_changed,
             "files_changed_total": task.files_changed_total,
             "files_changed_truncated": task.files_changed_truncated,
-            "files_changed_state": task.files_changed_state.value,
+            **self._receipt_observations(task),
             "files_outside_cwd": task.files_outside_cwd,
             "files_outside_cwd_total": task.files_outside_cwd_total,
             "model": task.model,
