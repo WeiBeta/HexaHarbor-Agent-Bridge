@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, PrivateAttr, StrictBool, model_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from agent_bridge.paths import bridge_home, bundled_agents_toml
 from agent_bridge.persist import atomic_write_text
@@ -271,9 +271,6 @@ class AgentConfig(BaseModel):
     # key=value). With readonly, reject anything outside approved model
     # settings. The gateway guard never imports CLI user config.toml.
     codex_gateway_passthrough: StrictBool = False
-    codex_mxc_trial: StrictBool = False
-    # Ephemeral controller capability; never loaded from TOML or a tool call.
-    _mxc_measurement: object | None = PrivateAttr(default=None)
     codex_gateway_path: Path | None = None
     config_overrides: list[str] = Field(default_factory=list)
     # Antigravity CLI only: execution mode (--mode accept-edits|auto|plan),

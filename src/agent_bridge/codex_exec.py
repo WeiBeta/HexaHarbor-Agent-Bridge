@@ -312,7 +312,7 @@ def build_codex_exec_argv(
             raise ValueError("MXC trial requires a Windows-only, single executable restricted launcher")
         if model and model.startswith("-"):
             raise ValueError("invalid MXC trial model")
-        cmd += ["--sandbox", "workspace-write"]
+        cmd += ["--sandbox", "workspace-write", "--web-search", "disabled"]
     elif readonly:
         if any(
             arg.split("=", 1)[0]
@@ -340,6 +340,7 @@ def build_codex_exec_argv(
         "-C",
         cwd,
     ]
+    projected: set[str] = set()
     for item in config_overrides:
         if readonly or mxc_write:
             mode = "MXC workspace-write" if mxc_write else "readonly"
@@ -349,6 +350,12 @@ def build_codex_exec_argv(
                 parsed = tomllib.loads(item)
             except ValueError:
                 raise ValueError(f"invalid Codex override in {mode} mode") from None
+            if mxc_write:
+                if len(parsed) != 1 or not set(parsed) <= {"openai_base_url", "model_catalog_json", "service_tier"}:
+                    raise ValueError("MXC accepts only gateway overrides")
+                if projected.intersection(parsed) or any(type(value) is not str for value in parsed.values()):
+                    raise ValueError("invalid or duplicate MXC gateway setting")
+                projected.update(parsed)
             if len(parsed) != 1 or not set(parsed) <= {
                 "openai_base_url",
                 "model_catalog_json",
@@ -362,6 +369,8 @@ def build_codex_exec_argv(
                 raise ValueError(f"unsupported config override in {mode} mode")
         # Earlier than the task's -m / effort -c so per-dispatch values win.
         cmd += ["-c", item]
+    if mxc_write and "openai_base_url" not in projected:
+        raise ValueError("MXC requires an explicit gateway")
     if model:
         cmd += ["-m", model]
     mapped = codex_effort(effort)
@@ -376,7 +385,7 @@ def build_codex_exec_argv(
         cmd += ["-c", "features.multi_agent_v2=false"]
     if mxc_write:
         # exec/resume accept the legacy sandbox mode, not sandbox's :workspace profile.
-        # No implicit TEMP or extra write roots. Task-private temp lives inside cwd.
+        # The launcher owns ticket-specific temporary storage inside cwd.
         cmd += [
             "-c",
             'sandbox_mode="workspace-write"',
