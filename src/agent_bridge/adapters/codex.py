@@ -193,18 +193,18 @@ class CodexAdapter(Adapter):
                     state.issues.add("invalid Codex JSONL frame")
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
-                if obj.get("type") in {"turn.started", "thread.started"} and task.last_active_step == "stream":
-                    task.last_active_step = "turn_started"
-                    if task._progress is not None:
-                        task._progress()
                 # Account for the triggering completion exactly once before
                 # the watchdog can interrupt delivery of this turn.
-                apply_codex_event(state, obj, task_id=task.task_id)
+                apply_codex_event(state, obj, task_id=task.task_id, session_id=task.session_id)
                 if state.thread_conflict:
                     # Never publish the other thread's data as this session's
                     # transcript, tool progress, or result (including on cancel).
                     await interrupt_then_reap(proc)
                     break
+                if obj.get("type") in {"turn.started", "thread.started"} and task.last_active_step == "stream":
+                    task.last_active_step = "turn_started"
+                    if task._progress is not None:
+                        task._progress()
                 try:
                     watch.codex(obj)
                 except ToolLoopAborted as exc:

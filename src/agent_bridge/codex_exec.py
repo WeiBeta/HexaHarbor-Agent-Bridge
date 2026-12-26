@@ -385,6 +385,62 @@ def _safe_exit(value: object) -> int | None:
     return value if type(value) is int and -(2**31) <= value < 2**32 else None
 
 
+def _clipped(frame: Mapping[str, Any]) -> bool:
+    return bool(
+        frame.get("truncated")
+        or frame.get("text_truncated")
+        or frame.get("output_truncated")
+        or frame.get("status") == "truncated"
+        or frame.get("finish_reason") in ("length", "max_tokens", "max_output_tokens")
+    )
+
+
+def _unfinished(frame: Mapping[str, Any]) -> bool:
+    return bool(
+        frame.get("incomplete")
+        or frame.get("complete") is False
+        or frame.get("completed") is False
+        or frame.get("status") in ("interrupted", "incomplete", "cancelled")
+    )
+
+
+def _matches_item(frame: Mapping[str, Any], item: dict[str, Any]) -> bool:
+    return all(
+        layer.get("item_id", item.get("id")) == item.get("id")
+        and layer.get("item_type", item.get("type")) == item.get("type")
+        for layer in (frame, item)
+    )
+
+
+def _message_consistent(event: str, frame: Mapping[str, Any], item: dict[str, Any]) -> bool:
+    """An inner completion can never override contrary evidence in its envelope."""
+    if frame.get("phase", item.get("phase")) != item.get("phase"):
+        return False
+    statuses = (None, "completed") if event == "item.completed" else (None, "started", "in_progress")
+    return all(
+        not _clipped(layer)
+        and not _unfinished(layer)
+        and not layer.get("error")
+        and layer.get("role") in (None, "assistant")
+        and layer.get("status") in statuses
+        for layer in (frame, item)
+    )
+
+
+def _command_consistent(frame: Mapping[str, Any], item: dict[str, Any]) -> bool:
+    # A clipped command's output is distinct from an interrupted completion.
+    # Never merge the two layers to invent an exit or a deciding authority.
+    if frame.get("status", item.get("status")) != item.get("status"):
+        return False
+    if "exit_code" in frame and (
+        type(frame["exit_code"]) is not type(item.get("exit_code")) or frame["exit_code"] != item.get("exit_code")
+    ):
+        return False
+    return not frame.get("error") and not any(
+        _unfinished(row) or row.get("truncated") or row.get("text_truncated") for row in (frame, item)
+    )
+
+
 def _command_issue(item: dict[str, Any], event_index: int) -> CodexCommandIssue:
     """Distinguish only what the command completion itself reports."""
     code = _safe_exit(item.get("exit_code"))
@@ -431,6 +487,22 @@ class CodexTurnState:
         self.first_failure: CodexCommandIssue | None = None
         self.first_identified: CodexCommandIssue | None = None
         self.command_incomplete = False
+        # Only unresolved starts need an attribution flag. Overflow withholds
+        # attribution without affecting the legacy execution counters.
+        self.unbound_starts: set[str] = set()
+        self.tracking_gap = False
+        self.command_clipped = False
+        self.last_exit_bound = False
+
+    @property
+    def in_turn(self) -> bool:
+        return bool(
+            self.turn_started
+            and self.thread_started
+            and self.thread_id
+            and not self.turn_completed
+            and not self.turn_failed
+        )
 
     def matches_thread(self, echoed: object) -> bool:
         if not self.thread_id:
@@ -473,20 +545,7 @@ class CodexTurnState:
             self.source_incomplete = True
 
     def observe_message(self, item: dict[str, Any], text: str) -> None:
-        if (
-            not self.turn_started
-            or not self.thread_id
-            or item.get("phase") not in ("commentary", "final_answer")
-            or item.get("role") not in (None, "assistant")
-            or item.get("status") not in (None, "completed")
-            or item.get("error")
-            or item.get("truncated")
-            or item.get("text_truncated")
-            or item.get("output_truncated")
-            or item.get("incomplete")
-            or item.get("complete") is False
-            or item.get("finish_reason") in ("length", "max_tokens")
-        ):
+        if not self.in_turn or item.get("phase") not in ("commentary", "final_answer"):
             self.source_incomplete = True
         if item.get("phase") != "final_answer":
             return
@@ -548,11 +607,11 @@ class CodexTurnState:
             total=len(self.finished_commands) + len(self.pending_commands),
             failed=self.failed_commands,
             pending=len(self.pending_commands),
-            last_exit=_safe_exit(self.last_exit),
+            last_exit=_safe_exit(self.last_exit) if self.last_exit_bound else None,
             first_failure=self.first_failure,
             first_identified=self.first_identified,
             incomplete=self.command_incomplete or self.frame_loss or bool(self.pending_commands),
-            output_truncated=self.output_clipped,
+            output_truncated=self.command_clipped,
         )
 
     def _record_issue(self, issue: CodexCommandIssue) -> None:
@@ -561,31 +620,47 @@ class CodexTurnState:
         if self.first_identified is None and issue.kind != "unknown":
             self.first_identified = issue
 
-    def _invalid_command(self, reason: str) -> None:
+    def _invalid_command(self, reason: str, *, bound: bool) -> None:
         self.issues.add(reason)
         self.command_incomplete = True
-        self._record_issue(CodexCommandIssue(event_index=self.event_index, kind="unknown", exit_code=None))
+        if bound:
+            self._record_issue(CodexCommandIssue(event_index=self.event_index, kind="unknown", exit_code=None))
 
-    def command_event(self, event_type: str, item: dict[str, Any]) -> None:
+    def command_event(self, event_type: str, frame: Mapping[str, Any], item: dict[str, Any], *, bound: bool) -> None:
         """Only protocol evidence, never command strings, tool output or agent prose."""
+        self.command_clipped |= _clipped(frame) or _clipped(item)
+        bound = bound and _command_consistent(frame, item)
+        if event_type == "item.completed":
+            self.last_exit_bound = False
+        if not bound:
+            self.command_incomplete = True
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id.strip():
-            self._invalid_command("command missing item id")
+            self._invalid_command("command missing item id", bound=bound)
             return
         if item_id in self.finished_commands:
-            self._invalid_command("command event after completion")
+            self._invalid_command("command event after completion", bound=bound)
             return
         if event_type == "item.started":
             if item.get("exit_code") is not None or item.get("status") not in (None, "in_progress"):
-                self._invalid_command("command began with a terminal outcome")
+                self._invalid_command("command began with a terminal outcome", bound=bound)
+                bound = False
             if item_id in self.pending_commands:
-                self._invalid_command("repeated command start")
+                self._invalid_command("repeated command start", bound=bound)
+                bound = False
+            if not bound:
+                if len(self.unbound_starts) < _SOURCE_ITEM_BUDGET:
+                    self.unbound_starts.add(item_id)
+                else:
+                    self.tracking_gap = True
             self.pending_commands.add(item_id)
             return
         # Some CLI streams only contain the completion. It cannot close any
         # *other* command that was observed starting.
         self.pending_commands.discard(item_id)
         self.finished_commands.add(item_id)
+        self.last_exit_bound = bound and not self.tracking_gap and item_id not in self.unbound_starts
+        self.unbound_starts.discard(item_id)
         code = item.get("exit_code")
         self.last_exit = code if type(code) is int else None
         status = item.get("status")
@@ -602,8 +677,11 @@ class CodexTurnState:
             self.issues.add("inconsistent command completion")
         if self.last_exit != 0 or status == "failed" or item.get("error"):
             self.failed_commands += 1
-        if self.last_exit != 0 or status not in (None, "completed") or item.get("error"):
-            self._record_issue(_command_issue(item, self.event_index))
+        if self.last_exit_bound and (self.last_exit != 0 or status not in (None, "completed") or item.get("error")):
+            issue = _command_issue(item, self.event_index)
+            if issue.kind in ("unknown", "inconsistent"):
+                self.command_incomplete = True
+            self._record_issue(issue)
         if item.get("output_truncated") is True or item.get("truncated") is True:
             self.output_clipped = True
 
@@ -698,7 +776,13 @@ def _error_message(value: Any) -> str | None:
     return None
 
 
-def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id: str | None = None) -> None:
+def apply_codex_event(
+    state: CodexTurnState,
+    obj: Mapping[str, Any],
+    *,
+    task_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
     if state.thread_conflict:
         return
     state.event_index += 1
@@ -710,6 +794,9 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id:
         return
     if event_type == "thread.started":
         if "turn_id" in obj:
+            if state.turn_id and obj["turn_id"] != state.turn_id:
+                state.thread_conflict = True
+                return
             state.source_incomplete = True
         if state.thread_started or state.turn_started or state.agent_messages:
             state.multiple_turns = True
@@ -726,31 +813,40 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id:
             if echoed is None or echoed != _codex_thread_key(state.thread_id):
                 state.thread_conflict = True
         return
+    expected_turn = state.turn_id
     if event_type == "turn.started":
-        if state.turn_started or state.agent_messages:
-            state.multiple_turns = True
-        if state.multiple_turns or not state.thread_started or not state.thread_id:
-            state.source_incomplete = True
-        state.turn_started = True
         turn_id = obj.get("turn_id")
-        if isinstance(turn_id, str) and turn_id.strip():
-            state.turn_id = turn_id
+        # A turn ID is write-once for this exec. Anonymous legacy starts may
+        # aggregate, but cannot replace an explicit binding (or vice versa).
+        if state.turn_started and turn_id != state.turn_id:
+            state.thread_conflict = True
+            return
+        if not state.turn_started and isinstance(turn_id, str) and turn_id.strip():
+            expected_turn = turn_id
     # One exec process owns one Bridge task. Optional identity echoes must
     # agree with it; a native thread by itself is shared across follow-ups.
     # Do not mistake an unrelated protocol item's own target (e.g. a
     # delegated worker) for an echo of the producing turn.
     item_data = obj.get("item")
     frames = [obj]
-    if isinstance(item_data, dict) and item_data.get("type") in ("agent_message", "command_execution"):
+    if isinstance(item_data, dict) and item_data.get("type") in ("agent_message", "command_execution", "file_change"):
         frames.append(item_data)
     for frame in frames:
         if (
             ("task_id" in frame and frame["task_id"] != task_id)
-            or ("turn_id" in frame and (not state.turn_id or frame["turn_id"] != state.turn_id))
+            or ("turn_id" in frame and (not expected_turn or frame["turn_id"] != expected_turn))
             or ("thread_id" in frame and not state.matches_thread(frame["thread_id"]))
         ):
             state.thread_conflict = True
             return
+    if event_type == "turn.started":
+        if state.turn_started or state.agent_messages:
+            state.multiple_turns = True
+        if state.multiple_turns or not state.thread_started or not state.thread_id:
+            state.source_incomplete = True
+        if not state.turn_started:
+            state.turn_id = expected_turn
+        state.turn_started = True
     if (state.turn_completed or state.turn_failed) and event_type in {
         "turn.started",
         "turn.completed",
@@ -778,17 +874,14 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id:
         if not item_type:
             state.frame_loss = True
         state.observe_item(event_type, item)
-        if item_type == "agent_message" and (
-            obj.get("truncated")
-            or obj.get("incomplete")
-            or obj.get("error")
-            or (event_type == "item.completed" and obj.get("status") not in (None, "completed"))
-            or obj.get("phase", item.get("phase")) != item.get("phase")
-            or obj.get("item_id", item.get("id")) != item.get("id")
-        ):
+        # A worker-defined session_id is not a native thread or turn binding.
+        # An unverified echo cannot certify an item or decide the business outcome.
+        session_echo = all(layer.get("session_id", session_id) == session_id for layer in (obj, item))
+        bound = state.in_turn and not state.frame_loss and session_echo and _matches_item(obj, item)
+        if item_type == "agent_message" and (not bound or not _message_consistent(event_type, obj, item)):
             state.source_incomplete = True
         if item_type == "command_execution":
-            state.command_event(event_type, item)
+            state.command_event(event_type, obj, item, bound=bound)
             return
         if event_type == "item.started":
             return
@@ -809,6 +902,8 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id:
                         state.files.add(path)
         return
     if event_type == "turn.completed":
+        if _clipped(obj) or _unfinished(obj):
+            state.source_incomplete = True
         state.turn_completed = True
         usage = obj.get("usage")
         if isinstance(usage, dict):

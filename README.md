@@ -81,11 +81,18 @@ The locator requires a single observed thread and turn start, uniquely identifie
 messages with explicit phases, and an intact result artifact. The first 4,096
 items bound identity tracking. A large message may be clipped in the transcript
 while its complete frame remains addressable in the result.
+Contradictory identity, role or completion markers on a message or its envelope
+withhold the locator. An explicit turn binding lasts for one exec process.
+Only a separate ticket may follow up on that thread with a different turn.
 
 `command_summary` reports observed counts in stream order. `first_failure` can
 be `unknown`. `first_identified` points to the earliest structured observation
 of a `nonzero_exit`, `reported_denial` or `inconsistent` outcome. Both locators
-use the task-local event index. A reported denial names no authority.
+use the task-local event index. Counts keep the original worker-stream semantics.
+When `incomplete` is true, counts may include observations outside the turn or
+with conflicting evidence. Such completions cannot prove a nonzero exit or
+refusal for this turn. `output_truncated` concerns command output independently
+of answer completeness. A reported denial names no authority.
 A nonzero exit alone identifies neither a refusal nor its cause. Pending commands
 and incomplete streams leave outcomes uncertain. To distinguish host approval
 from provider or tool failure, correlate the ticket and event with a redacted

@@ -521,3 +521,252 @@ async def test_final_answer_never_changes_task_outcome(codex_fake, tail, expecte
     assert not result["acked"]
     await reg.ack_task(tid)
     assert (await page(reg, tid))["acked"]
+
+
+TURN_A = {"type": "turn.started", "turn_id": "turn-a"}
+TURN_B = {"type": "turn.started", "turn_id": "turn-b"}
+
+
+async def surfaces(reg, tid, home):
+    event = await reg.wait_next_event(10, "codex")
+    assert event["event"] == "task_done" and event["task_id"] == tid
+    result = await page(reg, tid)
+    receipt = json.loads(receipt_path(tid, home).read_text(encoding="utf8"))
+    trace = read_events(result["session_id"], home)
+    reopened = await page(Registry.create(home), tid)
+    assert event["status"] == result["status"] == receipt["status"] == reopened["status"]
+    assert result["stop_reason"] == receipt["stop_reason"] == event["stop_reason"] == reopened["stop_reason"]
+    assert not any(row["acked"] for row in (event, result, receipt, reopened))
+    for key in ("command_summary", "final_answer"):
+        assert result.get(key) == receipt.get(key) == reopened.get(key)
+    return event, result, receipt, trace, reopened
+
+
+@pytest.mark.parametrize("terminal", [None, END, {"type": "turn.failed"}])
+@pytest.mark.parametrize("tail", [END, ERROR])
+@pytest.mark.parametrize("rebind", [True, False, "unlabelled"])
+async def test_explicit_turn_binding_is_immutable_across_all_delivery_surfaces(
+    codex_fake, bridge_home, terminal, tail, rebind
+):
+    reg, dispatch, calls = codex_fake
+    frames = [OPEN[0], TURN_A, message("mine", "trusted A", "commentary", turn_id="turn-a")]
+    if terminal:
+        frames.append({**terminal, "turn_id": "turn-a"})
+    if rebind:
+        header = OPEN[1] if rebind == "unlabelled" else TURN_B
+        frames.append({**header, "marker": "foreign-start"})
+    frames += [
+        {**command(9, 17), "turn_id": "turn-b"},
+        {
+            "type": "item.completed",
+            "turn_id": "turn-b",
+            "item": {"id": "foreign-file", "type": "file_change", "changes": [{"path": "foreign-file.txt"}]},
+        },
+        message("next", "foreign-text", turn_id="turn-b"),
+        {**tail, "turn_id": "turn-b", "message": "foreign-fault", "usage": {"foreign-usage": 1}},
+    ]
+    tid = await dispatch(frames, readonly=False)
+    views = await surfaces(reg, tid, bridge_home)
+    event, result, receipt, trace, _ = views
+    assert result["result_text"] == receipt["result_preview"] == event["result_preview"] == "trusted A"
+    assert result["status"] == "failed" and result["stop_reason"] == "needs_verification"
+    assert result["last_tool"] is None and not result["files_changed"] and not result["files_outside_cwd"]
+    assert "command_summary" not in result and "final_answer" not in result
+    assert receipt["native_session_id"] == THREAD == reg.sessions[result["session_id"]].native_session_id
+    assert calls == [(tid, False, None)]
+    assert all(marker not in str(views) for marker in ("foreign-", "turn-b", PROTECTED))
+    assert not any(row["type"] in {"tool_call", "turn_end"} for row in trace)
+
+
+def test_rejected_start_and_late_echo_leave_the_original_binding_intact():
+    state = run_frames(
+        [
+            OPEN[0],
+            TURN_A,
+            message("accepted", "A only", "commentary", turn_id="turn-a"),
+            TURN_B,
+            command(8, 0),
+            message("elsewhere", "B rejected"),
+            {"type": "turn.failed", "error": {"message": "other failure"}},
+            TURN_A,
+            END,
+        ]
+    )
+    assert state.thread_conflict and state.turn_id == "turn-a" and state.thread_id == THREAD
+    assert not state.turn_completed and not state.turn_failed and not state.finished_commands
+    assert state.agent_messages == ["A only"] and not state.errors and not state.files
+    assert finalize_codex_turn(state, returncode=0)[0] == "needs_verification"
+
+
+async def test_watchdog_and_progress_never_see_an_unowned_start(codex_fake, bridge_home, monkeypatch):
+    reg, dispatch, _ = codex_fake
+    seen = []
+    real = CodexAdapter.run_turn
+
+    async def instrument(self, session, task):
+        task._progress = lambda: seen.append(task.last_active_step)
+        return await real(self, session, task)
+
+    monkeypatch.setattr(CodexAdapter, "run_turn", instrument)
+    tid = await dispatch([{**TURN_B, "task_id": "foreign"}, command(1, 7), END])
+    event, result, _, trace, _ = await surfaces(reg, tid, bridge_home)
+    assert event["status"] == "failed" and not seen and result["last_tool"] is None
+    assert "foreign" not in str(trace) and "command_summary" not in result
+
+
+async def test_same_thread_new_ticket_can_bind_its_own_turn(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    first = await dispatch([OPEN[0], TURN_A, message(text="first", turn_id="turn-a"), END])
+    _, original, *_ = await surfaces(reg, first, bridge_home)
+    await reg.ack_task(first)
+    second = await dispatch(
+        [OPEN[0], TURN_B, message(text="second", turn_id="turn-b"), ERROR], sid=original["session_id"]
+    )
+    _, followup, *_ = await surfaces(reg, second, bridge_home)
+    assert calls == [(first, True, None), (second, True, THREAD)]
+    assert original["result_text"] == "first" and followup["result_text"] == "second"
+    assert followup["final_answer"]["task_id"] == second
+
+
+def test_an_unverified_session_echo_cannot_certify_a_message_or_command():
+    state = run_frames(
+        [
+            *OPEN,
+            {**command(1, 7), "session_id": "unverified"},
+            message(session_id="unverified"),
+            ERROR,
+        ]
+    )
+    assert not state.final_source("task_fixture", "s", state.text)
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.incomplete and summary.first_identified is None
+    assert summary.failed == 1 and summary.authority == "unknown"
+    assert finalize_codex_turn(state)[0] == "error"
+
+
+@pytest.mark.parametrize("frame", ["without-id", "with-id"])
+def test_ordinary_starts_still_close_without_an_extra_completion(frame):
+    finish = command(1, 5, "failed")
+    begin = {**command(1, None, "in_progress"), "type": "item.started"}
+    if frame == "with-id":
+        begin["item_id"] = finish["item_id"] = begin["item"]["id"]
+    state = run_frames([*OPEN, begin, finish, message(), END])
+    summary = state.command_summary("task_fixture", "s")
+    assert not summary.incomplete and summary.first_identified.kind == "nonzero_exit"
+    assert summary.first_identified.event_index == 4 and summary.total == 1 and not summary.pending
+    assert finalize_codex_turn(state)[0] == "end_turn"
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize("which", ["frame", "item"])
+def test_conflicting_message_start_role_never_certifies_the_inner_completion(role, which):
+    start = {"type": "item.started", "item": message()["item"]}
+    (start if which == "frame" else start["item"])["role"] = role
+    state = run_frames([*OPEN, start, message(), ERROR])
+    assert state.text == message()["item"]["text"] and not state.final_source("task_fixture", "s", state.text)
+
+
+def test_message_start_before_turn_is_not_identity_proof():
+    start = {"type": "item.started", "item": message()["item"]}
+    state = run_frames([start, *OPEN, message(), ERROR])
+    assert not state.final_source("task_fixture", "s", state.text)
+
+
+@pytest.mark.parametrize("flag", ["output_truncated", "truncated"])
+@pytest.mark.parametrize("position", ["item", "frame"])
+async def test_command_clip_then_complete_message_and_separate_error(codex_fake, bridge_home, flag, position):
+    reg, dispatch, _ = codex_fake
+    finished = command(1, 0, "completed")
+    (finished if position == "frame" else finished["item"])[flag] = True
+    tid = await dispatch([*OPEN, finished, message(), ERROR])
+    _, result, *_ = await surfaces(reg, tid, bridge_home)
+    assert result["command_summary"]["output_truncated"]
+    assert result["status"] == "failed" and result["result_text"] == message()["item"]["text"]
+    assert result["final_answer"]["item_complete"]
+
+
+@pytest.mark.parametrize("layer", ["frame", "item", "contradictory"])
+@pytest.mark.parametrize(
+    "field,signal,clean",
+    [
+        ("truncated", True, False),
+        ("text_truncated", True, False),
+        ("output_truncated", True, False),
+        ("complete", False, True),
+        ("incomplete", True, False),
+        ("finish_reason", "length", "stop"),
+        ("finish_reason", "max_tokens", "stop"),
+        ("status", "failed", "completed"),
+        ("role", "user", "assistant"),
+    ],
+)
+async def test_completed_message_requires_consistent_evidence(codex_fake, bridge_home, layer, field, signal, clean):
+    reg, dispatch, _ = codex_fake
+    frame = message(text="retained fragment")
+    if layer == "contradictory":
+        frame["item"][field] = clean
+    (frame["item"] if layer == "item" else frame)[field] = signal
+    tid = await dispatch([*OPEN, frame, ERROR])
+    _, result, *_ = await surfaces(reg, tid, bridge_home)
+    assert result["status"] == "failed" and result["result_text"] == "retained fragment"
+    assert "final_answer" not in result
+
+
+@pytest.mark.parametrize("where", ["pre-thread", "pre-turn", "post-turn", "id", "status", "pending-start"])
+async def test_command_ownership_and_completion_are_prerequisites(codex_fake, bridge_home, where):
+    reg, dispatch, _ = codex_fake
+    bad = command(1, 7, "failed")
+    frames = [*OPEN, bad, message(), ERROR]
+    if where == "pre-thread":
+        frames = [bad, *OPEN, message(), ERROR]
+    elif where == "pre-turn":
+        frames = [OPEN[0], bad, OPEN[1], message(), ERROR]
+    elif where == "post-turn":
+        frames = [*OPEN, message(), END, bad]
+    elif where == "pending-start":
+        start = {**command(1, None, "in_progress"), "type": "item.started"}
+        frames.insert(0, start)
+    elif where == "id":
+        bad.update(item_id="other", truncated=True)
+    else:
+        bad.update(status="denied")
+    tid = await dispatch(frames)
+    _, result, *_ = await surfaces(reg, tid, bridge_home)
+    summary = result["command_summary"]
+    assert (summary["total"], summary["failed"], summary["pending"]) == (1, 1, 0)
+    assert summary["incomplete"] and summary["first_identified"] is None and summary["first_failure"] is None
+    assert summary["authority"] == "unknown" and summary["last_exit"] is None
+    assert summary["output_truncated"] is (where == "id")
+
+
+async def test_bad_completion_does_not_certify_or_erase_a_later_valid_completion(codex_fake, bridge_home):
+    reg, dispatch, _ = codex_fake
+    bad = {**command(3, 9, "failed"), "item_id": "other", "output_truncated": True}
+    tid = await dispatch([*OPEN, bad, command(4, 13, "failed"), message(), ERROR])
+    _, result, *_ = await surfaces(reg, tid, bridge_home)
+    summary = result["command_summary"]
+    assert summary["total"] == summary["failed"] == 2 and not summary["pending"]
+    assert summary["incomplete"] and summary["output_truncated"]
+    assert summary["first_identified"]["event_index"] == 4 and summary["first_failure"]["exit_code"] == 13
+    assert result["final_answer"]["item_complete"] and result["status"] == "failed"
+
+
+@pytest.mark.parametrize("extra", [{"exit_code": False}, {"status": "refused"}, {"output_truncated": True}])
+def test_completion_diagnostics_cannot_promote_a_contradiction(extra):
+    suspect = {**command(1, 0, "denied"), **extra}
+    state = run_frames([*OPEN, suspect, message(), END])
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.incomplete and summary.authority == "unknown"
+    assert (summary.total, summary.failed, summary.pending) == (1, 0, 0)
+    assert not summary.first_identified or summary.first_identified.kind == "inconsistent"
+    assert summary.output_truncated is bool(extra.get("output_truncated"))
+
+
+@pytest.mark.parametrize("header", [{}, {"turn_id": "turn-a"}])
+def test_completion_without_start_and_ordinary_nonzero_keep_their_existing_semantics(header):
+    row = {**command(1, 7, "failed"), **header}
+    state = run_frames([OPEN[0], TURN_A, row, command(2, 0), message(), END])
+    summary = state.command_summary("task_fixture", "s")
+    assert not summary.incomplete and summary.first_identified.kind == "nonzero_exit"
+    assert summary.first_identified.event_index == 3 and summary.last_exit == 0
+    assert finalize_codex_turn(state)[0] == "end_turn"
