@@ -91,7 +91,11 @@ of a `nonzero_exit`, `reported_denial` or `inconsistent` outcome. Both locators
 use the task-local event index. Counts keep the original worker-stream semantics.
 When `incomplete` is true, counts may include observations outside the turn or
 with conflicting evidence. Such completions cannot prove a nonzero exit or
-refusal for this turn. `output_truncated` concerns command output independently
+refusal for this turn. Within a ticket, an item ID collision also withdraws
+earlier command evidence for that ID. Only the first 4,096 distinct tracked
+items can supply command locators or a verified `last_exit`. The legacy
+warning still counts later observations and reports the raw last exit.
+`output_truncated` concerns command output independently
 of answer completeness. A reported denial names no authority.
 A nonzero exit alone identifies neither a refusal nor its cause. Pending commands
 and incomplete streams leave outcomes uncertain. To distinguish host approval

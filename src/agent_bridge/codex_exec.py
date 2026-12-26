@@ -469,8 +469,8 @@ class CodexTurnState:
         self.frame_loss = False
         self.duplicate_keys = False
         self.source_incomplete = False
-        self.open_items: dict[str, tuple[bool, str | None]] = {}
-        self.completed_ids: set[str] = set()
+        self.open_items: dict[str, tuple[str, str | None]] = {}
+        self.closed_ids: set[str] = set()
         self.final_item: tuple[int, str, int] | None = None
         self.agent_messages: list[str] = []
         self.files: set[str] = set()
@@ -484,15 +484,14 @@ class CodexTurnState:
         self.last_exit: int | None = None
         self.output_clipped = False
         self.issues: set[str] = set()
-        self.first_failure: CodexCommandIssue | None = None
-        self.first_identified: CodexCommandIssue | None = None
+        # One issue per tracked item, plus the first anonymous frame. A later
+        # collision can withdraw evidence without losing independent failures.
+        self.command_issues: dict[str, CodexCommandIssue] = {}
         self.command_incomplete = False
-        # Only unresolved starts need an attribution flag. Overflow withholds
-        # attribution without affecting the legacy execution counters.
+        # Only tracked, unresolved starts need an attribution flag.
         self.unbound_starts: set[str] = set()
-        self.tracking_gap = False
         self.command_clipped = False
-        self.last_exit_bound = False
+        self.last_exit_id: str | None = None
 
     @property
     def in_turn(self) -> bool:
@@ -519,30 +518,42 @@ class CodexTurnState:
             self.frame_loss = True
         return frame
 
-    def observe_item(self, event: str, item: dict[str, Any]) -> None:
-        """Do not infer uniqueness across gaps, reused item IDs or incomplete messages."""
-        if self.source_incomplete:
-            return
+    def observe_item(self, event: str, item: dict[str, Any]) -> bool:
+        """Track ownership per ticket even when the final-answer locator is already lost."""
         key = item.get("id")
-        is_message = item.get("type") == "agent_message"
+        # Only these two kinds produce locators or command diagnostics.
+        kind = item.get("type")
+        if kind not in ("agent_message", "command_execution"):
+            kind = "other"
+        is_message = kind == "agent_message"
         if not isinstance(key, str) or not key.strip() or len(key) > 64:
             if is_message:
                 self.source_incomplete = True
-            return
-        if key in self.completed_ids or len(self.completed_ids) + len(self.open_items) >= _SOURCE_ITEM_BUDGET:
+            return False
+        start = self.open_items.pop(key, None)
+        tracked = len(self.closed_ids) + len(self.open_items)
+        if start is None and key not in self.closed_ids and tracked >= _SOURCE_ITEM_BUDGET:
             self.source_incomplete = True
-            return
+            return False
         phase = item.get("phase") if is_message else None
         if event == "item.started":
-            if key in self.open_items or phase not in (None, "commentary", "final_answer"):
-                self.source_incomplete = True
-            else:
-                self.open_items[key] = (is_message, phase)
-            return
-        self.completed_ids.add(key)
-        start = self.open_items.pop(key, None)
-        if start and (start[0] != is_message or start[1] not in (None, phase)):
+            compatible = start is None and phase in (None, "commentary", "final_answer")
+        else:
+            compatible = start is None or (start[0] == kind and start[1] in (None, phase))
+        if key in self.closed_ids or not compatible:
             self.source_incomplete = True
+            self.closed_ids.add(key)
+            if key in self.finished_commands or key in self.pending_commands:
+                self.command_incomplete = True
+                self.command_issues.pop(key, None)
+                if self.last_exit_id == key:
+                    self.last_exit_id = None
+            return False
+        if event == "item.started":
+            self.open_items[key] = (kind, phase)
+        else:
+            self.closed_ids.add(key)
+        return True
 
     def observe_message(self, item: dict[str, Any], text: str) -> None:
         if not self.in_turn or item.get("phase") not in ("commentary", "final_answer"):
@@ -568,7 +579,7 @@ class CodexTurnState:
             or self.thread_conflict
             or self.frame_loss
             or self.source_incomplete
-            or any(is_message for is_message, _ in self.open_items.values())
+            or any(kind == "agent_message" for kind, _ in self.open_items.values())
         ):
             return None
         event, item_id, index = self.final_item
@@ -607,59 +618,55 @@ class CodexTurnState:
             total=len(self.finished_commands) + len(self.pending_commands),
             failed=self.failed_commands,
             pending=len(self.pending_commands),
-            last_exit=_safe_exit(self.last_exit) if self.last_exit_bound else None,
-            first_failure=self.first_failure,
-            first_identified=self.first_identified,
+            last_exit=_safe_exit(self.last_exit) if self.last_exit_id is not None else None,
+            first_failure=next(iter(self.command_issues.values()), None),
+            first_identified=next((issue for issue in self.command_issues.values() if issue.kind != "unknown"), None),
             incomplete=self.command_incomplete or self.frame_loss or bool(self.pending_commands),
             output_truncated=self.command_clipped,
         )
 
-    def _record_issue(self, issue: CodexCommandIssue) -> None:
-        if self.first_failure is None:
-            self.first_failure = issue
-        if self.first_identified is None and issue.kind != "unknown":
-            self.first_identified = issue
-
-    def _invalid_command(self, reason: str, *, bound: bool) -> None:
+    def _invalid_command(self, reason: str, *, key: str | None = None) -> None:
         self.issues.add(reason)
         self.command_incomplete = True
-        if bound:
-            self._record_issue(CodexCommandIssue(event_index=self.event_index, kind="unknown", exit_code=None))
+        if key is not None:
+            issue = CodexCommandIssue(event_index=self.event_index, kind="unknown", exit_code=None)
+            self.command_issues.setdefault(key, issue)
 
-    def command_event(self, event_type: str, frame: Mapping[str, Any], item: dict[str, Any], *, bound: bool) -> None:
+    def command_event(
+        self, event_type: str, frame: Mapping[str, Any], item: dict[str, Any], *, bound: bool, owns_id: bool
+    ) -> None:
         """Only protocol evidence, never command strings, tool output or agent prose."""
         self.command_clipped |= _clipped(frame) or _clipped(item)
         bound = bound and _command_consistent(frame, item)
         if event_type == "item.completed":
-            self.last_exit_bound = False
-        if not bound:
-            self.command_incomplete = True
+            self.last_exit_id = None
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id.strip():
-            self._invalid_command("command missing item id", bound=bound)
+            self._invalid_command("command missing item id", key="" if bound else None)
             return
+        bound = bound and owns_id
+        if not bound:
+            self.command_incomplete = True
         if item_id in self.finished_commands:
-            self._invalid_command("command event after completion", bound=bound)
+            self._invalid_command("command event after completion")
             return
         if event_type == "item.started":
             if item.get("exit_code") is not None or item.get("status") not in (None, "in_progress"):
-                self._invalid_command("command began with a terminal outcome", bound=bound)
+                self._invalid_command("command began with a terminal outcome", key=item_id if bound else None)
                 bound = False
             if item_id in self.pending_commands:
-                self._invalid_command("repeated command start", bound=bound)
+                self._invalid_command("repeated command start")
                 bound = False
-            if not bound:
-                if len(self.unbound_starts) < _SOURCE_ITEM_BUDGET:
-                    self.unbound_starts.add(item_id)
-                else:
-                    self.tracking_gap = True
+            if not bound and item_id in self.open_items:
+                self.unbound_starts.add(item_id)
             self.pending_commands.add(item_id)
             return
         # Some CLI streams only contain the completion. It cannot close any
         # *other* command that was observed starting.
         self.pending_commands.discard(item_id)
         self.finished_commands.add(item_id)
-        self.last_exit_bound = bound and not self.tracking_gap and item_id not in self.unbound_starts
+        if bound and item_id not in self.unbound_starts:
+            self.last_exit_id = item_id
         self.unbound_starts.discard(item_id)
         code = item.get("exit_code")
         self.last_exit = code if type(code) is int else None
@@ -677,11 +684,11 @@ class CodexTurnState:
             self.issues.add("inconsistent command completion")
         if self.last_exit != 0 or status == "failed" or item.get("error"):
             self.failed_commands += 1
-        if self.last_exit_bound and (self.last_exit != 0 or status not in (None, "completed") or item.get("error")):
+        if self.last_exit_id and (self.last_exit != 0 or status not in (None, "completed") or item.get("error")):
             issue = _command_issue(item, self.event_index)
             if issue.kind in ("unknown", "inconsistent"):
                 self.command_incomplete = True
-            self._record_issue(issue)
+            self.command_issues[item_id] = issue
         if item.get("output_truncated") is True or item.get("truncated") is True:
             self.output_clipped = True
 
@@ -873,7 +880,7 @@ def apply_codex_event(
         item_type = str(item.get("type") or "")
         if not item_type:
             state.frame_loss = True
-        state.observe_item(event_type, item)
+        owns_id = state.observe_item(event_type, item)
         # A worker-defined session_id is not a native thread or turn binding.
         # An unverified echo cannot certify an item or decide the business outcome.
         session_echo = all(layer.get("session_id", session_id) == session_id for layer in (obj, item))
@@ -881,7 +888,7 @@ def apply_codex_event(
         if item_type == "agent_message" and (not bound or not _message_consistent(event_type, obj, item)):
             state.source_incomplete = True
         if item_type == "command_execution":
-            state.command_event(event_type, obj, item, bound=bound)
+            state.command_event(event_type, obj, item, bound=bound, owns_id=owns_id)
             return
         if event_type == "item.started":
             return

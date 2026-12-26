@@ -195,7 +195,9 @@ def test_normal_codex_nonzero_exits_and_worker_prose_never_assert_approval():
 def test_large_command_stream_keeps_one_bounded_diagnostic():
     state = run_frames([*OPEN, command(0, -1), command(1, 17), *(command(i, 0) for i in range(2, 10002))])
     evidence = state.command_summary("task_fixture", "s")
-    assert evidence.total == 10002 and evidence.failed == 2 and evidence.last_exit == 0
+    assert evidence.total == 10002 and evidence.failed == 2 and evidence.incomplete
+    assert evidence.first_identified.exit_code == 17 and evidence.last_exit is None
+    assert finalize_codex_turn(state)[2][-1].endswith("total=10002, failed=2, pending=0, last_exit=0")
     assert len(evidence.model_dump_json()) < 512
     assert not state.final_source("task_fixture", "s", "")
 
@@ -770,3 +772,100 @@ def test_completion_without_start_and_ordinary_nonzero_keep_their_existing_seman
     assert not summary.incomplete and summary.first_identified.kind == "nonzero_exit"
     assert summary.first_identified.event_index == 3 and summary.last_exit == 0
     assert finalize_codex_turn(state)[0] == "end_turn"
+
+
+def item_frame(kind, key, event="item.started"):
+    return {"type": event, "item": {"type": kind, "id": key}}
+
+
+@pytest.mark.parametrize("kind", ["agent_message", "file_change", "reasoning"])
+@pytest.mark.parametrize("edge", ["open", "closed", "insert-start", "insert-close", "late"])
+@pytest.mark.parametrize("independent", [False, True])
+async def test_conflicting_item_does_not_own_a_command(codex_fake, bridge_home, kind, edge, independent):
+    reg, dispatch, calls = codex_fake
+    key = "item_0"
+    op = command(0, 7, "failed", id=key)
+    start = item_frame("command_execution", key)
+    other = item_frame(kind, key)
+    done = (
+        message(key, "progress", "commentary") if kind == "agent_message" else item_frame(kind, key, "item.completed")
+    )
+    rows = {
+        "open": [other, op],
+        "closed": [done, op],
+        "insert-start": [start, other, op],
+        "insert-close": [start, done, op],
+        "late": [op, done],
+    }[edge]
+    if independent:
+        rows.append(command(1, 5, "failed", id="item_1"))
+    tid = await dispatch([*OPEN, *rows, message(), ERROR])
+    _, result, *_ = await surfaces(reg, tid, bridge_home)
+    summary = result["command_summary"]
+    assert result["status"] == "failed" and len(calls) == 1
+    assert summary["total"] == summary["failed"] == (2 if independent else 1) and not summary["pending"]
+    assert summary["incomplete"] and summary["authority"] == "unknown" and PROTECTED not in str(summary)
+    assert summary["first_failure"] == summary["first_identified"]
+    if independent:
+        assert summary["first_identified"]["event_index"] == len(OPEN) + len(rows)
+        assert summary["first_identified"]["exit_code"] == summary["last_exit"] == 5
+    else:
+        assert summary["first_identified"] is None and summary["last_exit"] is None
+
+
+def test_late_collision_withdraws_only_the_affected_command():
+    state = run_frames(
+        [
+            *OPEN,
+            message("prior", phase=None),
+            command(0, 7, "failed", id="item_0"),
+            command(1, 5, "failed", id="item_1"),
+            command(2, 0, "completed", id="item_2"),
+            item_frame("file_change", "item_0"),
+            ERROR,
+        ]
+    )
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.incomplete and summary.first_failure.exit_code == summary.first_identified.exit_code == 5
+    assert summary.last_exit == 0 and summary.total == 3 and summary.failed == 2
+    assert state.text == "actual answer"
+    assert state.final_source("task_fixture", "s", state.text) is None
+
+
+async def test_item_numbers_are_local_to_a_ticket(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    first = await dispatch([*OPEN, message("item_0"), ERROR])
+    _, result, *_ = await surfaces(reg, first, bridge_home)
+    assert result["final_answer"]["item_id"] == "item_0"
+    await reg.ack_task(first)
+    second = await dispatch(
+        [
+            *OPEN,
+            item_frame("command_execution", "item_0"),
+            message("item_1", "progress", "commentary"),
+            command(0, 7, "failed", id="item_0"),
+            command(1, 5, "failed", id="item_2"),
+            message(),
+            ERROR,
+        ],
+        sid=result["session_id"],
+    )
+    _, current, *_ = await surfaces(reg, second, bridge_home)
+    assert calls == [(first, True, None), (second, True, THREAD)]
+    summary = current["command_summary"]
+    assert not summary["incomplete"] and summary["first_identified"]["exit_code"] == 7
+    assert summary["last_exit"] == 5 and current["final_answer"]["task_id"] == second
+
+
+def test_item_budget_reserves_space_for_an_open_command(monkeypatch):
+    monkeypatch.setattr("agent_bridge.codex_exec._SOURCE_ITEM_BUDGET", 2)
+    frames = [*OPEN, item_frame("command_execution", "item_0"), message("item_1", phase="commentary")]
+    closed = command(0, 7, "failed", id="item_0")
+    overflow = command(2, 5, "failed", id="item_2")
+    state = run_frames([*frames, overflow, closed, END])
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.total == summary.failed == 2 and summary.incomplete and not summary.pending
+    assert summary.first_identified.exit_code == summary.last_exit == 7
+    assert finalize_codex_turn(state)[0] == "end_turn"
+    over = run_frames([*frames, closed, overflow, END]).command_summary("task_fixture", "s")
+    assert over.incomplete and over.first_identified.exit_code == 7 and over.last_exit is None
