@@ -228,6 +228,7 @@ class Task(BaseModel):
     last_tool: str | None = None
     inbox_home: str | None = None
     _progress: Callable[[], None] | None = PrivateAttr(default=None)
+    _mxc_round: int | None = PrivateAttr(default=None)
 
     @field_validator("metadata")
     @classmethod

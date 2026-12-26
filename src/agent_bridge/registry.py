@@ -36,6 +36,7 @@ from agent_bridge.agy_slots import (
 )
 from agent_bridge.billing_store import record_receipt_to_ledger
 from agent_bridge.codex_mxc import validate_admission
+from agent_bridge.codex_mxc_ticket import binding
 from agent_bridge.config import (
     COORDINATOR_MODE_HINTS,
     AgentConfig,
@@ -1363,6 +1364,7 @@ class Registry:
                 "asked for a worker on this task. If they did, retry with "
                 "user_requested=true; otherwise do the work yourself."
             )
+        raw_request_id, raw_effort = request_id, effort
         if request_id is not None:
             try:
                 request_id = str(uuid.UUID(request_id))
@@ -1389,12 +1391,17 @@ class Registry:
         envelope = Task.freeze_metadata(dict(metadata or {}))
         allow_xhigh = agent_cfg.protocol in {"agy", "codex"}
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)
+        measure = binding(self.home, agent_cfg)
+        if measure and (request_id != raw_request_id or effort != raw_effort or agent != "codex" or session_id == ""):
+            raise ValueError("MXC diagnostic requires canonical request fields")
         # Compare supplied arguments, not selections inherited from a mutable session.
         request: tuple = (agent, message, str(resolved_cwd), session_id, model, effort, title, user_requested)
         if envelope or readonly:
             request += (sorted(envelope.items()), readonly)
         async with self._lock, contextlib.AsyncExitStack() as admissions:
             if request_id is not None and request_id in self._requests:
+                if measure:
+                    raise ValueError("MXC diagnostic request already consumed")
                 previous_fp, task_id = self._requests[request_id]
                 if previous_fp != _request_fingerprint(request):
                     raise ValueError("request_id is already bound to a different dispatch request")
@@ -1455,6 +1462,21 @@ class Registry:
                     proc_state=ProcState.spawning,
                 )
                 self._stamp_owner(session)
+            approved_round = None
+            if measure is not None:
+                approved_round = measure.admit(
+                    agent_cfg,
+                    request_id=request_id,
+                    cwd=cwd,
+                    session=session if session_id is not None else None,
+                    message=message,
+                    model=model,
+                    effort=effort,
+                    readonly=readonly,
+                    metadata=envelope,
+                    user_requested=user_requested,
+                    title=title,
+                )
             previous_binding = (session.agy_slot, session.agy_project_id)
             guarded = await self._admit_agy_turn(admissions, agent_cfg, session)
             if session_id is None:
@@ -1489,6 +1511,7 @@ class Registry:
                     session.agy_first_task_id = task.task_id
                 else:
                     session.agy_reused = True
+            task._mxc_round = approved_round
             self._stamp_owner(task)
             self.tasks[task.task_id] = task
             self._launched.add(task.task_id)

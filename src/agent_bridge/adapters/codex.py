@@ -22,6 +22,7 @@ from agent_bridge.codex_exec import (
     yolo_requested,
 )
 from agent_bridge.codex_mxc import pinned_command, prepare_environment, require_private_temp, validate_trial
+from agent_bridge.codex_mxc_ticket import binding
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import Session, Task, TurnResult
 from agent_bridge.processes import (
@@ -123,15 +124,23 @@ class CodexAdapter(Adapter):
 
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         trial = self.agent.codex_mxc_trial and not task.readonly
-        if trial:
+        gate = binding(self.home, self.agent)
+        proof = None
+        if gate is not None and (not trial or task._mxc_round not in (1, 2)):
+            raise ValueError("MXC diagnostic launch lacks a registry-authorized turn")
+        if trial and gate is None:
             validate_trial(self.home, Path(task.cwd), self.agent)
             # Reject the known platform gap before allocating a leaf, probing a
             # CLI, resolving host settings or publishing any prompt event.
             require_private_temp()
         env = self._worker_env()
-        if trial:
+        if gate is not None and task._mxc_round is not None:
+            proof = gate.reserve(task._mxc_round, task, session, env)
+        elif trial:
             prepare_environment(env, task.task_id)
         cmd = self._build_cmd(session, task, env)
+        if proof:
+            proof.seal_launch(cmd, env)
         # Snapshot the same per-turn selection as the argv builder before any
         # await. A failed spawn is not evidence that the worker was asked.
         yolo = yolo_requested(self.agent.session_meta)
@@ -140,6 +149,8 @@ class CodexAdapter(Adapter):
         env = self._enforce_spawn_env(env)
         if trial and any(name not in env for name in ("TEMP", "TMP", "TMPDIR", "CODEX_HOME")):
             raise ValueError("MXC trial environment policy conflict")
+        if proof:
+            proof.recheck_spawn(cmd, env)
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -202,11 +213,15 @@ class CodexAdapter(Adapter):
                     raw = line.decode("utf-8").rstrip()
                     obj = json.loads(raw, object_pairs_hook=state.decode_object)
                 except UnicodeDecodeError:
+                    if proof:
+                        raise ValueError("MXC diagnostic invalid UTF-8") from None
                     state.frame_loss = True
                     state.issues.add("invalid UTF-8 in Codex JSONL stream")
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 except (ValueError, RecursionError) as exc:
+                    if proof:
+                        raise ValueError("MXC diagnostic malformed JSONL") from None
                     state.frame_loss = True
                     state.issues.add("malformed or truncated Codex JSONL frame")
                     if isinstance(exc, json.JSONDecodeError) and watch.truncated_tool(raw):
@@ -216,6 +231,8 @@ class CodexAdapter(Adapter):
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 if not isinstance(obj, dict):
+                    if proof:
+                        raise ValueError("MXC diagnostic invalid JSONL frame")
                     state.frame_loss = True
                     state.issues.add("invalid Codex JSONL frame")
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
@@ -223,6 +240,10 @@ class CodexAdapter(Adapter):
                 # Account for the triggering completion exactly once before
                 # the watchdog can interrupt delivery of this turn.
                 apply_codex_event(state, obj, task_id=task.task_id, session_id=task.session_id)
+                if proof:
+                    if state.thread_conflict or state.frame_loss or state.issues:
+                        raise ValueError("MXC diagnostic stopped on uncertain frame")
+                    proof.event(obj)
                 if state.thread_conflict:
                     # Never publish the other thread's data as this session's
                     # transcript, tool progress, or result (including on cancel).
@@ -275,6 +296,23 @@ class CodexAdapter(Adapter):
                 # Registry replaces task.warnings when it saves a TurnResult.
                 # Keep the guard's sanitized last three steps in the full receipt.
                 warnings = [*task.warnings, *warnings]
+            if proof:
+                proof.finish(
+                    state.thread_id,
+                    state.text,
+                    stop_reason,
+                    bool(
+                        state.thread_conflict
+                        or state.frame_loss
+                        or state.issues
+                        or error
+                        or stderr_tail
+                        or stderr_clipped
+                        or not state.thread_started
+                        or not state.turn_completed
+                        or proc.returncode != 0
+                    ),
+                )
             if stop_reason == "end_turn":
                 session.native_session_id = state.thread_id
             elif state.agent_messages:

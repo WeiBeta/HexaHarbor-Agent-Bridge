@@ -356,3 +356,361 @@ async def test_trial_dispatch_scope_and_readonly(fixture_slot, tmp_path, monkeyp
     cmd = worker._build_cmd(session, task)
     assert "workspace-write" not in cmd and "read-only" in cmd and 'windows.sandbox="mxc"' in cmd
     assert 'approval_policy="never"' in cmd and "--approve-for-me" not in cmd
+
+
+# Offline measurements deliberately use a separate evidence root and a native
+# JSONL stand-in. No CLI, model, stored identity or default profile is read.
+def test_diagnostic_never_selectable_by_configuration(fixture_slot):
+    from agent_bridge import codex_mxc_ticket as diag
+
+    bridge, _, _ = fixture_slot
+    cfg = bridge.agent
+    marked = AgentConfig.model_validate({**cfg.model_dump(), "_mxc_measurement": True})
+    assert diag.binding(bridge.home, marked) is None
+    with pytest.raises(ValueError, match="pre-tool guard"):
+        diag.Measurement(bridge.home, cfg)
+    with pytest.raises(ValueError, match="private TEMP"):
+        trial.require_private_temp()
+
+
+@pytest.fixture
+def diagnostic_slot(fixture_slot, monkeypatch):
+    import hashlib
+
+    from agent_bridge import codex_mxc_ticket as diag
+
+    worker, _, task = fixture_slot
+    root = trial.ROOT
+    diag_root = root / "diagnostic"
+    for name in ("record", "frozen", "cli", "control", "trusted"):
+        (diag_root / name).mkdir(parents=True)
+    content = [f"sample {i}\n".encode() for i in range(6)]
+    spec = [
+        dict(path=f"Sub/sample-{i}.txt", sha256=hashlib.sha256(b).hexdigest().upper(), bytes=len(b))
+        for i, b in enumerate(content)
+    ]
+    (diag_root / "frozen/contract.json").write_text(json.dumps({"expected": spec}))
+    fixed = {"ticket_id": "ZQMXC27-S1-R1", "write_mode": "repo_write", "route": "HH-MXC-1227"}
+    plan = dict(
+        fixed=fixed,
+        model="gpt-6.2-sol",
+        effort="xhigh",
+        rounds=[
+            dict(
+                request_id=diag.TURN_IDS[n - 1],
+                message_sha256=diag.sha(f"measure {n}".encode()),
+                commands=[f"check {n} before", f"check {n} after"],
+                paths=[p["path"] for p in spec[0 if n == 1 else 2 : 2 if n == 1 else 6]],
+            )
+            for n in (1, 2)
+        ],
+    )
+    monkeypatch.setattr(diag, "manifest", lambda *_: plan)
+    monkeypatch.setattr(
+        diag,
+        "host_binding",
+        lambda *_: dict(host_defaults=["A" * 64 + ":" + "B" * 64], expected="C" * 64 + ":" + "D" * 64),
+    )
+    # There is no product interlock provider. Only this offline harness can
+    # drive the verifier, with a stand-in process and an independent test root.
+    monkeypatch.setattr(diag, "require_interlock", lambda: None)
+    monkeypatch.setattr(adapter, "gateway_overrides", lambda *_: ['openai_base_url="https://fixture.invalid/"'])
+    monkeypatch.setattr(CodexAdapter, "_worker_env", lambda _: dict(SYSTEMROOT=os.environ["SYSTEMROOT"]))
+    assert worker.agent.command == ["test-codex.exe"]
+    worker.agent.codex_gateway_passthrough = True
+    gate = diag.Measurement(worker.home, worker.agent)
+    worker.agent._mxc_measurement = gate
+    args = dict(
+        agent="codex",
+        message="measure 1",
+        cwd=task.cwd,
+        user_requested=True,
+        readonly=False,
+        request_id=diag.TURN_IDS[0],
+        metadata=fixed.copy(),
+        model=plan["model"],
+        effort=plan["effort"],
+    )
+    return worker, gate, args, content
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MXC")
+@pytest.mark.parametrize(
+    "delta",
+    [
+        {"readonly": True},
+        {"message": "wrong"},
+        {"effort": "xhigh "},
+        {"model": "different"},
+        {"metadata": {}},
+        {"request_id": "9a6b0263-760a-4216-9afb-b85558d0d65a"},
+        {"request_id": None},
+        {"title": "other"},
+        {"metadata": {"ticket_id": "wrong", "write_mode": "repo_write", "route": "HH-MXC-1227"}},
+        {
+            "metadata": {
+                "ticket_id": "ZQMXC27-S1-R1",
+                "write_mode": "repo_write",
+                "route": "HH-MXC-1227",
+                "other": "extra",
+            }
+        },
+        {"message": "measure 1 "},
+        {"request_id": "{296d3bd2-f3ee-4bb2-a861-43afe4525199}"},
+        {"effort": None},
+        {"model": None},
+        {"session_id": ""},
+    ],
+)
+async def test_diagnostic_refuse_before_charge(diagnostic_slot, delta):
+    worker, gate, args, _ = diagnostic_slot
+    reg = Registry.create(worker.home)
+    reg.config.agents["codex"] = worker.agent
+    with pytest.raises(ValueError):
+        await reg.dispatch_task(**(args | delta))
+    assert not reg.tasks and not any(gate.ledger.iterdir()) and gate.count == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MXC")
+async def test_diagnostic_binding_overlay_and_pollution(diagnostic_slot):
+    worker, gate, args, _ = diagnostic_slot
+    reg = Registry.create(worker.home)
+    reg.config.agents["codex"] = worker.agent
+    for field, val in (
+        ("codex_gateway_passthrough", False),
+        ("config_overrides", ["sandbox_workspace_write.network_access=true"]),
+        ("env", {"TMP": "outside"}),
+    ):
+        original = getattr(worker.agent, field)
+        setattr(worker.agent, field, val)
+        with pytest.raises(ValueError):
+            await reg.dispatch_task(**args)
+        setattr(worker.agent, field, original)
+    (gate.slot / "junk").write_text("pollution")
+    with pytest.raises(ValueError):
+        await reg.dispatch_task(**args)
+    assert not reg.tasks and not any(gate.ledger.iterdir()) and gate.count == 0
+
+
+def _demo_proof(number, task, phase):
+    expected = "C" * 64 + ":" + "D" * 64
+    local = "E" * 64 + ":" + "F" * 64
+    profile = "1" * 64 + ":" + "2" * 64
+    paths = dict(
+        LOCALAPPDATA=profile,
+        LocalDefault=local,
+        Leaf=expected,
+        TEMP=local,
+        TMP=local,
+        TMPDIR=expected,
+        GetTempPathW=local,
+        GetTempPath2W=local,
+    )
+    return dict(
+        round=number,
+        phase=phase,
+        task=task,
+        host_match=False,
+        first_child_same=True,
+        paths=paths,
+        mode="container_default",
+        native_temp_verified=False,
+        files=(0 if number == 1 else 2) if phase == "before" else (2 if number == 1 else 6),
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MXC")
+@pytest.mark.parametrize(
+    "fault", ["", "blocked", "default", "frame", "uncertain", "drift", "thread", "receipt", "pollution", "argv", "env"]
+)
+async def test_diagnostic_isolated_registry_stdio(diagnostic_slot, monkeypatch, tmp_path, fault):
+    from agent_bridge import codex_mxc_ticket as diag
+
+    worker, gate, request, content = diagnostic_slot
+    original = asyncio.create_subprocess_exec
+    stub = tmp_path / "controlled-stdio.py"
+    stub.write_text(
+        "import json,sys,pathlib\n"
+        "data=json.loads(pathlib.Path(sys.argv[1]).read_bytes())\n"
+        "assert sys.stdin.read()==data['message']\n"
+        "for row in data['frames']:\n"
+        "    if 'synthetic_fixture' in row:\n"
+        "        for name,txt in row['synthetic_fixture'].items():\n"
+        "            dest=pathlib.Path(name)\n"
+        "            dest.parent.mkdir(exist_ok=True)\n"
+        "            with dest.open('xb') as f: f.write(txt.encode())\n"
+        "    else: print(json.dumps(row),flush=True)\n",
+        encoding="utf8",
+    )
+    calls = []
+
+    async def controlled(*argv, **kwargs):
+        assert argv[0] == "test-codex.exe"
+        n = len(calls) + 1
+        assert n <= 2 and kwargs["cwd"] == str(gate.slot)
+        calls.append(list(argv))
+        rec = json.loads((gate.ledger / f"round-{n}.json").read_bytes())
+        entry = gate.seal["rounds"][n - 1]
+        assert n == rec["number"] and all(kwargs["env"][k] == rec["leaf"] for k in ("TEMP", "TMP", "TMPDIR"))
+        frames = [dict(type="thread.started", thread_id=THREAD), dict(type="turn.started")]
+        for index in (0, 1, 2):
+            if index == 1:
+                paths = entry["paths"]
+                files = {name: content[i].decode() for i, name in enumerate(paths, 0 if n == 1 else 2)}
+                one = dict(type="file_change", id="patch", changes=[dict(kind="add", path=k) for k in files])
+            else:
+                one = dict(type="command_execution", id=f"cmd-{index}", command=entry["commands"][index // 2])
+            frames.append(dict(type="item.started", item=one))
+            if index == 1:
+                frames.append(dict(synthetic_fixture=files))
+            else:
+                proof = _demo_proof(n, rec["task"], "before" if not index else "after")
+                if fault == "default":
+                    proof["paths"]["TEMP"] = rec["host_defaults"][0]
+                if fault == "uncertain":
+                    proof["first_child_same"] = False
+                itemout = json.dumps(proof)
+                one = dict(**one, aggregated_output=itemout, exit_code=65 if fault == "blocked" else 0)
+            frames.append(dict(type="item.completed", item=one | dict(status="completed")))
+            if fault in ("blocked", "uncertain", "default"):
+                break
+        frames.extend(
+            [
+                dict(type="item.completed", item=dict(id="answer", type="agent_message", text=f"S1-{n}-MEASURED")),
+                dict(type="turn.completed"),
+            ]
+        )
+        if fault == "frame":
+            frames.insert(2, dict(type="unexpected"))
+        path = tmp_path / f"synthetic-{n}.json"
+        path.write_text(json.dumps(dict(message=f"measure {n}", frames=frames)), encoding="utf8")
+        return await original(sys.executable, "-I", "-S", "-B", str(stub), str(path), **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", controlled)
+    if fault == "argv":
+        builder = CodexAdapter._build_cmd
+        monkeypatch.setattr(CodexAdapter, "_build_cmd", lambda *a: [*builder(*a), "--add-dir", "X:/extra"])
+    if fault == "env":
+        monkeypatch.setattr(CodexAdapter, "_enforce_spawn_env", lambda _, env: env | {"TEMP": "other"})
+    reg = Registry.create(worker.home)
+    reg.config.agents["codex"] = worker.agent
+    reg.config.env.discover_proxy = False
+    await reg.start()
+    try:
+        first = await reg.dispatch_task(**request)
+        sid = first["session_id"]
+        await reg.wait_task(first["task_id"], 12)
+        result = await reg.get_result(first["task_id"])
+        if fault in ("argv", "env", "blocked", "uncertain", "default", "frame"):
+            assert result["status"] == "failed", result
+            assert len(calls) == (0 if fault in ("argv", "env") else 1)
+            assert not gate.prior and gate.count == 1
+            assert not (gate.ledger / "accepted-1.json").exists()
+            # A JSONL reader can reject observed evidence, but cannot grant a pre-action lock.
+            # A fast fixture process can already have published its patch by then.
+            if fault != "frame":
+                assert not list(gate.slot.glob("Sub/*.txt"))
+            else:
+                assert len(list(gate.slot.glob("Sub/*.txt"))) <= 2
+            return
+        assert result["status"] == "completed", result
+        assert result["result_text"] == "S1-1-MEASURED" and gate.prior and gate.prior.complete
+        assert reg.sessions[sid].native_session_id == THREAD
+        with pytest.raises(ValueError):
+            await reg.dispatch_task(**request)
+        await reg.ack_task(first["task_id"])
+        second = request | dict(message="measure 2", session_id=sid, request_id=diag.TURN_IDS[1])
+        if fault:
+            if fault == "thread":
+                reg.sessions[sid].native_session_id = "b5459687-efad-4f90-909d-bfe034fe84fc"
+            elif fault == "receipt":
+                receipt = receipt_path(first["task_id"], worker.home)
+                data = json.loads(receipt.read_bytes())
+                receipt.write_text(json.dumps(data | {"status": "failed"}))
+            elif fault == "drift":
+                (gate.slot / gate.spec[0]["path"]).write_bytes(b"changed")
+            else:
+                (gate.slot / "unrelated").mkdir()
+            with pytest.raises(ValueError):
+                await reg.dispatch_task(**second)
+            assert gate.count == len(calls) == 1
+            return
+        submitted = await reg.dispatch_task(**second)
+        await reg.wait_task(submitted["task_id"], 12)
+        follow = await reg.get_result(submitted["task_id"])
+        assert follow["status"] == "completed" and follow["result_text"] == "S1-2-MEASURED", follow
+        await reg.ack_task(submitted["task_id"], end_session=True)
+        assert calls[1][-3:] == ["resume", THREAD, "-"] and calls[0].count("--no-subagents") == 1
+        assert len(calls) == gate.count == 2
+        assert len([p for p in gate.slot.rglob("*.txt")]) == 6
+        assert all(not any(x.iterdir()) for x in gate.slot.glob(".hh-temp-task_*"))
+        with pytest.raises(ValueError):
+            await reg.dispatch_task(**second)
+        assert len(calls) == 2
+    finally:
+        await reg.stop()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MXC")
+@pytest.mark.parametrize(
+    "failure",
+    ["host_id", "host_path", "unverifiable", "leaf", "unverified", "duplicate", "explicit", "unknown", "leaf_default"],
+)
+def test_diagnostic_proof_conditions(diagnostic_slot, failure):
+    from agent_bridge import codex_mxc_ticket as diag
+
+    _, gate, _, _ = diagnostic_slot
+    task = Task(task_id="task_0123456789", session_id="s", message="fixed", agent="codex", cwd=str(gate.slot))
+    proof = _demo_proof(1, task.task_id, "before")
+    fields = proof["paths"]
+    expected = fields["Leaf"]
+    host = "A" * 64 + ":" + "B" * 64
+    turn = diag.Turn(gate, task, gate.slot, 1, dict(expected=expected, host_defaults=[host]))
+    if failure == "host_id":
+        fields["LOCALAPPDATA"] = host.split(":")[0] + ":" + fields["LOCALAPPDATA"].split(":")[1]
+    elif failure == "host_path":
+        fields["LOCALAPPDATA"] = fields["LOCALAPPDATA"].split(":")[0] + ":" + host.split(":")[1]
+    elif failure == "unverifiable":
+        proof["files"] = False
+    elif failure == "leaf":
+        fields["TMPDIR"] = fields["TEMP"]
+    elif failure == "unverified":
+        proof["native_temp_verified"] = True
+    elif failure == "duplicate":
+        with pytest.raises(ValueError):
+            json.loads('{"mode":false,"mode":true}', object_pairs_hook=diag.unique_pairs)
+        return
+    elif failure == "unknown":
+        fields["TEMP"] = fields["LOCALAPPDATA"]
+    elif failure == "leaf_default":
+        fields["LocalDefault"] = expected
+    else:
+        for key in ("TEMP", "TMP", "GetTempPathW", "GetTempPath2W"):
+            fields[key] = expected
+        proof.update(mode="explicit_leaf", native_temp_verified=True)
+        turn.proof_check(proof)
+        return
+    with pytest.raises(ValueError):
+        turn.proof_check(proof)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MXC")
+def test_diagnostic_fixed_execution_without_launch(diagnostic_slot):
+    from agent_bridge import codex_mxc_ticket as diag
+
+    worker, gate, args, _ = diagnostic_slot
+    # A crash reservation or foreign persistent record never re-arms a fresh process.
+    (gate.ledger / "stale.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="consumed"):
+        diag.Measurement(worker.home, worker.agent)
+    worker.agent._mxc_measurement = object()
+    with pytest.raises(ValueError, match="local"):
+        diag.binding(worker.home, worker.agent)
+    assert "_mxc_measurement" not in worker.agent.model_dump()
+    with pytest.raises(ValueError, match="not an explicit write"):
+        gate.admit(
+            worker.agent,
+            session=None,
+            title=None,
+            **({k: v for k, v in args.items() if k != "agent"} | {"user_requested": False}),
+        )
