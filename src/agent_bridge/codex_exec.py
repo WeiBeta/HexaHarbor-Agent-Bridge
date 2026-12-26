@@ -488,6 +488,8 @@ class CodexTurnState:
         # collision can withdraw evidence without losing independent failures.
         self.command_issues: dict[str, CodexCommandIssue] = {}
         self.command_incomplete = False
+        # Alias conflicts can precede an otherwise ordinary command completion.
+        self.disputed_ids: set[str] | None = set()
         # Only tracked, unresolved starts need an attribution flag.
         self.unbound_starts: set[str] = set()
         self.command_clipped = False
@@ -518,6 +520,26 @@ class CodexTurnState:
             self.frame_loss = True
         return frame
 
+    def _withdraw_command(self, key: str) -> None:
+        if key in self.finished_commands or key in self.pending_commands:
+            self.command_incomplete = True
+            self.command_issues.pop(key, None)
+            if self.last_exit_id == key:
+                self.last_exit_id = None
+
+    def dispute_item(self, frame: Mapping[str, Any], item: dict[str, Any]) -> None:
+        """Reject all conflicting aliases without redefining the legacy item or its outcome."""
+        if "command_execution" in (item.get("type"), item.get("item_type"), frame.get("item_type")):
+            self.command_incomplete = True
+        for key in (item.get("id"), item.get("item_id"), frame.get("item_id")):
+            if not isinstance(key, str) or not key.strip() or len(key) > 64:
+                continue
+            self._withdraw_command(key)
+            if self.disputed_ids is not None:
+                self.disputed_ids.add(key)
+                if len(self.disputed_ids) > _SOURCE_ITEM_BUDGET:
+                    self.disputed_ids = None  # Fail closed for new evidence, not for independent past observations.
+
     def observe_item(self, event: str, item: dict[str, Any]) -> bool:
         """Track ownership per ticket even when the final-answer locator is already lost."""
         key = item.get("id")
@@ -543,11 +565,7 @@ class CodexTurnState:
         if key in self.closed_ids or not compatible:
             self.source_incomplete = True
             self.closed_ids.add(key)
-            if key in self.finished_commands or key in self.pending_commands:
-                self.command_incomplete = True
-                self.command_issues.pop(key, None)
-                if self.last_exit_id == key:
-                    self.last_exit_id = None
+            self._withdraw_command(key)
             return False
         if event == "item.started":
             self.open_items[key] = (kind, phase)
@@ -653,7 +671,7 @@ class CodexTurnState:
         if not isinstance(item_id, str) or not item_id.strip():
             self._invalid_command("command missing item id", key="" if bound else None)
             return
-        bound = bound and owns_id
+        bound = bound and owns_id and self.disputed_ids is not None and item_id not in self.disputed_ids
         if not bound:
             self.command_incomplete = True
         if item_id in self.finished_commands:
@@ -893,7 +911,10 @@ def apply_codex_event(
         # A worker-defined session_id is not a native thread or turn binding.
         # An unverified echo cannot certify an item or decide the business outcome.
         session_echo = all(layer.get("session_id", session_id) == session_id for layer in (obj, item))
-        bound = state.in_turn and not state.frame_loss and session_echo and _matches_item(obj, item)
+        consistent = _matches_item(obj, item)
+        if not consistent:
+            state.dispute_item(obj, item)
+        bound = state.in_turn and not state.frame_loss and session_echo and consistent
         if item_type == "agent_message" and (not bound or not _message_consistent(event_type, obj, item)):
             state.source_incomplete = True
         if item_type == "command_execution":

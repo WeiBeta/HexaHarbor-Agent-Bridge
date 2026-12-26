@@ -941,6 +941,81 @@ def item_frame(kind, key, event="item.started"):
     return {"type": event, "item": {"type": kind, "id": key}}
 
 
+@pytest.mark.parametrize("event", ["item.started", "item.completed"])
+@pytest.mark.parametrize("outer_command", [False, True])
+def test_mirrored_command_type_conflict_prevents_exact_zero(event, outer_command):
+    other = item_frame("file_change", "c_2", event)
+    inner = other if outer_command else {**command(2, 0, id="c_2"), "type": event}
+    disputed = {**inner, "item_type": "command_execution" if outer_command else "file_change"}
+    good = command(1, 0)
+    ordinary = run_frames([*OPEN, good, other, END]).command_summary("t", "s")
+    assert ordinary.nonzero_exit == ordinary.reported_denial == 0 and not ordinary.incomplete
+    state = run_frames([*OPEN, good, disputed, END])
+    summary = state.command_summary("t", "s")
+    assert summary.incomplete and summary.nonzero_exit is summary.reported_denial is None
+    assert summary.total == (1 if outer_command else 2)
+    pending = not outer_command and event == "item.started"
+    assert finalize_codex_turn(state)[0] == ("needs_verification" if pending else "end_turn")
+
+
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+async def test_mirrored_command_ids_lose_only_disputed_evidence(codex_fake, bridge_home, inner, before, independent):
+    reg, dispatch, calls = codex_fake
+    denial = command(2, -1, "denied", id="c_2")
+    actual, echo = ("c_2", "c_3") if inner else ("c_3", "c_2")
+    conflict = {**command(3, 0, id=actual), "item_id": echo}
+    rows = [conflict, denial] if before else [denial, conflict]
+    if independent:
+        rows.append(command(4, None, "declined"))
+    tid = await dispatch([*OPEN, command(1, 0), *rows, END])
+    result = await assert_observations(reg, tid, bridge_home)
+    summary = result["command_summary"]
+    assert summary["incomplete"] and summary["nonzero_exit"] is summary["reported_denial"] is None
+    assert summary["first_denial_event"] == (6 if independent else None)
+    assert summary["last_exit"] is None
+    replacement = {"event_index": 6, "kind": "reported_denial", "exit_code": None} if independent else None
+    assert summary["first_failure"] == summary["first_identified"] == replacement
+    assert summary["total"] == (2 if inner else 3) + int(independent)
+    assert result["status"] == "failed" and len(calls) == 1
+
+
+def test_all_disputed_aliases_retract_only_their_evidence():
+    rows = [command(1, 7, "failed", id="a"), command(2, -1, "denied", id="b"), command(3, 8, "failed", id="c")]
+    alias = item_frame("file_change", "a")
+    alias["item"].update(item_id="b", item_type="command_execution")
+    tail = [command(4, -1, "denied"), command(5, 5, "failed"), {**alias, "item_id": "c"}]
+    summary = run_frames([*OPEN, *rows, *tail, END]).command_summary("t", "s")
+    assert summary.incomplete and summary.nonzero_exit is summary.reported_denial is None
+    assert summary.total == summary.failed == 5 and summary.last_exit == 5
+    assert summary.first_denial_event == summary.first_failure.event_index == summary.first_identified.event_index == 6
+
+
+def test_conflicting_start_with_invalid_aliases_cannot_recertify_an_exit(monkeypatch):
+    monkeypatch.setattr("agent_bridge.codex_exec._SOURCE_ITEM_BUDGET", 3)
+    start = item_frame("command_execution", "c_1")
+    conflict = {**item_frame("file_change", "c_2"), "item_type": "command_execution", "item_id": "c_1"}
+    conflict["item"]["item_id"] = {"invalid": "not an ID"}
+    frames = [*OPEN, start, conflict, command(1, 7, "failed", id="c_1"), END]
+    summary = run_frames(frames).command_summary("t", "s")
+    assert summary.incomplete and summary.first_failure is summary.first_identified is summary.last_exit is None
+    assert summary.pending == 0 and summary.total == summary.failed == 1
+    state = run_frames([*OPEN, command(0, -1, "denied"), *(dict(conflict, item_id=str(i)) for i in range(20)), END])
+    assert state.command_summary("t", "s").first_denial_event == 3
+    assert state.disputed_ids is None
+
+
+@pytest.mark.parametrize("bad_id", [None, [], {}, 7, " ", "x" * 65])
+def test_inner_alias_contradiction_still_retracts_prior_claim(bad_id):
+    denial = command(2, -1, "denied", id="c_2")
+    other = item_frame("file_change", "c_3")
+    other["item"].update(item_id="c_2", item_type="command_execution")
+    summary = run_frames([*OPEN, denial, {**other, "item_id": bad_id}, END]).command_summary("t", "s")
+    assert summary.incomplete and summary.first_denial_event is summary.first_identified is summary.last_exit is None
+    assert summary.total == summary.failed == 1
+
+
 @pytest.mark.parametrize("kind", ["agent_message", "file_change", "reasoning"])
 @pytest.mark.parametrize("edge", ["open", "closed", "insert-start", "insert-close", "late"])
 @pytest.mark.parametrize("independent", [False, True])
