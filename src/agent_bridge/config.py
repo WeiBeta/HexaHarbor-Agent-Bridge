@@ -271,6 +271,7 @@ class AgentConfig(BaseModel):
     # key=value). With readonly, reject anything outside approved model
     # settings. The gateway guard never imports CLI user config.toml.
     codex_gateway_passthrough: StrictBool = False
+    codex_mxc_trial: StrictBool = False
     codex_gateway_path: Path | None = None
     config_overrides: list[str] = Field(default_factory=list)
     # Antigravity CLI only: execution mode (--mode accept-edits|auto|plan),

@@ -21,6 +21,7 @@ from agent_bridge.codex_exec import (
     resolve_codex_command,
     yolo_requested,
 )
+from agent_bridge.codex_mxc import pinned_command, prepare_environment, require_private_temp, validate_trial
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import Session, Task, TurnResult
 from agent_bridge.processes import (
@@ -58,8 +59,17 @@ class CodexAdapter(Adapter):
         return resolve_codex_command(self.agent.command, self.agent.fallback_commands, env=env)
 
     def _build_cmd(self, session: Session, task: Task, env: dict[str, str] | None = None) -> list[str]:
-        command = self._base_cmd(env)
+        trial = self.agent.codex_mxc_trial and not task.readonly
+        if trial:
+            validate_trial(self.home, Path(task.cwd), self.agent)
+            if task.cwd != session.cwd or self.agent.config_overrides or yolo_requested(self.agent.session_meta):
+                raise ValueError("conflicting MXC trial launch options")
+            command = pinned_command(self.agent)
+        else:
+            command = self._base_cmd(env)
         supports_flag = exec_supports(command, "--no-subagents")
+        if trial and (not supports_flag or not exec_supports(command, "--sandbox")):
+            raise ValueError("MXC trial requires --no-subagents and --sandbox")
         if not supports_flag:
             log.warning("Codex exec lacks --no-subagents; subagent disablement not confirmed")
         if task.readonly and not exec_supports(command, "--sandbox"):
@@ -70,6 +80,7 @@ class CodexAdapter(Adapter):
         return build_codex_exec_argv(
             command,
             readonly=task.readonly,
+            mxc_write=trial,
             no_subagents=supports_flag,
             cwd=task.cwd or session.cwd,
             model=task.model or session.model,
@@ -111,7 +122,15 @@ class CodexAdapter(Adapter):
                 proc.stdin.close()
 
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
+        trial = self.agent.codex_mxc_trial and not task.readonly
+        if trial:
+            validate_trial(self.home, Path(task.cwd), self.agent)
+            # Reject the known platform gap before allocating a leaf, probing a
+            # CLI, resolving host settings or publishing any prompt event.
+            require_private_temp()
         env = self._worker_env()
+        if trial:
+            prepare_environment(env, task.task_id)
         cmd = self._build_cmd(session, task, env)
         # Snapshot the same per-turn selection as the argv builder before any
         # await. A failed spawn is not evidence that the worker was asked.
@@ -119,6 +138,8 @@ class CodexAdapter(Adapter):
         state = CodexTurnState()
         state.thread_id = session.native_session_id
         env = self._enforce_spawn_env(env)
+        if trial and any(name not in env for name in ("TEMP", "TMP", "TMPDIR", "CODEX_HOME")):
+            raise ValueError("MXC trial environment policy conflict")
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -139,7 +160,9 @@ class CodexAdapter(Adapter):
             **kwargs,
         )
         self._procs[session.session_id] = proc
-        task.requested_permission_mode = "read_only" if task.readonly else "yolo" if yolo else "approve_for_me"
+        task.requested_permission_mode = (
+            "workspace_write_mxc" if trial else "read_only" if task.readonly else "yolo" if yolo else "approve_for_me"
+        )
         self._cancelled.discard(session.session_id)
         if proc.pid:
             record_pid(

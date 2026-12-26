@@ -290,6 +290,7 @@ def build_codex_exec_argv(
     config_overrides: Sequence[str] = (),
     readonly: bool = False,
     no_subagents: bool = False,
+    mxc_write: bool = False,
 ) -> list[str]:
     cmd = [
         *command,
@@ -306,7 +307,13 @@ def build_codex_exec_argv(
             raise ValueError("Codex resume does not accept fresh-only subagent flags in the launcher")
     elif no_subagents:
         cmd.append("--no-subagents")
-    if readonly:
+    if mxc_write:
+        if os.name != "nt" or readonly or yolo or len(command) != 1 or not no_subagents:
+            raise ValueError("MXC trial requires a Windows-only, single executable restricted launcher")
+        if model and model.startswith("-"):
+            raise ValueError("invalid MXC trial model")
+        cmd += ["--sandbox", "workspace-write"]
+    elif readonly:
         if any(
             arg.split("=", 1)[0]
             in {
@@ -334,13 +341,14 @@ def build_codex_exec_argv(
         cwd,
     ]
     for item in config_overrides:
-        if readonly:
+        if readonly or mxc_write:
+            mode = "MXC workspace-write" if mxc_write else "readonly"
             # Do not let arbitrary TOML (including quoted/dotted keys) select
             # another permissions profile, review policy or sandbox on resume.
             try:
                 parsed = tomllib.loads(item)
             except ValueError:
-                raise ValueError("invalid Codex override in readonly mode") from None
+                raise ValueError(f"invalid Codex override in {mode} mode") from None
             if len(parsed) != 1 or not set(parsed) <= {
                 "openai_base_url",
                 "model_catalog_json",
@@ -351,7 +359,7 @@ def build_codex_exec_argv(
                 "model_reasoning_summary",
                 "model_verbosity",
             }:
-                raise ValueError("unsupported config override in readonly mode")
+                raise ValueError(f"unsupported config override in {mode} mode")
         # Earlier than the task's -m / effort -c so per-dispatch values win.
         cmd += ["-c", item]
     if model:
@@ -366,7 +374,26 @@ def build_codex_exec_argv(
         if resume_id is not None:
             cmd += ["-c", "agents.enabled=false"]
         cmd += ["-c", "features.multi_agent_v2=false"]
-    if readonly:
+    if mxc_write:
+        # exec/resume accept the legacy sandbox mode, not sandbox's :workspace profile.
+        # No implicit TEMP or extra write roots. Task-private temp lives inside cwd.
+        cmd += [
+            "-c",
+            'sandbox_mode="workspace-write"',
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'windows.sandbox="mxc"',
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+        ]
+    elif readonly:
         # resume inherits the parent exec options. Reassert the same policy
         # after all -c arguments so it also wins over the session defaults.
         cmd += ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']

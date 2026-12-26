@@ -35,6 +35,7 @@ from agent_bridge.agy_slots import (
     verify_unused_slot_home,
 )
 from agent_bridge.billing_store import record_receipt_to_ledger
+from agent_bridge.codex_mxc import validate_admission
 from agent_bridge.config import (
     COORDINATOR_MODE_HINTS,
     AgentConfig,
@@ -1369,8 +1370,9 @@ class Registry:
                 raise ValueError("request_id must be a UUID") from None
         cwd_path = Path(cwd)
         server = self.config.server
-        resolved_cwd, managed = resolve_dispatch_workspace(cwd_path, server.managed_work_root)
         agent_cfg = self.config.get(agent)
+        validate_admission(self.home, cwd_path, agent_cfg)
+        resolved_cwd, managed = resolve_dispatch_workspace(cwd_path, server.managed_work_root)
         if server.enabled_agents and agent not in self._active_agents():
             enabled = ", ".join(sorted(self._active_agents())) or "(none)"
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
@@ -1382,6 +1384,8 @@ class Registry:
             raise ValueError("readonly requires the codex protocol")
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError("metadata must be a string map")
+        if metadata is not None and "readonly" in metadata:
+            raise ValueError("metadata.readonly is reserved; use the top-level readonly boolean")
         envelope = Task.freeze_metadata(dict(metadata or {}))
         allow_xhigh = agent_cfg.protocol in {"agy", "codex"}
         effort = normalize_effort(effort, agent=agent, allow_xhigh=allow_xhigh)

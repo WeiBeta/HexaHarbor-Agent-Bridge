@@ -6,6 +6,7 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import ToolAnnotations
+from pydantic import StrictBool
 
 from agent_bridge.adapters.agy_shell import AgyShellConfigError
 from agent_bridge.logging_setup import setup_logging
@@ -127,9 +128,9 @@ async def dispatch_task(
     user_requested: bool = False,
     request_id: str | None = None,
     metadata: dict[str, str] | None = None,
-    readonly: bool = False,
+    readonly: StrictBool = False,
 ) -> dict[str, Any]:
-    """Start an assigned turn in existing absolute cwd. Set user_requested only for explicit requests (required in manual mode). Continue via session_id. Use the same UUID request_id and original arguments on all retries. metadata: up to 16 string pairs, 512 chars each. xhigh: agy/codex. readonly: Codex only."""
+    """Start an assigned turn in existing absolute cwd. Set user_requested only for explicit requests (required in manual mode). Continue via session_id. Use the same UUID request_id and original arguments on all retries. metadata: up to 16 string pairs, 512 chars each. No readonly key. xhigh: agy/codex. readonly: Codex only."""
     try:
         result = await _registry(ctx).dispatch_task(
             agent=agent,
@@ -165,7 +166,7 @@ async def dispatch_ticket(
     user_requested: bool = False,
     request_id: str | None = None,
     metadata: dict[str, str] | None = None,
-    readonly: bool = False,
+    readonly: StrictBool = False,
 ) -> dict[str, Any]:
     """Dispatch and wait for a structured receipt. Same workspace, metadata and retry rules as dispatch_task. On timeout continue with wait_task."""
     try:
