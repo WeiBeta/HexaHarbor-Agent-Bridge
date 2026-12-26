@@ -2783,9 +2783,20 @@ class Registry:
             items.append(item)
         return {"tasks": items}
 
-    async def wait_next_event(self, timeout_sec: float = 45.0, filter_agent: str | None = None) -> dict:
+    async def wait_next_event(
+        self,
+        timeout_sec: float = 45.0,
+        filter_agent: str | None = None,
+        exclude_task_ids: list[str] | None = None,
+    ) -> dict:
         if not 1.0 <= timeout_sec <= 180.0:
             raise ValueError("timeout_sec must be between 1 and 180")
+        if exclude_task_ids is None:
+            excluded: frozenset[str] = frozenset()
+        elif isinstance(exclude_task_ids, str):
+            raise TypeError("exclude_task_ids must be a list of task IDs")
+        else:
+            excluded = frozenset(exclude_task_ids)
         deadline = time.monotonic() + timeout_sec
         while True:
             # Capture the generation before yielding. A completion during the
@@ -2795,8 +2806,12 @@ class Registry:
             rows = await self._read_inbox(filter_agent, deadline=deadline)
             ready = [t for t in rows if t.status in TERMINAL_STATUSES]
             active = len(rows) - len(ready)
-            if ready:
-                task = min(ready, key=lambda t: (_session_last_active_ts(t.finished_at or t.created_at), t.task_id))
+            candidates = [t for t in ready if t.task_id not in excluded]
+            if candidates:
+                task = min(
+                    candidates,
+                    key=lambda t: (_session_last_active_ts(t.finished_at or t.created_at), t.task_id),
+                )
                 return {
                     "event": "task_done",
                     **self._inbox_item(task),
@@ -2808,7 +2823,7 @@ class Registry:
                     "last_active_step": task.last_active_step,
                     "last_tool": task.last_tool,
                     "files_changed_total": task.files_changed_total,
-                    "unacked_remaining": len(ready) - 1,
+                    "unacked_remaining": len(candidates) - 1,
                     "active_count": active,
                 }
             remaining = deadline - time.monotonic()

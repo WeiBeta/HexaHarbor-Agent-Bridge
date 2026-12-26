@@ -52,6 +52,13 @@ For multiple workers, dispatch with a small routing envelope such as
 `metadata={"ticket_id": "work-29", "reply_to": "reviewer"}` (up to 16 string
 pairs, 512 characters each). Use `wait_next_event(timeout_sec=45)` to get the
 oldest unacknowledged completion in this home, or a timeout with the active count.
+Pass `exclude_task_ids=[...]` to skip completions already delivered for a decision
+on that call. On each call, a coordinator should pass every task ID already delivered
+to its seat. After a reconnect, reconcile with an unfiltered
+`list_active_tasks(include_unacked=true)` and the seat's delivery ledger, deduplicating
+by task ID. The list applies only to that call and never reserves, acknowledges,
+closes, or re-dispatches a task. Only the original seat calls `ack_task` after the
+decision is made.
 Call `get_result` as needed and `ack_task(task_id)` **after** handling the result.
 A timeout and an unacknowledged replay both refer to the original dispatch.
 `list_active_tasks()` includes queued, running and unacknowledged tasks. After

@@ -278,10 +278,18 @@ async def end_session(ctx: Context, session_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def wait_next_event(ctx: Context, timeout_sec: float = 45.0, filter_agent: str | None = None) -> dict[str, Any]:
-    """Wait 1-180s for the oldest unacked completion. Ack only after handling it."""
+async def wait_next_event(
+    ctx: Context,
+    timeout_sec: float = 45.0,
+    filter_agent: str | None = None,
+    exclude_task_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Wait 1-180s for the oldest unacked completion, optionally skipping excluded task IDs. Ack only after handling it."""
     try:
-        return {"ok": True, **await _registry(ctx).wait_next_event(timeout_sec, filter_agent)}
+        return {
+            "ok": True,
+            **await _registry(ctx).wait_next_event(timeout_sec, filter_agent, exclude_task_ids),
+        }
     except Exception as exc:
         return _error(exc)
 
