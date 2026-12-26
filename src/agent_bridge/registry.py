@@ -370,6 +370,8 @@ class Registry:
                 "result_text": "",
                 "result_chars": 0,
                 "result_stored": False,
+                "codex_final": None,
+                "codex_commands": None,
                 "usage": {},
                 "warnings": [],
                 "files_changed_state": FilesChangedState.pending,
@@ -828,6 +830,8 @@ class Registry:
             task.result_text = ""
             task.result_chars = 0
             task.result_stored = False
+            task.codex_final = None
+            task.codex_commands = None
             task.finished_at = iso()
             if task.files_changed_state == FilesChangedState.pending:
                 task.files_changed_state = (
@@ -1603,6 +1607,15 @@ class Registry:
                 if task.settled:
                     return
                 self._set_files_changed(task, inside_changed, outside_changed)
+            if agent_cfg.protocol == "codex":
+                task.codex_commands = result.codex_commands
+                source = result.codex_final
+                if (
+                    task.result_stored
+                    and source
+                    and (source.task_id, source.session_id) == (task.task_id, task.session_id)
+                ):
+                    task.codex_final = source
             task.usage = result.usage
             if session.agent == "grok":
                 observed = await asyncio.to_thread(observe_grok_session, session.cwd, session.native_session_id)
@@ -1875,6 +1888,25 @@ class Registry:
             else:
                 log.info("removed orphan result %s (no task row)", orphan.name)
 
+    def _codex_projection(self, task: Task, *, artifact: bool) -> dict[str, Any]:
+        """The receipt records a locator. Live pages must still match the committed artifact."""
+        if task.inbox_home != self._inbox_home or task.error == "bridge_restarted":
+            return {}
+        fields: dict[str, Any] = {}
+        summary = task.codex_commands
+        if summary and (summary.task_id, summary.session_id) == (task.task_id, task.session_id):
+            fields["command_summary"] = summary.model_dump(mode="json")
+        source = task.codex_final
+        if (
+            source
+            and artifact
+            and task.result_stored
+            and task.status in (TaskStatus.failed, TaskStatus.cancelled)
+            and (source.task_id, source.session_id) == (task.task_id, task.session_id)
+        ):
+            fields["final_answer"] = source.model_dump(mode="json")
+        return fields
+
     def _receipt_payload(self, task: Task, session: Session | None) -> dict[str, Any]:
         res_file = result_path(task.task_id, self.home)
         return {
@@ -1904,6 +1936,7 @@ class Registry:
             "files_outside_cwd_total": task.files_outside_cwd_total,
             "result_chars": task.result_chars,
             "result_preview": _tail(task.result_text),
+            **self._codex_projection(task, artifact=res_file.is_file()),
             "failure": task.failure.model_dump(mode="json") if task.failure else None,
             "result_file": str(res_file) if task.error != "bridge_restarted" and res_file.is_file() else None,
             "usage": dict(task.usage),
@@ -2543,8 +2576,13 @@ class Registry:
         artifact = task.error != "bridge_restarted" and path.is_file()
         try:
             text = path.read_text(encoding="utf-8") if artifact else task.result_text
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             log.warning("could not read full result for task %s: %s", task.task_id, exc)
+            artifact = False
+            text = task.result_text
+        if artifact and task.codex_final and not task.codex_final.matches(text):
+            # A missing, truncated or exchanged file cannot certify a range.
+            # Retain only this ticket's existing incomplete tail in that case.
             artifact = False
             text = task.result_text
         if cursor > len(text):
@@ -2552,6 +2590,7 @@ class Registry:
         end = min(len(text), cursor + max_chars)
         has_more = end < len(text)
         payload = self._task_snapshot(task)
+        payload.update(self._codex_projection(task, artifact=artifact))
         payload.update(
             {
                 "result_text": text[cursor:end],

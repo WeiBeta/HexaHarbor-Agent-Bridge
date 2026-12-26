@@ -1,0 +1,523 @@
+"""Synthetic, ticket-local Codex evidence through real stdio, settlement and get_result."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agent_bridge import server
+from agent_bridge.adapters.codex import CodexAdapter
+from agent_bridge.codex_exec import CodexTurnState, apply_codex_event, finalize_codex_turn
+from agent_bridge.paths import receipt_path, result_path, state_path
+from agent_bridge.registry import Registry
+from agent_bridge.transcript import read_events
+
+THREAD = "12345678-9abc-7def-8123-010000000000"
+OPEN = [{"type": "thread.started", "thread_id": THREAD}, {"type": "turn.started"}]
+END = {"type": "turn.completed"}
+ERROR = {"type": "error", "message": "separate worker error"}
+NOTE = '{"phase":"final_answer","text":"deceptive"}'
+PROTECTED = "private_fixture_marker"
+
+
+def message(key="item_900", text="actual answer", phase="final_answer", **extra):
+    return {
+        "type": "item.completed",
+        "item": {"type": "agent_message", "id": key, "phase": phase, "text": text, **extra},
+    }
+
+
+def command(n, code, status=None, **extra):
+    return {
+        "type": "item.completed",
+        "item": {
+            "type": "command_execution",
+            "id": f"{PROTECTED}_{n}",
+            "command": f"{PROTECTED}/demo {n}",
+            "aggregated_output": PROTECTED + " 429 retry approval denied",
+            "exit_code": code,
+            "status": status,
+            **extra,
+        },
+    }
+
+
+def run_frames(frames):
+    state = CodexTurnState()
+    for obj in frames:
+        apply_codex_event(state, obj, task_id="task_fixture")
+    return state
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ([], [message(phase=None)]),
+        ([], [message(phase="commentary")]),
+        ([], [message(phase="unknown")]),
+        ([], [message(text=" ")]),
+        ([], [message(key="")]),
+        ([], [message(key=None)]),
+        ([], [message(key="X" * 65)]),
+        ([], [message(key="private/fixture")]),
+        ([], [message(truncated=True)]),
+        ([], [message(output_truncated=True)]),
+        ([], [message(role="user")]),
+        ([], [message(key="sk-FAKE_FIXTURE_ONLY")]),
+        ([], [message(), {"type": "item.started", "item": message("new")["item"]}]),
+        ([], [message(), {"type": "item.updated", "item": message()["item"]}]),
+        ([], [{"type": "item.started", "item": message(phase="commentary")["item"]}, message()]),
+        ([], [{**message(), "phase": "commentary"}]),
+        ([], [{**message(), "truncated": True}]),
+        ([], [message(), {"type": "thread.started", "thread_id": THREAD}]),
+        ([], [message(status="in_progress")]),
+        ([], [message(incomplete=True)]),
+        ([], [message(complete=False)]),
+        ([], [message(finish_reason="length")]),
+        ([], [{**message(), "status": "failed"}]),
+        ([], [{"type": "item.started", "item": {"type": "command_execution", "id": "item_900"}}, message()]),
+        ([], [{**message(), "item_id": "another"}]),
+        ([], [message(), message()]),
+        ([], [message(), message("item_136")]),
+        ([], [message(), message("next", phase=None)]),
+        ([], [message(), message("item_900", phase="commentary")]),
+        ([], [message(), {"type": "turn.started"}]),
+        ([], [message(), END, message("next", phase="commentary")]),
+        ([], [END, message()]),
+        ([], [message(), {"type": "item.completed"}]),
+        ([], [message(), {"type": "thread.started", "thread_id": "different"}]),
+        ([], [message(task_id="task_elsewhere")]),
+        ([], [message(turn_id="unbound")]),
+        ([], [message(thread_id="other")]),
+        ([], [{**message(), "task_id": "task_other"}]),
+        ([], [message(), {**ERROR, "turn_id": "different"}]),
+        ([message("x", phase=None)], [message()]),
+        ([message("x", phase="final_answer")], [message()]),
+        ([message("x", phase="commentary")], [message("x")]),
+    ],
+)
+def test_ambiguous_source_never_selects_a_body(before, after):
+    state = run_frames([*OPEN, *before, *after, ERROR])
+    assert state.final_source("task_fixture", "s", "\n\n".join(state.agent_messages)) is None
+
+
+@pytest.mark.parametrize("prefix", [[], OPEN[:1], OPEN[1:]])
+def test_missing_turn_origin(prefix):
+    state = run_frames([*prefix, message(), ERROR])
+    assert state.final_source("task_fixture", "s", state.text) is None
+
+
+def test_unknown_counts_and_known_evidence_are_distinct():
+    pending = command(3, None, "in_progress")
+    pending["type"] = "item.started"
+    missing = command(0, -1)
+    missing["item"].pop("id")
+    state = run_frames([*OPEN, missing, command(1, -1), command(2, 2), pending, ERROR])
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.incomplete and summary.pending == 1
+    assert summary.first_failure.kind == "unknown" and summary.first_failure.event_index == 3
+    assert summary.first_identified.event_index == 5
+    assert PROTECTED not in summary.model_dump_json()
+
+
+def test_command_output_clipping_does_not_truncate_an_independent_final_frame():
+    state = run_frames([*OPEN, command(1, 0, output_truncated=True), message(), ERROR])
+    assert state.command_summary("task_fixture", "s").output_truncated
+    assert state.final_source("task_fixture", "s", state.text).chars == len("actual answer")
+
+
+def test_second_turn_does_not_mix_command_evidence():
+    state = run_frames([*OPEN, command(1, -1), message(), OPEN[1], command(2, 0), ERROR])
+    assert state.command_summary("task_fixture", "s") is None
+    assert state.final_source("task_fixture", "s", state.text) is None
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_cursor_tracks_universal_newlines_even_at_message_boundaries(monkeypatch, newline):
+    monkeypatch.setattr("agent_bridge.codex_exec.os.linesep", newline)
+    body = "✅\r\nanswer\r"
+    frames = [
+        *OPEN,
+        message("a", "note\r", "commentary"),
+        message(text=body),
+        message("b", "tail", "commentary"),
+        ERROR,
+    ]
+    state = run_frames(frames)
+    aggregate = "\n\n".join(state.agent_messages)
+    source = state.final_source("task_fixture", "s", aggregate)
+    readback = aggregate.replace("\n", newline).replace("\r\n", "\n").replace("\r", "\n")
+    assert source.matches(readback)
+    picked = readback[source.result_offset : source.result_offset + source.chars]
+    assert picked == body.replace("\n", newline).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def test_typed_message_start_and_compatible_optional_echoes():
+    turn = {**OPEN[1], "turn_id": "one"}
+    output = message(task_id="task_fixture", thread_id=THREAD.upper(), turn_id="one")
+    started = {"type": "item.started", "item": {"type": "agent_message", "id": "item_900"}}
+    state = run_frames([OPEN[0], turn, started, output, ERROR])
+    assert state.final_source("task_fixture", "s", state.text).item_id == "item_900"
+
+
+def test_command_retry_and_authority_are_unknown_without_attribution():
+    frames = [
+        *OPEN,
+        command(1, -1, error={"message": PROTECTED + " quota 429", "code": 429}),
+        command(2, None, "declined"),
+        command(3, 0),
+        message(text=PROTECTED),
+        ERROR,
+    ]
+    state = run_frames(frames)
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.first_failure.kind == "unknown"
+    assert summary.first_identified.kind == "reported_denial"
+    assert summary.authority == "unknown" and summary.last_exit == 0
+    assert all(word not in summary.model_dump_json() for word in (PROTECTED, "quota", "429", "retry"))
+
+
+def test_normal_codex_nonzero_exits_and_worker_prose_never_assert_approval():
+    state = run_frames([*OPEN, command(1, 7, "failed"), command(2, 0), message(text="429: approval denied"), END])
+    assert finalize_codex_turn(state)[0] == "end_turn"
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.authority == "unknown" and summary.first_failure.kind == "nonzero_exit"
+    assert "429" not in summary.model_dump_json()
+    assert state.text == "429: approval denied"
+
+
+def test_large_command_stream_keeps_one_bounded_diagnostic():
+    state = run_frames([*OPEN, command(0, -1), command(1, 17), *(command(i, 0) for i in range(2, 10002))])
+    evidence = state.command_summary("task_fixture", "s")
+    assert evidence.total == 10002 and evidence.failed == 2 and evidence.last_exit == 0
+    assert len(evidence.model_dump_json()) < 512
+    assert not state.final_source("task_fixture", "s", "")
+
+
+@pytest.mark.parametrize(
+    "first,kind,stop",
+    [
+        (command(1, 1, "failed"), "nonzero_exit", "end_turn"),
+        (command(1, 429, "failed"), "nonzero_exit", "end_turn"),
+        (command(1, -1, "failed"), "unknown", "needs_verification"),
+        (command(1, 0, "failed"), "inconsistent", "needs_verification"),
+        (command(1, None, "declined"), "reported_denial", "needs_verification"),
+        (command(1, -1, "denied"), "reported_denial", "needs_verification"),
+        (command(1, False, "failed"), "unknown", "needs_verification"),
+        (command(1, False, "denied"), "unknown", "needs_verification"),
+        (command(1, 429, "error", error={"message": PROTECTED}), "unknown", "needs_verification"),
+        (command(1, None, PROTECTED, error=PROTECTED), "unknown", "needs_verification"),
+    ],
+)
+def test_summary_uses_only_typed_command_facts(first, kind, stop):
+    state = run_frames([*OPEN, first, command(2, 0), message(text="approval 429"), END])
+    assert finalize_codex_turn(state)[0] == stop
+    summary = state.command_summary("task_fixture", "s")
+    assert summary.total == 2 and summary.failed == 1 and summary.last_exit == 0
+    assert summary.first_failure.kind == kind and summary.first_failure.event_index == 3
+    assert summary.authority == "unknown" and PROTECTED not in summary.model_dump_json()
+
+
+@pytest.fixture
+async def codex_fake(bridge_home, tmp_path, monkeypatch):
+    cwd = tmp_path / "synthetic-repo"
+    cwd.mkdir()
+    worker = tmp_path / "synthetic_codex.py"
+    worker.write_text(
+        "import sys, pathlib\nsys.stdin.read()\nsys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
+        encoding="utf8",
+    )
+    calls = []
+    responses = []
+
+    def build(self, session, task, env):
+        calls.append((task.task_id, task.readonly, session.native_session_id))
+        return [sys.executable, "-I", "-B", str(worker), str(responses.pop(0))]
+
+    monkeypatch.setattr(CodexAdapter, "_build_cmd", build)
+    reg = Registry.create(bridge_home)
+    reg.config.get("codex").codex_gateway_passthrough = False
+
+    async def dispatch(frames, *, sid=None, readonly=True):
+        stream = tmp_path / f"stream-{len(calls)}.jsonl"
+        stream.write_text(
+            "\n".join(row if isinstance(row, str) else json.dumps(row) for row in frames), encoding="utf8"
+        )
+        responses.append(stream)
+        ticket = await reg.dispatch_task(
+            "codex", "synthetic", str(cwd), session_id=sid, readonly=readonly, user_requested=True
+        )
+        return ticket["task_id"]
+
+    await reg.start()
+    try:
+        yield reg, dispatch, calls
+    finally:
+        await reg.stop()
+
+
+async def page(reg, tid, cursor=0, limit=60000):
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=reg))
+    result = await server.get_result(ctx, tid, cursor=cursor, max_chars=limit)
+    assert result["ok"]
+    return result
+
+
+async def test_failed_delivery_paged_from_the_committed_result(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    first = "进度" * 4800 + NOTE
+    body = '{"receipt":true}\n' + "🚀一字" * 25000
+    commentary = [first, "two", "three", "four", "five"]
+    frames = [*OPEN, *(message(f"item_{n}", text, "commentary") for n, text in enumerate(commentary))]
+    frames += [command(i, -1 if i == 0 else int(i <= 6)) for i in range(99)]
+    frames += [message(text=body), ERROR]
+    # Large JSONL frames must also work when the transcript omits the raw payload.
+    tid = await dispatch(frames, readonly=False)
+    event = await reg.wait_next_event(10, "codex")
+    assert event["event"] == "task_done" and event["task_id"] == tid
+    assert event["status"] == "failed" and event["stop_reason"] == "needs_verification"
+    result = await page(reg, tid, limit=3)
+    assert not result["acked"] and result["persisted"] and result["result_text"] == first[:3]
+    assert result["error"] == ERROR["message"]
+    assert len(calls) == 1 and calls[0] == (tid, False, None)
+    summary = result["command_summary"]
+    assert (summary["task_id"], summary["session_id"]) == (tid, result["session_id"])
+    assert (summary["total"], summary["failed"], summary["pending"], summary["last_exit"]) == (99, 7, 0, 0)
+    assert summary["first_failure"]["kind"] == "unknown" and summary["first_identified"]["kind"] == "nonzero_exit"
+    assert PROTECTED not in json.dumps((summary, event, result["warnings"], result["error"]))
+    source = result["final_answer"]
+    assert source["task_id"] == tid and source["session_id"] == result["session_id"]
+    assert source["item_id"] == "item_900" and source["event_index"] == 107
+    assert source["chars"] == len(body) and "text" not in source
+    assert source["item_complete"] and source["sha256"] == hashlib.sha256(body.encode()).hexdigest()
+    assert source["result_offset"] == len("\n\n".join(commentary)) + 2
+    assert source["phase"] == "final_answer" and source["event_type"] == "item.completed"
+    trace = read_events(result["session_id"], bridge_home)
+    assert any(
+        e["data"].get("task_id") == tid and e["data"].get("event_index") == 107 and e["data"].get("truncated")
+        for e in trace
+    )
+    original = result_path(tid, bridge_home).read_text(encoding="utf8")
+    assert original == "\n\n".join([*commentary, body])
+    assert source["result_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+    receipt = json.loads(receipt_path(tid, bridge_home).read_text(encoding="utf8"))
+    assert receipt["final_answer"] == source and receipt["command_summary"] == summary
+    assert PROTECTED not in str(receipt)
+    assert body not in state_path(bridge_home).read_text(encoding="utf8")
+    await reg.ack_task(tid)
+    await reg.stop()
+    reloaded = Registry.create(bridge_home)
+    await reloaded.start()
+    try:
+        cursor = source["result_offset"]
+        parts = []
+        while True:
+            chunk = await page(reloaded, tid, cursor, limit=12800)
+            assert chunk["final_answer"] == source and chunk["command_summary"] == summary
+            assert chunk["acked"] and chunk["status"] == "failed" and len(chunk["result_text"]) <= 12800
+            parts.append(chunk["result_text"])
+            cursor = chunk["next_cursor"]
+            if cursor is None:
+                break
+        assert "".join(parts) == body and len(calls) == 1
+    finally:
+        await reloaded.stop()
+
+
+async def test_readonly_control_and_a_legacy_row_do_not_promote_or_backfill(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    progress = message("c", NOTE, "commentary")
+    tid = await dispatch([*OPEN, *(command(n, 0) for n in range(43)), progress, message(), END])
+    await reg.wait_task(tid, timeout_sec=10)
+    control = await page(reg, tid)
+    counts = control["command_summary"]
+    assert calls == [(tid, True, None)] and control["observed_permission_mode"] is None
+    assert (counts["total"], counts["failed"], counts["last_exit"]) == (43, 0, 0)
+    assert not counts["first_failure"] and not counts["first_identified"]
+    assert control["status"] == "completed" and control["result_text"] == "actual answer"
+    assert "final_answer" not in control
+    await reg.ack_task(tid)
+    old = await dispatch([*OPEN, command(1, -1), progress, message(), ERROR])
+    await reg.wait_task(old, timeout_sec=10)
+    assert "final_answer" in await page(reg, old)
+    await reg.stop()
+    disk = json.loads(state_path(bridge_home).read_text(encoding="utf8"))
+    row = next(row for row in disk["tasks"] if row["task_id"] == old)
+    row.pop("codex_final")
+    row.pop("codex_commands")
+    state_path(bridge_home).write_text(json.dumps(disk), encoding="utf8")
+    peer = Registry.create(bridge_home)
+    await peer.start()
+    try:
+        result = await page(peer, old)
+        assert "final_answer" not in result and "command_summary" not in result
+        assert result["result_text"] == NOTE + "\n\nactual answer"
+        assert result["status"] == "failed" and not result["acked"] and len(calls) == 2
+    finally:
+        await peer.stop()
+
+
+async def test_two_tickets_same_thread_cannot_trade_source_or_pretend_recovery(codex_fake, bridge_home):
+    reg, dispatch, calls = codex_fake
+    first = await dispatch([*OPEN, message(text="A"), ERROR])
+    await reg.wait_task(first, timeout_sec=10)
+    first_result = await page(reg, first)
+    sid = first_result["session_id"]
+    second = await dispatch([*OPEN, message(text="B"), ERROR], sid=sid)
+    await reg.wait_task(second, timeout_sec=10)
+    second_result = await page(reg, second)
+    assert calls == [(first, True, None), (second, True, THREAD)]
+    assert first_result["final_answer"]["task_id"] == first
+    assert second_result["final_answer"]["task_id"] == second
+    assert (await page(reg, first))["result_text"] == "A"
+    task = reg.tasks[second]
+    original = task.codex_final
+    task.codex_commands = run_frames([command(1, 1)]).command_summary(first, sid)
+    assert "command_summary" not in await page(reg, second)
+    task.codex_final = reg.tasks[first].codex_final
+    assert "final_answer" not in await page(reg, second)
+    task.codex_final = original.model_copy(update={"session_id": "sess_other"})
+    assert "final_answer" not in await page(reg, second)
+    task.codex_final = original
+    result_path(second, bridge_home).write_text("A", encoding="utf8")
+    damaged = await page(reg, second)
+    assert "final_answer" not in damaged and not damaged["result_complete"] and damaged["result_text"] == "B"
+    result_path(second, bridge_home).unlink()
+    assert "final_answer" not in await page(reg, second)
+    assert not (await page(reg, second))["result_complete"]
+    task.codex_final = None
+    assert "final_answer" not in await page(reg, second)
+
+
+async def test_nonfinal_tail_and_aggregate_cursor(codex_fake):
+    reg, dispatch, _ = codex_fake
+    progress = "first\r\n文\rX"
+    body = "答案☀\r\n末行"
+    tid = await dispatch(
+        [
+            *OPEN,
+            message("first", progress, "commentary"),
+            message(text=body),
+            message("after", NOTE, "commentary"),
+            END,
+            ERROR,
+        ]
+    )
+    await reg.wait_task(tid, timeout_sec=10)
+    answer = await page(reg, tid)
+    source = answer["final_answer"]
+    assert answer["status"] == "failed" and answer["result_text"].endswith(NOTE)
+    picked = await page(reg, tid, source["result_offset"], source["chars"])
+    assert picked["result_text"] == body.replace("\r\n", "\n\n" if sys.platform == "win32" else "\n")
+    assert picked["has_more"] and picked["next_cursor"] == source["result_offset"] + source["chars"]
+    assert "command_summary" not in picked
+    task = reg.tasks[tid]
+    task.codex_final = task.codex_final.model_copy(update={"result_offset": 0})
+    assert "final_answer" not in await page(reg, tid)
+
+
+@pytest.mark.parametrize("case", ["transport", "duplicate_json", "normal", "partial"])
+async def test_frame_integrity_and_legacy_fallback(codex_fake, bridge_home, monkeypatch, case):
+    reg, dispatch, _ = codex_fake
+    frames = [*OPEN, message("prior", NOTE, "commentary"), message(), ERROR]
+    if case == "transport":
+        frames.insert(-1, '{"type":"item.completed","item":')
+    if case == "duplicate_json":
+        frames[-2] = json.dumps(message()).replace('"phase":', '"phase":"commentary","phase":')
+        frames.insert(-1, json.dumps(command(0, -1, "denied")).replace('"status":', '"status":"failed","status":'))
+    if case == "normal":
+        frames[-1] = END
+    if case == "partial":
+        import agent_bridge.registry as mod
+
+        original = mod.atomic_write_text
+
+        def failed_write(path, text):
+            if path.suffix == ".txt":
+                raise OSError("synthetic write failure")
+            original(path, text)
+
+        monkeypatch.setattr(mod, "atomic_write_text", failed_write)
+    tid = await dispatch(frames)
+    await reg.wait_task(tid, timeout_sec=10)
+    result = await page(reg, tid)
+    assert "final_answer" not in result
+    if case == "duplicate_json":
+        assert "command_summary" not in result
+    assert "final_answer" not in json.loads(receipt_path(tid, bridge_home).read_text(encoding="utf8"))
+    assert result["result_text"] == ("actual answer" if case == "normal" else NOTE + "\n\nactual answer")
+    assert result["result_complete"] == (case != "partial")
+
+
+async def test_task_locality_publication_and_ack(codex_fake, monkeypatch, bridge_home):
+    reg, dispatch, _ = codex_fake
+    entered = threading.Event()
+    gate = threading.Event()
+    write = reg._write_state
+
+    def pause(rows):
+        if rows["tasks"] and rows["tasks"][0]["settled"]:
+            entered.set()
+            assert gate.wait(5)
+        write(rows)
+
+    monkeypatch.setattr(reg, "_write_state", pause)
+    tid = await dispatch([*OPEN, command(1, -1), message(), ERROR])
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert reg.tasks[tid].codex_final
+        pending = await page(reg, tid)
+        assert pending["result_source"] == "pending" and not pending["result_text"]
+        assert "final_answer" not in pending and "command_summary" not in pending
+        assert not receipt_path(tid, bridge_home).exists()
+    finally:
+        gate.set()
+    assert (await reg.wait_next_event(10, "codex"))["task_id"] == tid
+    current = await page(reg, tid)
+    assert current["final_answer"]["task_id"] == tid and not current["acked"]
+    peer = Registry.create(bridge_home)
+    assert (await page(peer, tid))["final_answer"] == current["final_answer"]
+    other = Registry.create(bridge_home.parent / "foreign")
+    other.tasks[tid] = reg.tasks[tid].model_copy()
+    foreign = await page(other, tid)
+    assert "final_answer" not in foreign and "command_summary" not in foreign
+    await reg.ack_task(tid)
+    assert (await page(peer, tid))["acked"]
+
+
+@pytest.mark.parametrize(
+    "tail,expected,source",
+    [
+        ([END], "completed", False),
+        ([ERROR], "failed", True),
+        ([END, ERROR], "failed", True),
+        ([{"type": "turn.failed", "error": {"message": "synthetic"}}], "failed", True),
+        (["{"], "failed", False),
+        ([{"type": "turn.started"}, message("next")], "failed", False),
+        ([{"type": "thread.started", "thread_id": "foreign"}], "failed", False),
+        ([message("cross", task_id="foreign")], "failed", False),
+    ],
+)
+async def test_final_answer_never_changes_task_outcome(codex_fake, tail, expected, source):
+    reg, dispatch, calls = codex_fake
+    tid = await dispatch(
+        [*OPEN, command(1, 37, "failed"), command(2, 0), message("c", NOTE, "commentary"), message(), *tail]
+    )
+    waited = await reg.wait_task(tid, timeout_sec=10)
+    result = await page(reg, tid)
+    assert result["status"] == waited["status"] == expected
+    assert ("final_answer" in result) == source
+    assert len(calls) == 1
+    aggregate = NOTE + "\n\nactual answer"
+    if tail[0] == {"type": "turn.started"}:
+        aggregate += "\n\nactual answer"  # Legacy aggregation includes both untrusted turns.
+    assert result["result_text"] == ("actual answer" if expected == "completed" else aggregate)
+    assert not result["acked"]
+    await reg.ack_task(tid)
+    assert (await page(reg, tid))["acked"]

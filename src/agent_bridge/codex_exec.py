@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.models import CodexCommandIssue, CodexCommandSummary, CodexFinalAnswer
 from agent_bridge.processes import resolve_command
 
 log = logging.getLogger(__name__)
@@ -377,10 +378,44 @@ def build_codex_exec_argv(
     return cmd
 
 
+_SOURCE_ITEM_BUDGET = 4096
+
+
+def _safe_exit(value: object) -> int | None:
+    return value if type(value) is int and -(2**31) <= value < 2**32 else None
+
+
+def _command_issue(item: dict[str, Any], event_index: int) -> CodexCommandIssue:
+    """Distinguish only what the command completion itself reports."""
+    code = _safe_exit(item.get("exit_code"))
+    status = item.get("status")
+    if item.get("exit_code") is not None and code is None:
+        return CodexCommandIssue(event_index=event_index, kind="unknown", exit_code=None)
+    if status in ("declined", "denied") and code in (None, -1):
+        return CodexCommandIssue(event_index=event_index, kind="reported_denial", exit_code=code)
+    if code not in (None, -1) and not item.get("error"):
+        if code != 0 and status in (None, "failed"):
+            return CodexCommandIssue(event_index=event_index, kind="nonzero_exit", exit_code=code)
+        if status in ("failed", "completed", "declined", "denied"):
+            return CodexCommandIssue(event_index=event_index, kind="inconsistent", exit_code=code)
+    return CodexCommandIssue(event_index=event_index, kind="unknown", exit_code=code)
+
+
 class CodexTurnState:
     def __init__(self) -> None:
         self.thread_id: str | None = None
         self.thread_conflict = False
+        self.event_index = 0
+        self.thread_started = False
+        self.turn_started = False
+        self.turn_id: str | None = None
+        self.multiple_turns = False
+        self.frame_loss = False
+        self.duplicate_keys = False
+        self.source_incomplete = False
+        self.open_items: dict[str, tuple[bool, str | None]] = {}
+        self.completed_ids: set[str] = set()
+        self.final_item: tuple[int, str, int] | None = None
         self.agent_messages: list[str] = []
         self.files: set[str] = set()
         self.usage: dict[str, Any] = {}
@@ -393,21 +428,158 @@ class CodexTurnState:
         self.last_exit: int | None = None
         self.output_clipped = False
         self.issues: set[str] = set()
+        self.first_failure: CodexCommandIssue | None = None
+        self.first_identified: CodexCommandIssue | None = None
+        self.command_incomplete = False
+
+    def matches_thread(self, echoed: object) -> bool:
+        if not self.thread_id:
+            return False
+        key = _codex_thread_key(echoed)
+        return (key is not None and key == _codex_thread_key(self.thread_id)) or echoed == self.thread_id
+
+    def decode_object(self, pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        # Keep the existing JSON parser's last-key semantics for the legacy
+        # aggregate, but don't certify a source through a duplicate JSON key.
+        frame = dict(pairs)
+        if len(pairs) != len(frame):
+            self.duplicate_keys = True
+            self.frame_loss = True
+        return frame
+
+    def observe_item(self, event: str, item: dict[str, Any]) -> None:
+        """Do not infer uniqueness across gaps, reused item IDs or incomplete messages."""
+        if self.source_incomplete:
+            return
+        key = item.get("id")
+        is_message = item.get("type") == "agent_message"
+        if not isinstance(key, str) or not key.strip() or len(key) > 64:
+            if is_message:
+                self.source_incomplete = True
+            return
+        if key in self.completed_ids or len(self.completed_ids) + len(self.open_items) >= _SOURCE_ITEM_BUDGET:
+            self.source_incomplete = True
+            return
+        phase = item.get("phase") if is_message else None
+        if event == "item.started":
+            if key in self.open_items or phase not in (None, "commentary", "final_answer"):
+                self.source_incomplete = True
+            else:
+                self.open_items[key] = (is_message, phase)
+            return
+        self.completed_ids.add(key)
+        start = self.open_items.pop(key, None)
+        if start and (start[0] != is_message or start[1] not in (None, phase)):
+            self.source_incomplete = True
+
+    def observe_message(self, item: dict[str, Any], text: str) -> None:
+        if (
+            not self.turn_started
+            or not self.thread_id
+            or item.get("phase") not in ("commentary", "final_answer")
+            or item.get("role") not in (None, "assistant")
+            or item.get("status") not in (None, "completed")
+            or item.get("error")
+            or item.get("truncated")
+            or item.get("text_truncated")
+            or item.get("output_truncated")
+            or item.get("incomplete")
+            or item.get("complete") is False
+            or item.get("finish_reason") in ("length", "max_tokens")
+        ):
+            self.source_incomplete = True
+        if item.get("phase") != "final_answer":
+            return
+        key = item.get("id")
+        if (
+            self.final_item is not None
+            or not isinstance(key, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key)
+            or redact_diagnostic(key) != key
+            or not text.strip()
+        ):
+            self.source_incomplete = True
+            return
+        self.final_item = self.event_index, key, len(self.agent_messages)
+
+    def final_source(self, task_id: str, session_id: str, aggregate: str) -> CodexFinalAnswer | None:
+        """Address an explicit completed frame in this task's aggregate, without copying its body."""
+        if (
+            not self.final_item
+            or self.thread_conflict
+            or self.frame_loss
+            or self.source_incomplete
+            or any(is_message for is_message, _ in self.open_items.values())
+        ):
+            return None
+        event, item_id, index = self.final_item
+        start = sum(len(self.agent_messages[i]) + 2 for i in range(index))
+        size = len(self.agent_messages[index])
+        if not aggregate.startswith(self.agent_messages[index], start):
+            return None
+        # Mirror read_text() on the already existing artifact; keep the legacy
+        # aggregate exactly as it was passed to the writer.
+        normalized = aggregate
+        if os.linesep == "\n":
+            # An earlier message may end in CR just before the separator's LF.
+            size -= aggregate.count("\r\n", start, start + size)
+            start -= aggregate.count("\r\n", 0, start)
+            normalized = aggregate.replace("\r\n", "\n")
+        normalized = normalized.replace("\r", "\n")
+        return CodexFinalAnswer(
+            task_id=task_id,
+            session_id=session_id,
+            event_index=event,
+            item_id=item_id,
+            result_offset=start,
+            chars=size,
+            result_sha256=CodexFinalAnswer.digest(normalized),
+            sha256=CodexFinalAnswer.digest(normalized, start, start + size),
+        )
+
+    def command_summary(self, task_id: str, session_id: str) -> CodexCommandSummary | None:
+        if self.thread_conflict or self.multiple_turns or self.duplicate_keys:
+            return None
+        if not (self.finished_commands or self.pending_commands or self.command_incomplete):
+            return None
+        return CodexCommandSummary(
+            task_id=task_id,
+            session_id=session_id,
+            total=len(self.finished_commands) + len(self.pending_commands),
+            failed=self.failed_commands,
+            pending=len(self.pending_commands),
+            last_exit=_safe_exit(self.last_exit),
+            first_failure=self.first_failure,
+            first_identified=self.first_identified,
+            incomplete=self.command_incomplete or self.frame_loss or bool(self.pending_commands),
+            output_truncated=self.output_clipped,
+        )
+
+    def _record_issue(self, issue: CodexCommandIssue) -> None:
+        if self.first_failure is None:
+            self.first_failure = issue
+        if self.first_identified is None and issue.kind != "unknown":
+            self.first_identified = issue
+
+    def _invalid_command(self, reason: str) -> None:
+        self.issues.add(reason)
+        self.command_incomplete = True
+        self._record_issue(CodexCommandIssue(event_index=self.event_index, kind="unknown", exit_code=None))
 
     def command_event(self, event_type: str, item: dict[str, Any]) -> None:
         """Only protocol evidence, never command strings, tool output or agent prose."""
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id.strip():
-            self.issues.add("command missing item id")
+            self._invalid_command("command missing item id")
             return
         if item_id in self.finished_commands:
-            self.issues.add("command event after completion")
+            self._invalid_command("command event after completion")
             return
         if event_type == "item.started":
             if item.get("exit_code") is not None or item.get("status") not in (None, "in_progress"):
-                self.issues.add("command began with a terminal outcome")
+                self._invalid_command("command began with a terminal outcome")
             if item_id in self.pending_commands:
-                self.issues.add("repeated command start")
+                self._invalid_command("repeated command start")
             self.pending_commands.add(item_id)
             return
         # Some CLI streams only contain the completion. It cannot close any
@@ -430,6 +602,8 @@ class CodexTurnState:
             self.issues.add("inconsistent command completion")
         if self.last_exit != 0 or status == "failed" or item.get("error"):
             self.failed_commands += 1
+        if self.last_exit != 0 or status not in (None, "completed") or item.get("error"):
+            self._record_issue(_command_issue(item, self.event_index))
         if item.get("output_truncated") is True or item.get("truncated") is True:
             self.output_clipped = True
 
@@ -524,11 +698,23 @@ def _error_message(value: Any) -> str | None:
     return None
 
 
-def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
+def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any], *, task_id: str | None = None) -> None:
     if state.thread_conflict:
         return
+    state.event_index += 1
     event_type = str(obj.get("type") or "")
+    if not event_type:
+        state.frame_loss = True
+    if "task_id" in obj and obj["task_id"] != task_id:
+        state.thread_conflict = True
+        return
     if event_type == "thread.started":
+        if "turn_id" in obj:
+            state.source_incomplete = True
+        if state.thread_started or state.turn_started or state.agent_messages:
+            state.multiple_turns = True
+            state.source_incomplete = True
+        state.thread_started = True
         thread_id = obj.get("thread_id")
         if state.thread_id is None:
             # Keep the original spelling, including opaque IDs from legacy
@@ -540,6 +726,31 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
             if echoed is None or echoed != _codex_thread_key(state.thread_id):
                 state.thread_conflict = True
         return
+    if event_type == "turn.started":
+        if state.turn_started or state.agent_messages:
+            state.multiple_turns = True
+        if state.multiple_turns or not state.thread_started or not state.thread_id:
+            state.source_incomplete = True
+        state.turn_started = True
+        turn_id = obj.get("turn_id")
+        if isinstance(turn_id, str) and turn_id.strip():
+            state.turn_id = turn_id
+    # One exec process owns one Bridge task. Optional identity echoes must
+    # agree with it; a native thread by itself is shared across follow-ups.
+    # Do not mistake an unrelated protocol item's own target (e.g. a
+    # delegated worker) for an echo of the producing turn.
+    item_data = obj.get("item")
+    frames = [obj]
+    if isinstance(item_data, dict) and item_data.get("type") in ("agent_message", "command_execution"):
+        frames.append(item_data)
+    for frame in frames:
+        if (
+            ("task_id" in frame and frame["task_id"] != task_id)
+            or ("turn_id" in frame and (not state.turn_id or frame["turn_id"] != state.turn_id))
+            or ("thread_id" in frame and not state.matches_thread(frame["thread_id"]))
+        ):
+            state.thread_conflict = True
+            return
     if (state.turn_completed or state.turn_failed) and event_type in {
         "turn.started",
         "turn.completed",
@@ -549,12 +760,33 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
         "error",
     }:
         state.issues.add("Codex event after terminal turn")
+        if event_type != "error":
+            state.source_incomplete = True
+    if (
+        event_type not in {"item.started", "item.completed"}
+        and isinstance(item_data, dict)
+        and item_data.get("type") == "agent_message"
+    ):
+        state.source_incomplete = True
     if event_type in {"item.started", "item.completed"}:
         item = obj.get("item")
         if not isinstance(item, dict):
             state.issues.add("invalid Codex item frame")
+            state.frame_loss = True
             return
         item_type = str(item.get("type") or "")
+        if not item_type:
+            state.frame_loss = True
+        state.observe_item(event_type, item)
+        if item_type == "agent_message" and (
+            obj.get("truncated")
+            or obj.get("incomplete")
+            or obj.get("error")
+            or (event_type == "item.completed" and obj.get("status") not in (None, "completed"))
+            or obj.get("phase", item.get("phase")) != item.get("phase")
+            or obj.get("item_id", item.get("id")) != item.get("id")
+        ):
+            state.source_incomplete = True
         if item_type == "command_execution":
             state.command_event(event_type, item)
             return
@@ -563,8 +795,10 @@ def apply_codex_event(state: CodexTurnState, obj: Mapping[str, Any]) -> None:
         if item_type == "agent_message":
             text = item.get("text")
             if isinstance(text, str):
+                state.observe_message(item, text)
                 state.agent_messages.append(text)
             else:
+                state.frame_loss = True
                 state.issues.add("invalid Codex agent message")
             return
         if item_type == "file_change":

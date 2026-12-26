@@ -158,10 +158,12 @@ class CodexAdapter(Adapter):
                 try:
                     line = await proc.stdout.readline()
                 except ValueError:
+                    state.frame_loss = True
                     state.issues.add(f"Codex JSONL line exceeded the {STDIO_LIMIT // (1024 * 1024)} MiB stream limit")
                     await reap_subprocess(proc)
                     break
                 except OSError:
+                    state.frame_loss = True
                     state.issues.add("Codex JSONL stream interrupted")
                     await reap_subprocess(proc)
                     break
@@ -171,12 +173,14 @@ class CodexAdapter(Adapter):
                     continue
                 try:
                     raw = line.decode("utf-8").rstrip()
-                    obj = json.loads(raw)
+                    obj = json.loads(raw, object_pairs_hook=state.decode_object)
                 except UnicodeDecodeError:
+                    state.frame_loss = True
                     state.issues.add("invalid UTF-8 in Codex JSONL stream")
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 except (ValueError, RecursionError) as exc:
+                    state.frame_loss = True
                     state.issues.add("malformed or truncated Codex JSONL frame")
                     if isinstance(exc, json.JSONDecodeError) and watch.truncated_tool(raw):
                         append_event(session.session_id, "raw", {"truncated_tool": True}, self.home)
@@ -185,6 +189,7 @@ class CodexAdapter(Adapter):
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
                 if not isinstance(obj, dict):
+                    state.frame_loss = True
                     state.issues.add("invalid Codex JSONL frame")
                     append_event(session.session_id, "raw", {"malformed": True}, self.home)
                     continue
@@ -194,7 +199,7 @@ class CodexAdapter(Adapter):
                         task._progress()
                 # Account for the triggering completion exactly once before
                 # the watchdog can interrupt delivery of this turn.
-                apply_codex_event(state, obj)
+                apply_codex_event(state, obj, task_id=task.task_id)
                 if state.thread_conflict:
                     # Never publish the other thread's data as this session's
                     # transcript, tool progress, or result (including on cancel).
@@ -203,6 +208,7 @@ class CodexAdapter(Adapter):
                 try:
                     watch.codex(obj)
                 except ToolLoopAborted as exc:
+                    state.frame_loss = True
                     loop_error = str(exc)
                     await interrupt_then_reap(proc)
                     break
@@ -218,15 +224,14 @@ class CodexAdapter(Adapter):
                         event_type = "tool_call"
                 elif event in {"turn.failed", "error"}:
                     event_type = "error"
-                append_event(
-                    session.session_id,
-                    event_type,
-                    {"payload": obj} if len(raw) < 4000 else {"truncated": True},
-                    self.home,
-                )
+                data: dict[str, Any] = {"payload": obj} if len(raw) < 4000 else {"truncated": True}
+                if event_type == "message_chunk" or (event == "item.completed" and item_type == "command_execution"):
+                    data.update(task_id=task.task_id, event_index=state.event_index)
+                append_event(session.session_id, event_type, data, self.home)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=60)
             except TimeoutError:
+                state.frame_loss = True
                 state.issues.add("Codex did not exit after closing stdout")
                 log.warning("codex stdout closed but process lingered; killing %s", proc.pid)
                 await reap_subprocess(proc)
@@ -263,8 +268,12 @@ class CodexAdapter(Adapter):
             else:
                 append_event(session.session_id, "turn_end", {"stop_reason": stop_reason}, self.home)
 
+            partial = stop_reason != "end_turn"
+            text = "\n\n".join(state.agent_messages) if partial else state.text
             return TurnResult(
-                text=state.text if stop_reason == "end_turn" else "\n\n".join(state.agent_messages),
+                text=text,
+                codex_final=state.final_source(task.task_id, task.session_id, text) if partial else None,
+                codex_commands=state.command_summary(task.task_id, task.session_id),
                 files_changed=sorted(state.files),
                 stop_reason=stop_reason,
                 error=error,
@@ -277,8 +286,10 @@ class CodexAdapter(Adapter):
         except asyncio.CancelledError:
             await interrupt_then_reap(proc)
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)
+            state.frame_loss = True
             return TurnResult(
                 text="\n\n".join(state.agent_messages),
+                codex_commands=state.command_summary(task.task_id, task.session_id),
                 files_changed=sorted(state.files),
                 stop_reason="cancelled",
                 warnings=["Partial Codex response: turn cancelled"] if state.agent_messages else [],

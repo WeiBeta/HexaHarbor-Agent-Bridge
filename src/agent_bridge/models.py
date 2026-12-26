@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -155,6 +156,61 @@ class FrozenMetadata(dict[str, str]):
     __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _frozen
 
 
+class CodexCommandIssue(BaseModel):
+    """Allowlisted observations only. The worker does not identify the deciding authority."""
+
+    event_index: int
+    kind: Literal["reported_denial", "nonzero_exit", "inconsistent", "unknown"]
+    exit_code: int | None
+
+
+class CodexCommandSummary(BaseModel):
+    task_id: str
+    session_id: str
+    total: int
+    failed: int
+    pending: int
+    last_exit: int | None
+    first_failure: CodexCommandIssue | None
+    first_identified: CodexCommandIssue | None
+    incomplete: bool
+    output_truncated: bool
+    authority: Literal["unknown"] = "unknown"
+
+
+class CodexFinalAnswer(BaseModel):
+    """Half-open character range in the existing aggregate, never a second body."""
+
+    task_id: str
+    session_id: str
+    item_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    event_index: int = Field(ge=1)
+    result_offset: int = Field(ge=0)
+    chars: int = Field(gt=0)
+    result_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    phase: Literal["final_answer"] = "final_answer"
+    event_type: Literal["item.completed"] = "item.completed"
+    item_complete: Literal[True] = True
+
+    @staticmethod
+    def digest(text: str, start: int = 0, end: int | None = None) -> str:
+        """Bound temporary UTF-8 allocations even when the answer spans many pages."""
+        h = hashlib.sha256()
+        stop = len(text) if end is None else end
+        for pos in range(start, stop, 65536):
+            h.update(text[pos : min(pos + 65536, stop)].encode("utf-8"))
+        return h.hexdigest()
+
+    def matches(self, text: str) -> bool:
+        end = self.result_offset + self.chars
+        return (
+            end <= len(text)
+            and self.digest(text) == self.result_sha256
+            and self.digest(text, self.result_offset, end) == self.sha256
+        )
+
+
 class Task(BaseModel):
     metadata: dict[str, str] = Field(default_factory=FrozenMetadata, frozen=True)
     acked: bool = False
@@ -191,6 +247,8 @@ class Task(BaseModel):
     result_text: str = ""
     result_chars: int = 0
     result_stored: bool = False
+    codex_final: CodexFinalAnswer | None = None
+    codex_commands: CodexCommandSummary | None = None
     files_changed: list[str] = Field(default_factory=list)
     files_changed_total: int = 0
     files_changed_truncated: bool = False
@@ -223,6 +281,8 @@ class TranscriptEvent(BaseModel):
 
 class TurnResult(BaseModel):
     text: str = ""
+    codex_final: CodexFinalAnswer | None = None
+    codex_commands: CodexCommandSummary | None = None
     files_changed: list[str] = Field(default_factory=list)
     stop_reason: str = "end_turn"
     usage: dict[str, Any] = Field(default_factory=dict)

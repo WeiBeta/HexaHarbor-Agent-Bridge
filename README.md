@@ -66,6 +66,33 @@ also closes a locally owned idle session when possible. Check `session_ended`
 in the response. For Codex workers, `readonly=True` requests a read-only sandbox.
 See [Codex CLI options and gateway passthrough](SETUP.md#worker-codex-cli).
 
+**Codex failure receipts.** On abnormal turns, `get_result` keeps the original
+aggregate and outcome. An optional `final_answer` points to a unique explicit
+`item.completed` agent message with phase `final_answer`. Match its task and
+session IDs, then call `get_result` with `cursor=result_offset` and collect exactly
+`chars` Unicode characters using `next_cursor` (limit each page to the remaining
+length). Require `result_complete`, the same locator on every page, and verify
+the UTF-8 `sha256` of the assembled range. `result_sha256` covers the full
+aggregate. The 1-based `event_index` identifies the worker frame within this
+task, alongside the original `item_id`. Only the frame is complete. An answer
+cannot authorize a retry, acknowledge a ticket or change a failed outcome.
+Legacy tickets or ambiguous, incomplete or unverifiable sources have no locator.
+The locator requires a single observed thread and turn start, uniquely identified
+messages with explicit phases, and an intact result artifact. The first 4,096
+items bound identity tracking. A large message may be clipped in the transcript
+while its complete frame remains addressable in the result.
+
+`command_summary` reports observed counts in stream order. `first_failure` can
+be `unknown`. `first_identified` points to the earliest structured observation
+of a `nonzero_exit`, `reported_denial` or `inconsistent` outcome. Both locators
+use the task-local event index. A reported denial names no authority.
+A nonzero exit alone identifies neither a refusal nor its cause. Pending commands
+and incomplete streams leave outcomes uncertain. To distinguish host approval
+from provider or tool failure, correlate the ticket and event with a redacted
+host decision, service request outcome or worker launch record. Verify side
+effects independently. Bridge observes completions after worker actions and
+cannot prevent a later action already undertaken by the native worker.
+
 **Who decides when to delegate?** The default, `auto`, leaves that judgment to the coordinator. First connect does not ask you to pick a mode. Choose `manual` to require explicit requests (enforced server-side unless `user_requested=true`), or `eager` to prefer delegating multi-step work. Configure `[coordinator] mode` in `~/.agent-bridge/agents.toml`, or override a single host with `AGENT_BRIDGE_MODE`. The [coordinator rulebook](ORCHESTRATION.md) is optional; `[server] auto_install_skill` is off by default.
 
 ## Using the dashboard
