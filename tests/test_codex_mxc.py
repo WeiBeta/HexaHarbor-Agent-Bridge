@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +16,8 @@ from agent_bridge.adapters import codex as adapter
 from agent_bridge.adapters.codex import CodexAdapter, MxcWriteRoot
 from agent_bridge.codex_exec import build_codex_exec_argv
 from agent_bridge.config import AgentConfig, load_config
-from agent_bridge.models import Session, Task
-from agent_bridge.paths import WORKER_CONTEXT_ENV, receipt_path
+from agent_bridge.models import Session, Task, TaskStatus, iso
+from agent_bridge.paths import WORKER_CONTEXT_ENV, receipt_path, state_path
 from agent_bridge.registry import Registry
 
 
@@ -275,6 +276,7 @@ def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
             read = await registry.dispatch_task("codex", "read", str(root), readonly=True, user_requested=True)
             await registry.wait_task(read["task_id"], 10)
             assert registry.tasks[read["task_id"]].requested_permission_mode == "read_only"
+            assert "mxc_write_origin" not in _session_rows(home)[read["session_id"]]
             assert "workspace-write" not in calls[-1][0]
             with pytest.raises(ValueError, match="MXC"):
                 await registry.dispatch_task("codex", "switch", str(root), read["session_id"])
@@ -333,6 +335,8 @@ async def test_mxc_spawn_rejection_is_not_permission_evidence(mxc_host, monkeypa
         assert spawn.await_count == 1 and "workspace-write" in spawn.await_args.args
         item = reg.tasks[sent["task_id"]]
         assert item.requested_permission_mode is item.observed_permission_mode is None
+        # Isolate the session from inception, even before any spawn evidence.
+        assert _session_rows(home)[sent["session_id"]]["mxc_write_origin"] is True
         assert not list(root.glob(".bridge-tmp-*"))
         with pytest.raises(ValueError, match="established"):
             await reg.dispatch_task("codex", "follow", str(root), sent["session_id"])
@@ -555,6 +559,136 @@ async def test_mxc_history_only_vetoes_cross_mode_resume(mxc_host, monkeypatch):
         assert len(handled) == 4
     finally:
         await controlled.stop()
+
+
+def _session_rows(home):
+    snapshot = json.loads(state_path(home).read_text(encoding="utf8"))
+    return {row["session_id"]: row for row in snapshot["sessions"]}
+
+
+async def test_mxc_veto_survives_real_default_task_rotation(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    thread = "12345678-9abc-7def-8123-010000000000"
+
+    async def offline(*args, **kwargs):
+        # The session record has to precede the first successful spawn.
+        assert [row.get("mxc_write_origin") for row in _session_rows(home).values()] == [True]
+        return _offline_completion(thread)
+
+    spawn = AsyncMock(side_effect=offline)
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    selected = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await selected.start()
+    try:
+        original = await selected.dispatch_task("codex", "seed MXC", str(root), user_requested=True)
+        tid, sid = original["task_id"], original["session_id"]
+        result = await selected.wait_task(tid, 10)
+        assert result["status"] == "completed" and result["requested_permission_mode"] == "workspace_write_mxc"
+        assert (await selected.ack_task(tid))["ok"]
+    finally:
+        await selected.stop()
+
+    async with server.lifespan(server.mcp) as ordinary:
+        with pytest.raises(ValueError, match="MXC"):
+            await ordinary.dispatch_task("codex", "before rotation", str(root), sid)
+        # 10 unrelated sessions x 20 later terminal turns. Leave the
+        # default per-session and global caps intact; startup prunes organically.
+        base = datetime.now(UTC)
+        for index in range(10):
+            other = f"sess_offline{index:03d}"
+            ordinary.sessions[other] = Session(session_id=other, agent="codex", cwd=str(root))
+            for number in range(20):
+                order = 20 * index + number + 1
+                key = f"task_offline{order:04d}"
+                ordinary.tasks[key] = Task(
+                    task_id=key,
+                    session_id=other,
+                    agent="codex",
+                    message="synthetic history",
+                    cwd=str(root),
+                    status=TaskStatus.completed,
+                    acked=True,
+                    created_at=iso(base + timedelta(seconds=order)),
+                )
+        ordinary.save()
+        assert await ordinary.flush_state()
+        assert len(ordinary.tasks) == 201
+
+    async with server.lifespan(server.mcp) as reopened:
+        assert len(reopened.tasks) == 200 and tid not in reopened.tasks
+        assert not any(t.session_id == sid for t in reopened.tasks.values())
+        assert reopened.sessions[sid].native_session_id == thread
+        for readonly in (False, True):
+            with pytest.raises(ValueError, match="MXC"):
+                await reopened.dispatch_task("codex", "after rotation", str(root), sid, readonly=readonly)
+        assert spawn.await_count == 1
+        rows = _session_rows(home)
+        assert len(rows) == 11 and rows[sid]["mxc_write_origin"] is True
+        assert sum("mxc_write_origin" in row for row in rows.values()) == 1
+
+    async with server.lifespan(server.mcp) as final:
+        with pytest.raises(ValueError, match="MXC"):
+            await final.dispatch_ticket("codex", "still denied", str(root), session_id=sid)
+        assert spawn.await_count == 1
+
+    controlled = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await controlled.start()
+    try:
+        with pytest.raises(ValueError, match="MXC"):
+            await controlled.dispatch_task("codex", "persisted veto cannot authorize", str(root), sid)
+        assert spawn.await_count == 1
+    finally:
+        await controlled.stop()
+
+
+async def test_mxc_legacy_state_only_promotes_known_task_evidence_to_a_veto(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    native = "12345678-9abc-7def-8123-020000000000"
+
+    async def offline(*args, **kwargs):
+        return _offline_completion(native)
+
+    spawn = AsyncMock(side_effect=offline)
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    # Two legacy sessions with no mode field on the session. A projection
+    # claimed by task metadata is not evidence of a controlled launch.
+    async with server.lifespan(server.mcp) as seed:
+        for sid in ("legacy_mxc", "legacy_plain"):
+            seed.sessions[sid] = Session(
+                session_id=sid,
+                agent="codex",
+                cwd=str(root),
+                native_session_id=native if sid == "legacy_plain" else "12345678-9abc-7def-8123-030000000000",
+            )
+            seed.tasks[sid] = Task(
+                task_id=sid,
+                session_id=sid,
+                agent="codex",
+                message="legacy",
+                cwd=str(root),
+                status=TaskStatus.completed,
+                acked=True,
+                requested_permission_mode="workspace_write_mxc" if sid == "legacy_mxc" else None,
+                metadata={"mxc_write_origin": "true"},
+            )
+        seed.save()
+        assert await seed.flush_state()
+        assert all("mxc_write_origin" not in row for row in _session_rows(home).values())
+
+    async with server.lifespan(server.mcp) as ordinary:
+        rows = _session_rows(home)
+        assert rows["legacy_mxc"]["mxc_write_origin"] is True
+        assert "mxc_write_origin" not in rows["legacy_plain"]
+        with pytest.raises(ValueError, match="MXC"):
+            await ordinary.dispatch_task("codex", "must deny", str(root), "legacy_mxc")
+        spawn.assert_not_awaited()
+        old = await ordinary.dispatch_ticket(
+            "codex", "legacy ordinary", str(root), session_id="legacy_plain", user_requested=True
+        )
+        assert old["status"] == "completed" and spawn.await_count == 1
+        assert spawn.await_args.args[-3:] == ("resume", native, "-")
+        assert "--approve-for-me" in spawn.await_args.args
+        assert "mxc_write_origin" not in _session_rows(home)["legacy_plain"]
 
 
 @pytest.mark.parametrize(

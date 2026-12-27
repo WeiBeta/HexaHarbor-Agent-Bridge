@@ -349,7 +349,7 @@ class Registry:
                 if raw.get("agy_cleanup_id"):
                     mine[key] = {**raw, **{k: mine[key][k] for k in ("owner_pid", "owner_create_time")}}
                 else:
-                    for field in ("agy_reused", "agy_native_identity_conflict"):
+                    for field in ("agy_reused", "agy_native_identity_conflict", "mxc_write_origin"):
                         if raw.get(field):
                             mine[key][field] = True
             if self._is_mine(owner_pid, owner_create_time):
@@ -436,7 +436,10 @@ class Registry:
             for rid, (fp, tid) in self._requests.items()
         ]
         return {
-            "sessions": [s.model_dump(mode="json") for s in self.sessions.values()],
+            "sessions": [
+                s.model_dump(mode="json", exclude=None if s.mxc_write_origin else {"mxc_write_origin"})
+                for s in self.sessions.values()
+            ],
             "tasks": [self._state_task_row(t) for t in self.tasks.values()],
             # A generation can be coalesced into a newer save. Include every
             # staged receipt until the corresponding state commit has completed.
@@ -971,6 +974,9 @@ class Registry:
             task = _decode_task(raw)
             if task.task_id in foreign_task_ids:
                 continue
+            # Retain a legacy veto before startup can prune the last witness.
+            if task.requested_permission_mode == "workspace_write_mxc" and task.session_id in self.sessions:
+                self.sessions[task.session_id].mxc_write_origin = True
             self._stamp_owner(task)
             if task.files_changed_state == FilesChangedState.pending and task.status in TERMINAL_STATUSES:
                 task.files_changed_state = (
@@ -1447,12 +1453,7 @@ class Registry:
                     raise KeyError(f"unknown session {session_id}")
                 if session.agent != agent:
                     raise ValueError(f"session {session_id} belongs to agent {session.agent}, not {agent}")
-                # Past spawn evidence can veto an ordinary resume, but it
-                # never grants authority to a new launcher.
-                if scope is None and any(
-                    turn.session_id == session_id and turn.requested_permission_mode == "workspace_write_mxc"
-                    for turn in self.tasks.values()
-                ):
+                if scope is None and session.mxc_write_origin:
                     raise ValueError("MXC session cannot resume in ordinary mode; start a fresh session")
                 if scope is not None and self._mxc_writes.get(session_id) != (not readonly):
                     raise ValueError("MXC requires a fresh session or the same mode in this process")
@@ -1484,6 +1485,7 @@ class Registry:
                     session_id=_new_id("sess"),
                     agent=agent,
                     cwd=str(resolved_cwd),
+                    mxc_write_origin=scope is not None and not readonly,
                     model=model,
                     effort=effort,
                     title=title,

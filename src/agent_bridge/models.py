@@ -126,6 +126,9 @@ class Session(BaseModel):
     agy_first_task_id: str | None = None
     agy_reused: bool = False
     agy_native_identity_conflict: bool = False
+    # Deny ordinary resume for the lifetime of this session. This is
+    # not a grant: MXC admission still needs the launcher's live binding.
+    mxc_write_origin: bool = False
 
 
 class TaskFailure(BaseModel):
