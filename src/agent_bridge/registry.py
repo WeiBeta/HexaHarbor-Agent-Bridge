@@ -295,7 +295,7 @@ class Registry:
         if mxc_root is not None:
             if home is not None and home != mxc_root.home:
                 raise ValueError("MXC requires its dedicated Bridge Home")
-            mxc_root.verify(mxc_root.root)
+            mxc_root.verify_startup()
             home = mxc_root.home
         resolved = ensure_home(home)
         return cls(
@@ -1462,6 +1462,8 @@ class Registry:
                 if session.agy_cleanup_id:
                     raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
                 bound_cwd = Path(session.cwd)
+                if scope is not None and not readonly and bound_cwd != cwd_path:
+                    raise ValueError("MXC follow-up requires the same startup workspace")
                 # Check any different spelling of the stored path as well. A
                 # moved managed path must not resume via its external target.
                 bound_resolved = resolved_cwd

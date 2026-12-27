@@ -40,7 +40,7 @@ def run_mxc_stdio(root: MxcWriteRoot) -> None:
 async def lifespan(_server: MCPServer[Registry]) -> AsyncIterator[Registry]:
     root = _mxc_root.get()
     if root is not None:
-        root.verify(root.root)
+        root.verify_startup()
     home = ensure_home(root.home if root else None)
     setup_logging(home)
     registry = Registry.create(home, mxc_root=root)

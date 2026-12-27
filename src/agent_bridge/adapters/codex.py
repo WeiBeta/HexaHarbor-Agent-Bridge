@@ -56,27 +56,32 @@ def _direct_directory(path: Path) -> os.stat_result:
 
 
 class MxcWriteRoot:
-    """Process-local capability. Only the trusted stdio launcher creates it."""
+    """Process-local set of exact workspaces, fixed by the trusted stdio launcher."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *additional: Path) -> None:
         if parent_context_is_worker():
             raise ValueError("MXC requires a Windows coordinator")
-        self.root = root
+        self._roots = frozenset((root, *additional))
         self.home = Path(os.environ.get("AGENT_BRIDGE_HOME", ""))
         self.codex_home = Path(os.environ.get("CODEX_HOME", ""))
-        paths = (root, self.home, self.codex_home)
+        paths = (root, *additional, self.home, self.codex_home)
         self._pins = {path: _direct_directory(path) for path in paths}
         self._launcher: tuple[tuple[Path, int, int, int, int], ...] | None = None
-        if len(self._pins) != len(paths) or any(set(path.parents) & self._pins.keys() for path in paths):
+        identities = {(info.st_dev, info.st_ino) for info in self._pins.values()}
+        if len(identities) != len(paths) or any(set(path.parents) & self._pins.keys() for path in paths):
             raise ValueError("MXC requires separate workspace, Bridge and Codex homes")
         if self.home == Path.home() / ".agent-bridge" or self.codex_home == Path.home() / ".codex":
             raise ValueError("MXC requires dedicated homes")
 
+    def verify_startup(self) -> None:
+        for root in self._roots:
+            self.verify(root)
+
     def verify(self, cwd: Path) -> None:
-        if cwd != self.root:
+        if cwd not in self._roots:
             raise ValueError("MXC requires the exact startup workspace")
-        for path, original in self._pins.items():
-            if not os.path.samestat(original, _direct_directory(cwd if path == self.root else path)):
+        for path in (cwd, self.home, self.codex_home):
+            if not os.path.samestat(self._pins[path], _direct_directory(path)):
                 raise ValueError("MXC directory identity changed")
 
     def check_launcher(self, agent: AgentConfig, env_config: EnvConfig) -> None:
@@ -102,7 +107,7 @@ class MxcWriteRoot:
         for path in (executable, gateway):
             resolved = path.resolve(strict=True)
             info = resolved.stat()
-            if resolved != path or resolved.is_relative_to(self.root) or not info.st_ino:
+            if resolved != path or any(resolved.is_relative_to(root) for root in self._roots) or not info.st_ino:
                 raise ValueError("MXC requires direct launcher paths outside the workspace")
             files.append((resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
         if self._launcher is not None and self._launcher != tuple(files):
@@ -110,13 +115,13 @@ class MxcWriteRoot:
         gateway_overrides(gateway, loopback_only=True)
         self._launcher = tuple(files)
 
-    def release_empty_temp(self, path: Path, original: os.stat_result) -> None:
+    def release_empty_temp(self, cwd: Path, path: Path, original: os.stat_result) -> None:
         # Never sweep the workspace. Inspect at most one entry; rmdir
         # independently refuses any content, including a concurrent write.
         with contextlib.suppress(OSError, ValueError, RuntimeError):
-            self.verify(self.root)
+            self.verify(cwd)
             if (
-                path.parent == self.root
+                path.parent == cwd
                 and path.name.startswith(".bridge-tmp-")
                 and os.path.samestat(original, _direct_directory(path))
             ):
@@ -232,10 +237,12 @@ class CodexAdapter(Adapter):
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
         scope = self._mxc_root
         if scope is not None:
+            workspace = Path(task.cwd)
             if not self._mxc_write or task.session_id != session.session_id or self.home != scope.home:
                 raise ValueError("MXC turn is not bound to this launcher")
+            if Path(session.cwd) != workspace:
+                raise ValueError("MXC turn must use its session workspace")
             scope.verify(Path(session.cwd))
-            scope.verify(Path(task.cwd))
             scope.check_launcher(self.agent, self.env_config)
         env = self._worker_env()
         cmd = self._build_cmd(session, task, env)
@@ -247,11 +254,11 @@ class CodexAdapter(Adapter):
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        leaf: tuple[Path, os.stat_result] | None = None
+        leaf: tuple[Path, Path, os.stat_result] | None = None
         if scope is not None:
-            scope.verify(Path(task.cwd))
-            temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=scope.root)
-            leaf = Path(temp), _direct_directory(Path(temp))
+            scope.verify(workspace)
+            temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=workspace)
+            leaf = workspace, Path(temp), _direct_directory(Path(temp))
             env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
         spawning = False
         try:
@@ -269,7 +276,7 @@ class CodexAdapter(Adapter):
                 self.home,
             )
             if scope is not None:
-                scope.verify(Path(task.cwd))
+                scope.verify(workspace)
             spawning = True
             proc = await asyncio.create_subprocess_exec(
                 *cmd,

@@ -35,7 +35,7 @@ HELP = f"""HexaHarbor Agent Bridge — connect local coding agents.
 
 Usage:
   agent-bridge                 start the MCP server on stdio
-  agent-bridge --codex-mxc-write-root DIR  Windows stdio with a trusted, exact Codex write workspace
+  agent-bridge --codex-mxc-write-root DIR  Windows stdio; repeat for each exact Codex write workspace
   agent-bridge dashboard       open the localhost usage & billing dashboard (start|stop|restart|status|tray|update)
   agent-bridge agy-slots doctor | reconcile [--force-reset] --confirm
   agent-bridge agy-slots list-bindings SLOT
@@ -217,13 +217,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         from agent_bridge.adapters.codex import MxcWriteRoot
         from agent_bridge.server import run_mxc_stdio
 
-        if len(args) != 2:
-            raise SystemExit("expected exactly one --codex-mxc-write-root DIR")
+        if len(args) % 2 or any(flag != args[0] for flag in args[::2]):
+            raise SystemExit("expected one or more --codex-mxc-write-root DIR pairs")
         try:
-            root = MxcWriteRoot(Path(args[1]))
+            scope = MxcWriteRoot(*map(Path, args[1::2]))
         except (ValueError, OSError) as exc:
             raise SystemExit(f"MXC startup refused: {exc}") from None
-        run_mxc_stdio(root)
+        run_mxc_stdio(scope)
         return
     if not args:
         from agent_bridge.config import load_config

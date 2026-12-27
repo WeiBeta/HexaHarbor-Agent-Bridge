@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -228,8 +229,16 @@ def _offline_completion(thread, returncode=0):
     return SimpleNamespace(pid=0, stdin=None, stdout=stream, stderr=None, returncode=returncode, wait=AsyncMock())
 
 
-def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
-    root, home, codex_home = mxc_host
+@pytest.mark.parametrize("multiple", [False, True])
+def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch, multiple):
+    first, home, codex_home = mxc_host
+    root = first
+    flag = "--codex-mxc-write-root"
+    argv = ["agent-bridge", flag, str(first)]
+    if multiple:
+        root = first.parent / "second slot"
+        root.mkdir()
+        argv.extend([flag, str(root)])
     calls = []
     thread = "12345678-9abc-7def-8123-010000000000"
 
@@ -271,6 +280,10 @@ def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
                 assert Path(env["TEMP"]).parent == root
                 assert not Path(env["TEMP"]).exists()
             assert calls[0][1]["env"]["TMP"] != calls[1][1]["env"]["TMP"]
+            if multiple:
+                assert not list(first.glob(".bridge-tmp-*"))
+                with pytest.raises(ValueError, match="MXC"):
+                    await registry.dispatch_task("codex", "cross slot", str(first), session_id)
             with pytest.raises(ValueError, match="MXC"):
                 await registry.dispatch_task("codex", "wrong mode", str(root), session_id, readonly=True)
             read = await registry.dispatch_task("codex", "read", str(root), readonly=True, user_requested=True)
@@ -299,7 +312,7 @@ def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
     monkeypatch.setattr(
         server.mcp, "run", lambda transport: asyncio.run(serve()) if transport == "stdio" else pytest.fail()
     )
-    monkeypatch.setattr(sys, "argv", ["agent-bridge", "--codex-mxc-write-root", str(root)])
+    monkeypatch.setattr(sys, "argv", argv)
     server.main()
     assert server._mxc_root.get() is None
 
@@ -343,6 +356,119 @@ async def test_mxc_spawn_rejection_is_not_permission_evidence(mxc_host, monkeypa
         assert spawn.await_count == 1
     finally:
         await reg.stop()
+
+
+def test_mxc_rejects_incomplete_or_overlapping_pairs(mxc_host, monkeypatch):
+    first, home, codex_home = mxc_host
+    second = first.parent / "second"
+    second.mkdir()
+    flag = "--codex-mxc-write-root"
+    monkeypatch.setattr(server, "run_mxc_stdio", lambda _: pytest.fail("unexpected launch"))
+    for tail in ([flag], [str(second)], ["--other", str(second)], [flag, str(second), flag], [flag, flag]):
+        with pytest.raises(SystemExit):
+            cli.main([flag, str(first), *tail])
+    child = second / "child"
+    child.mkdir()
+    for left, right in ((second, second), (second, child), (child, second)):
+        with pytest.raises(SystemExit):
+            cli.main([flag, str(left), flag, str(right)])
+    for dedicated in (home, codex_home):
+        nested = dedicated / "slot"
+        nested.mkdir()
+        with pytest.raises(SystemExit):
+            cli.main([flag, str(first), flag, str(nested)])
+
+
+def test_mxc_rejects_same_directory_identity_under_different_names(mxc_host, monkeypatch):
+    root, _, _ = mxc_host
+    other = root.parent / "alias"
+    other.mkdir()
+    direct = adapter._direct_directory
+    monkeypatch.setattr(adapter, "_direct_directory", lambda path: direct(root if path == other else path))
+    with pytest.raises(ValueError, match="separate"):
+        MxcWriteRoot(root, other)
+
+
+async def test_mxc_exact_slots_and_independent_turns(mxc_host, monkeypatch):
+    first, home, _ = mxc_host
+    second = first.parent / "second"
+    unlisted = first.parent / "unlisted"
+    child = second / "child"
+    for folder in (second, unlisted, child):
+        folder.mkdir()
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(first, second))
+    reg.config.server.managed_work_root = first.parent
+    volume = UUID("12345678-9abc-7def-8123-010000000000")
+    reg.config.server.managed_volume_id = volume
+    monkeypatch.setattr("agent_bridge.workspace._windows_volume_id", lambda _: volume)
+    threads = {first: "12345678-9abc-7def-8123-010000000000", second: "22345678-9abc-7def-8123-010000000000"}
+    leaves = {}
+
+    async def spawn(*args, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        assert Path(args[args.index("-C") + 1]) == cwd
+        assert "--add-dir" not in args and "sandbox_workspace_write.writable_roots=[]" in args
+        leaf = Path(kwargs["env"]["TMP"])
+        assert leaf.parent == cwd and leaf.is_dir()
+        leaves[cwd] = leaf
+        return _offline_completion(threads[cwd])
+
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    await reg.start()
+    try:
+        for path in (first.parent, child, unlisted):
+            with pytest.raises(ValueError, match="MXC"):
+                await reg.dispatch_task("codex", "wrong slot", str(path), user_requested=True)
+        assert not reg.tasks
+        tickets = [
+            await reg.dispatch_task("codex", "offline", str(path), user_requested=True) for path in (first, second)
+        ]
+        for ticket in tickets:
+            assert (await reg.wait_task(ticket["task_id"], 10))["status"] == "completed"
+        assert set(leaves) == {first, second} and not any(leaf.exists() for leaf in leaves.values())
+        for ticket, path in zip(tickets, (second, first), strict=True):
+            with pytest.raises(ValueError, match="MXC"):
+                await reg.dispatch_task("codex", "cross slot", str(path), ticket["session_id"])
+        monkeypatch.setattr("agent_bridge.workspace._windows_volume_id", lambda _: UUID(int=42))
+        with pytest.raises(ValueError, match="volume mismatch"):
+            await reg.dispatch_task("codex", "wrong volume", str(second), user_requested=True)
+        assert len(reg.tasks) == 2
+    finally:
+        await reg.stop()
+
+
+@pytest.mark.parametrize("which", ["second", "bridge", "codex"])
+def test_mxc_pins_second_slot_and_both_homes(mxc_host, which):
+    root, home, codex_home = mxc_host
+    other = root.parent / "other"
+    other.mkdir()
+    scope = MxcWriteRoot(root, other)
+    changed = {"second": other, "bridge": home, "codex": codex_home}[which]
+    changed.rename(changed.with_name("moved"))
+    changed.mkdir()
+    with pytest.raises(ValueError, match="identity"):
+        scope.verify(other)
+    with pytest.raises(ValueError, match="identity"):
+        Registry.create(home, mxc_root=scope)
+
+
+@pytest.mark.parametrize("file", ["exe", "gateway"])
+def test_mxc_launcher_must_be_outside_every_slot(mxc_host, file):
+    root, home, codex_home = mxc_host
+    other = root.parent / "other"
+    other.mkdir()
+    cfg = load_config(home)
+    agent = cfg.get("codex")
+    if file == "exe":
+        exe = other / "synthetic.exe"
+        exe.write_bytes(b"placeholder")
+        agent.command = [str(exe)]
+    else:
+        gateway = other / "gateway.toml"
+        gateway.write_bytes((codex_home / "gateway.toml").read_bytes())
+        agent.codex_gateway_path = gateway
+    with pytest.raises(ValueError, match="outside"):
+        Registry.create(home, cfg, mxc_root=MxcWriteRoot(root, other))
 
 
 def test_mxc_root_must_be_explicit_direct_and_stable(mxc_host, monkeypatch):
@@ -414,9 +540,27 @@ async def test_mxc_rejects_changed_startup_launcher(mxc_host):
     assert not reg.sessions and not reg.tasks
 
 
+async def test_mxc_adapter_rejects_different_listed_slot_for_its_session(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    other = root.parent / "other"
+    other.mkdir()
+    scope = MxcWriteRoot(root, other)
+    worker = CodexAdapter(load_config(home).get("codex"), home, mxc_write=True, mxc_root=scope)
+    session = Session(session_id="s", agent="codex", cwd=str(root))
+    entry = Task(task_id="task_0123456789", session_id="s", agent="codex", cwd=str(other), message="offline")
+    spawn = AsyncMock()
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(ValueError, match="MXC"):
+        await worker.run_turn(session, entry)
+    spawn.assert_not_awaited()
+    assert not list(root.iterdir()) and not list(other.iterdir())
+
+
 async def test_mxc_rechecks_on_actual_spawn(mxc_host, monkeypatch):
     root, home, _ = mxc_host
-    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    first = root.parent / "first"
+    first.mkdir()
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(first, root))
     await reg.start()
     try:
 
@@ -496,6 +640,8 @@ async def test_private_worker_paths_respect_final_environment_deny(mxc_host, mon
 
 async def test_mxc_history_only_vetoes_cross_mode_resume(mxc_host, monkeypatch):
     root, home, _ = mxc_host
+    sibling = root.parent / "sibling"
+    sibling.mkdir()
     thread = "12345678-9abc-7def-8123-010000000000"
     handled = []
 
@@ -511,7 +657,7 @@ async def test_mxc_history_only_vetoes_cross_mode_resume(mxc_host, monkeypatch):
         user_requested=True,
         request_id="30345678-9abc-7def-8123-010000000000",
     )
-    scoped = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    scoped = Registry.create(home, mxc_root=MxcWriteRoot(sibling, root))
     await scoped.start()
     try:
         start = await scoped.dispatch_task("codex", "seed", str(root), user_requested=True)

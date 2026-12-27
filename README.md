@@ -74,20 +74,26 @@ in the response. For Codex workers, `readonly=True` requests a read-only sandbox
 See [Codex CLI options and gateway passthrough](SETUP.md#worker-codex-cli).
 
 **Optional Windows MXC trial.** A trusted coordinator can start stdio with
-`agent-bridge --codex-mxc-write-root "D:\trial\workspace"`. First provision
-separate, existing absolute directories for the workspace, `AGENT_BRIDGE_HOME`
-and `CODEX_HOME`. Use a private process environment and exclusive homes. Verify
-the executable and configuration before launch. In the dedicated Bridge home's
+`agent-bridge --codex-mxc-write-root "E:\zq\s1" --codex-mxc-write-root "E:\zq\s2"`.
+Repeat the flag once per trusted workspace, or supply just one pair. Provision
+existing, absolute, mutually disjoint directories for every workspace and the
+two dedicated homes, `AGENT_BRIDGE_HOME` and `CODEX_HOME`. Use a private process
+environment and exclusive homes. Verify the executable and configuration before
+launch. In the dedicated Bridge home's
 `agents.toml`, set `[agents.codex]` to one absolute `.exe` in `command`,
 `codex_gateway_passthrough=true` and an absolute `codex_gateway_path` with a
 numeric loopback `openai_base_url`. Keep the executable and settings outside
-the workspace. Omit launcher fallbacks, extra arguments, environment overrides
-and yolo. The flag applies to Codex writes only, with an existing local drive
-path and no junctions. Each write requests MXC at that exact directory, with
+all write workspaces. In the same `agents.toml`, set `enabled=false` under `[quota]`
+to skip quota probes. Under `[server]`, `managed_work_root` can be a common parent
+such as `E:/zq` when paired with `managed_volume_id`. The MXC write list still
+requires an exact `cwd` match. It excludes parents, children and unlisted siblings.
+Omit launcher fallbacks, extra arguments, environment overrides and yolo. The
+flag applies to Codex writes only, on existing local drive paths without
+junctions. Each write requests MXC at its own exact directory, with
 per-turn temporary storage inside it. Bridge removes only its own empty leaf
 on launch refusal or confirmed exit. Files and uncertain directories stay in
-the workspace. Use a fresh session on restart or mode change. Read-only turns
-keep their read-only sandbox. The receipt records the
+the workspace. Start a fresh session after a restart or when changing mode or
+workspace. Read-only turns keep their read-only sandbox. The receipt records the
 requested launch mode separately from any independently observed permissions.
 
 **Codex failure receipts.** On abnormal turns, `get_result` keeps the original
