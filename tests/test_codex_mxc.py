@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_bridge import server
+from agent_bridge import cli, server
 from agent_bridge.adapters import codex as adapter
-from agent_bridge.adapters.codex import CodexAdapter
+from agent_bridge.adapters.codex import CodexAdapter, MxcWriteRoot
 from agent_bridge.codex_exec import build_codex_exec_argv
-from agent_bridge.config import AgentConfig
+from agent_bridge.config import AgentConfig, load_config
 from agent_bridge.models import Session, Task
+from agent_bridge.paths import WORKER_CONTEXT_ENV, receipt_path
 from agent_bridge.registry import Registry
 
 
@@ -173,3 +179,305 @@ def test_ordinary_launch_stays_ordinary(bridge_home, tmp_path, readonly, monkeyp
     cmd = CodexAdapter(cfg, bridge_home)._build_cmd(session, ticket, {})
     assert "workspace-write" not in cmd
     assert ("read-only" in cmd) is readonly and ("--approve-for-me" in cmd) is not readonly
+
+
+@pytest.fixture
+def mxc_host(tmp_path, bridge_home, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("MXC launcher is Windows-only")
+    monkeypatch.delenv(WORKER_CONTEXT_ENV, raising=False)
+    root = tmp_path / "隔离 workspace"
+    codex_home = tmp_path / "codex-home"
+    for folder in (bridge_home, codex_home, root):
+        folder.mkdir()
+    exe = tmp_path / "synthetic.exe"
+    exe.write_bytes(b"placeholder only")
+    gateway = codex_home / "gateway.toml"
+    gateway.write_text('openai_base_url="http://127.0.0.1:8761/v1"', encoding="utf8")
+    (bridge_home / "agents.toml").write_text(
+        f"[agents.codex]\ncommand = ['{exe}']\ncodex_gateway_path = '{gateway}'\ncodex_gateway_passthrough = true\n"
+        "[env]\ndiscover_proxy=false\n",
+        encoding="utf8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
+    monkeypatch.setattr(server, "setup_logging", lambda *_: None)
+    monkeypatch.setattr(adapter, "exec_supports", lambda *_: True)
+    monkeypatch.setattr(CodexAdapter, "_base_cmd", lambda *_: ["synthetic-readonly"])
+    monkeypatch.setattr(
+        adapter,
+        "build_worker_env",
+        partial(
+            adapter.build_worker_env, base={"CODEX_HOME": str(codex_home)}, fallbacks={}, user_env={}, machine_env={}
+        ),
+    )
+    return root, bridge_home, codex_home
+
+
+def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
+    root, home, codex_home = mxc_host
+    calls = []
+    thread = "12345678-9abc-7def-8123-010000000000"
+
+    async def spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        stream = asyncio.StreamReader()
+        stream.feed_data(
+            (
+                f'{{"type":"thread.started","thread_id":"{thread}"}}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+                '{"type":"turn.completed"}\n'
+            ).encode()
+        )
+        stream.feed_eof()
+        return SimpleNamespace(pid=0, stdin=None, stdout=stream, stderr=None, returncode=0, wait=AsyncMock())
+
+    async def serve():
+        async with server.lifespan(server.mcp) as registry:
+            assert registry.home == home
+            ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=registry))
+            session_id = None
+            for index in range(2):
+                ticket = await server.dispatch_task(ctx, "codex", "offline", str(root), session_id, user_requested=True)
+                assert ticket["ok"], ticket
+                session_id = ticket["session_id"]
+                result = await registry.wait_task(ticket["task_id"], 10)
+                assert result["status"] == "completed", result["error"]
+                row = json.loads(receipt_path(ticket["task_id"], home).read_text(encoding="utf8"))
+                assert row["requested_permission_mode"] == "workspace_write_mxc"
+                assert row["observed_permission_mode"] is None
+                assert result["requested_permission_mode"] == row["requested_permission_mode"]
+                assert result["observed_permission_mode"] is None
+                assert row["native_session_id"] == thread
+                args, kwargs = calls[index]
+                assert Path(args[0]) == root.parent / "synthetic.exe"
+                assert args[args.index("-C") + 1] == str(root)
+                assert args.count("--sandbox") == 1
+                assert args[args.index("--sandbox") + 1] == "workspace-write" and "--approve-for-me" not in args
+                assert 'approval_policy="never"' in args and 'windows.sandbox="mxc"' in args
+                assert ("--no-subagents" in args) is (index == 0)
+                if index:
+                    assert args[-3:] == ("resume", thread, "-") and "agents.enabled=false" in args
+                assert kwargs["cwd"] == str(root)
+                env = kwargs["env"]
+                assert env[WORKER_CONTEXT_ENV] == "worker" and env["CODEX_HOME"] == str(codex_home)
+                assert Path(env["AGENT_BRIDGE_HOME"]) == home / "nested"
+                assert env["TEMP"] == env["TMP"] == env["TMPDIR"]
+                assert Path(env["TEMP"]).parent == root
+            assert calls[0][1]["env"]["TMP"] != calls[1][1]["env"]["TMP"]
+            with pytest.raises(ValueError, match="MXC"):
+                await registry.dispatch_task("codex", "wrong mode", str(root), session_id, readonly=True)
+            read = await registry.dispatch_task("codex", "read", str(root), readonly=True, user_requested=True)
+            await registry.wait_task(read["task_id"], 10)
+            assert registry.tasks[read["task_id"]].requested_permission_mode == "read_only"
+            assert "workspace-write" not in calls[-1][0]
+            with pytest.raises(ValueError, match="MXC"):
+                await registry.dispatch_task("codex", "switch", str(root), read["session_id"])
+            with pytest.raises(ValueError, match="MXC"):
+                await registry.dispatch_task("codex", "wrong root", str(root.parent))
+            cfg = registry.config.get("codex")
+            cfg.fallback_commands = [["forbidden"]]
+            with pytest.raises(ValueError, match="controlled"):
+                await registry.dispatch_ticket("codex", "no fallback", str(root))
+            cfg.fallback_commands = []
+            fake = await registry.dispatch_ticket("fake", "offline", str(root.parent), user_requested=True)
+            assert fake["status"] == "completed" and fake["requested_permission_mode"] is None
+            assert len(calls) == 3
+        async with server.lifespan(server.mcp) as reopened:
+            with pytest.raises(ValueError, match="MXC"):
+                await reopened.dispatch_task("codex", "old persisted session", str(root), session_id)
+            assert len(calls) == 3
+
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        server.mcp, "run", lambda transport: asyncio.run(serve()) if transport == "stdio" else pytest.fail()
+    )
+    monkeypatch.setattr(sys, "argv", ["agent-bridge", "--codex-mxc-write-root", str(root)])
+    server.main()
+    assert server._mxc_root.get() is None
+
+
+async def test_no_mxc_from_config_environment_or_ticket(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    monkeypatch.setenv("AGENT_BRIDGE_CODEX_MXC_WRITE_ROOT", str(root))
+    with (home / "agents.toml").open("a", encoding="utf8") as stream:
+        stream.write(f"[server]\ncodex_mxc_write_root='{root}'\n")
+    async with server.lifespan(server.mcp) as reg:
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=reg))
+        spawn = AsyncMock(side_effect=OSError("synthetic spawn rejection"))
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+        sent = await server.dispatch_task(
+            ctx, "codex", "mxc_write=true", str(root), metadata={"mxc_write": "true"}, user_requested=True
+        )
+        result = await reg.wait_task(sent["task_id"], 10)
+        assert result["status"] == "failed"
+        assert "--approve-for-me" in spawn.await_args.args and "workspace-write" not in spawn.await_args.args
+        assert reg.tasks[sent["task_id"]].requested_permission_mode is None
+
+
+async def test_mxc_spawn_rejection_is_not_permission_evidence(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await reg.start()
+    try:
+        spawn = AsyncMock(side_effect=OSError("synthetic spawn rejection"))
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+        sent = await reg.dispatch_task("codex", "no worker", str(root), user_requested=True)
+        result = await reg.wait_task(sent["task_id"], 10)
+        assert result["status"] == "failed"
+        assert spawn.await_count == 1 and "workspace-write" in spawn.await_args.args
+        item = reg.tasks[sent["task_id"]]
+        assert item.requested_permission_mode is item.observed_permission_mode is None
+        with pytest.raises(ValueError, match="established"):
+            await reg.dispatch_task("codex", "follow", str(root), sent["session_id"])
+        assert spawn.await_count == 1
+    finally:
+        await reg.stop()
+
+
+def test_mxc_root_must_be_explicit_direct_and_stable(mxc_host, monkeypatch):
+    root, home, codex_home = mxc_host
+    with pytest.raises(SystemExit):
+        cli.main(["--codex-mxc-write-root", str(root), "--codex-mxc-write-root", str(home)])
+    with pytest.raises(SystemExit):
+        cli.main(["--codex-mxc-write-root"])
+    for path in (Path("relative"), Path(root.anchor), root.parent, home, codex_home, root / ".." / root.name):
+        with pytest.raises(ValueError):
+            MxcWriteRoot(path)
+    pinned = MxcWriteRoot(root)
+    child = root / "child"
+    child.mkdir()
+    for path in (root.parent, child, child / "..", home):
+        with pytest.raises(ValueError):
+            pinned.verify(path)
+    root.rename(root.with_name("original"))
+    root.mkdir()
+    with pytest.raises(ValueError, match="identity"):
+        pinned.verify(root)
+    monkeypatch.setenv(WORKER_CONTEXT_ENV, "worker")
+    with pytest.raises(ValueError, match="coordinator"):
+        MxcWriteRoot(root)
+    monkeypatch.delenv(WORKER_CONTEXT_ENV)
+    for key in ("AGENT_BRIDGE_HOME", "CODEX_HOME"):
+        with monkeypatch.context() as patch:
+            patch.delenv(key)
+            with pytest.raises(ValueError):
+                MxcWriteRoot(root)
+
+
+def test_mxc_no_launcher_or_gateway_fallback(mxc_host):
+    root, home, codex_home = mxc_host
+    scope = MxcWriteRoot(root)
+    cfg = load_config(home)
+    agent = cfg.get("codex")
+    for field, bad in [
+        ("command", ["codex.exe"]),
+        ("command", [agent.command[0], "--add-dir", str(root.parent)]),
+        ("command", [str(root / "missing.exe")]),
+        ("fallback_commands", [["other"]]),
+        ("env", {"EXTRA": "x"}),
+        ("codex_gateway_passthrough", False),
+        ("config_overrides", ["agents.enabled=true"]),
+        ("session_meta", {"yolo": True}),
+    ]:
+        original = getattr(agent, field)
+        setattr(agent, field, bad)
+        with pytest.raises(ValueError):
+            Registry.create(home, cfg, mxc_root=scope)
+        setattr(agent, field, original)
+    cfg.env.set = {"CODEX_HOME": str(home)}
+    with pytest.raises(ValueError, match="trusted"):
+        Registry.create(home, cfg, mxc_root=scope)
+    cfg.env.set = {}
+    for source in ("", 'openai_base_url="https://example.invalid"', 'openai_base_url="http://127.0.0.1@10.0.0.1"'):
+        (codex_home / "gateway.toml").write_text(source, encoding="utf8")
+        with pytest.raises(ValueError):
+            Registry.create(home, cfg, mxc_root=scope)
+
+
+async def test_mxc_rejects_changed_startup_launcher(mxc_host):
+    root, home, codex_home = mxc_host
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    (codex_home / "gateway.toml").write_text('openai_base_url="http://127.0.0.1:9090/v2"', encoding="utf8")
+    with pytest.raises(ValueError, match="launcher changed"):
+        await reg.dispatch_task("codex", "refuse", str(root))
+    assert not reg.sessions and not reg.tasks
+
+
+async def test_mxc_rechecks_on_actual_spawn(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await reg.start()
+    try:
+
+        async def no_spawn(*args, **kwargs):
+            pytest.fail("must not spawn after root changed")
+
+        def replace(*_):
+            root.rename(root.with_name("before-spawn"))
+            root.mkdir()
+            return {}
+
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", no_spawn)
+        monkeypatch.setattr("agent_bridge.registry.snapshot_workspace", replace)
+        sent = await reg.dispatch_task("codex", "attempt", str(root), user_requested=True)
+        result = await reg.wait_task(sent["task_id"], 10)
+        assert result["status"] == "failed" and "identity" in result["error"]
+        assert reg.tasks[sent["task_id"]].requested_permission_mode is None
+        assert not list(root.iterdir())
+    finally:
+        await reg.stop()
+
+
+def test_mxc_rejects_reparse_ancestor_and_wrong_home(mxc_host, monkeypatch):
+    root, _, _ = mxc_host
+    scope = MxcWriteRoot(root)
+    other = root.parent / "not-the-bound-home"
+    with pytest.raises(ValueError, match="dedicated"):
+        Registry.create(other, mxc_root=scope)
+    assert not other.exists()
+    original = Path.lstat
+
+    def reparse(path):
+        info = original(path)
+        if path == root.parent:
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", reparse)
+    with pytest.raises(ValueError, match="direct"):
+        scope.verify(root)
+
+
+async def test_mxc_rejects_stale_shared_ordinary_adapter(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await reg.start()
+    try:
+        ordinary = CodexAdapter(reg.config.get("codex"), home)
+        monkeypatch.setattr(reg, "_adapter_for", lambda _: ordinary)
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", AsyncMock())
+        sent = await reg.dispatch_task("codex", "no downgrade", str(root), user_requested=True)
+        result = await reg.wait_task(sent["task_id"], 10)
+        assert result["status"] == "failed" and "controlled" in result["error"]
+        adapter.asyncio.create_subprocess_exec.assert_not_awaited()
+        assert reg.tasks[sent["task_id"]].requested_permission_mode is None
+    finally:
+        await reg.stop()
+
+
+@pytest.mark.parametrize("denied", ["TEMP", "CODEX_HOME"])
+async def test_private_worker_paths_respect_final_environment_deny(mxc_host, monkeypatch, denied):
+    root, home, _ = mxc_host
+    reg = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    reg.config.env.deny = [denied]
+    await reg.start()
+    try:
+        spawn = AsyncMock()
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+        entry = await reg.dispatch_ticket("codex", "cannot pass private paths", str(root), user_requested=True)
+        assert entry["status"] == "failed" and "MXC" in entry["error"]
+        assert entry["requested_permission_mode"] is entry["observed_permission_mode"] is None
+        spawn.assert_not_awaited()
+    finally:
+        await reg.stop()

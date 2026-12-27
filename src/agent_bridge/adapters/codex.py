@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +23,10 @@ from agent_bridge.codex_exec import (
     resolve_codex_command,
     yolo_requested,
 )
+from agent_bridge.config import AgentConfig, EnvConfig
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import Session, Task, TurnResult
+from agent_bridge.paths import parent_context_is_worker
 from agent_bridge.processes import (
     drop_pid,
     interrupt_then_reap,
@@ -34,22 +38,112 @@ from agent_bridge.processes import (
 from agent_bridge.transcript import append_event
 from agent_bridge.turn_guard import ToolLoopAborted, ToolWatch
 from agent_bridge.worker_env import build_worker_env
+from agent_bridge.workspace import resolve_dispatch_workspace
 
 log = logging.getLogger(__name__)
 
 STDERR_TAIL_LIMIT = 16000
 
 
+def _direct_directory(path: Path) -> os.stat_result:
+    if sys.platform != "win32" or not path.is_absolute() or len(path.drive) != 2 or not path.name or ".." in path.parts:
+        raise ValueError("MXC requires an absolute, non-volume Windows directory")
+    resolved, _ = resolve_dispatch_workspace(path, path)
+    info = resolved.stat()
+    if resolved != path or not info.st_ino:
+        raise ValueError("MXC directory identity unavailable")
+    return info
+
+
+class MxcWriteRoot:
+    """Process-local capability. Only the trusted stdio launcher creates it."""
+
+    def __init__(self, root: Path) -> None:
+        if parent_context_is_worker():
+            raise ValueError("MXC requires a Windows coordinator")
+        self.root = root
+        self.home = Path(os.environ.get("AGENT_BRIDGE_HOME", ""))
+        self.codex_home = Path(os.environ.get("CODEX_HOME", ""))
+        paths = (root, self.home, self.codex_home)
+        self._pins = {path: _direct_directory(path) for path in paths}
+        self._launcher: tuple[tuple[Path, int, int, int, int], ...] | None = None
+        if len(self._pins) != len(paths) or any(set(path.parents) & self._pins.keys() for path in paths):
+            raise ValueError("MXC requires separate workspace, Bridge and Codex homes")
+        if self.home == Path.home() / ".agent-bridge" or self.codex_home == Path.home() / ".codex":
+            raise ValueError("MXC requires dedicated homes")
+
+    def verify(self, cwd: Path) -> None:
+        if cwd != self.root:
+            raise ValueError("MXC requires the exact startup workspace")
+        for path, original in self._pins.items():
+            if not os.path.samestat(original, _direct_directory(cwd if path == self.root else path)):
+                raise ValueError("MXC directory identity changed")
+
+    def check_launcher(self, agent: AgentConfig, env_config: EnvConfig) -> None:
+        _controlled_command(agent)
+        executable = Path(agent.command[0])
+        gateway = agent.codex_gateway_path
+        if (
+            agent.protocol != "codex"
+            or agent.name != "codex"
+            or env_config.set
+            or env_config.proxy_url
+            or env_config.no_proxy
+            or len(executable.drive) != 2
+            or executable.suffix.lower() != ".exe"
+            or not executable.is_file()
+            or gateway is None
+            or not gateway.is_absolute()
+            or len(gateway.drive) != 2
+            or not gateway.is_file()
+        ):
+            raise ValueError("MXC requires a trusted Codex executable and gateway outside the workspace")
+        files = []
+        for path in (executable, gateway):
+            resolved = path.resolve(strict=True)
+            info = resolved.stat()
+            if resolved != path or resolved.is_relative_to(self.root) or not info.st_ino:
+                raise ValueError("MXC requires direct launcher paths outside the workspace")
+            files.append((resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        if self._launcher is not None and self._launcher != tuple(files):
+            raise ValueError("MXC launcher changed since startup")
+        gateway_overrides(gateway, loopback_only=True)
+        self._launcher = tuple(files)
+
+
+def _controlled_command(agent: AgentConfig) -> list[str]:
+    # The trusted host supplies one verified executable. Do not resolve
+    # fallbacks or probe other workers on this route.
+    if (
+        agent.fallback_commands
+        or agent.config_overrides
+        or agent.env
+        or len(agent.command) != 1
+        or not Path(agent.command[0]).is_absolute()
+        or not agent.codex_gateway_passthrough
+        or not agent.codex_gateway_path
+        or yolo_requested(agent.session_meta)
+    ):
+        raise ValueError("incompatible controlled Codex launch")
+    return agent.command
+
+
 class CodexAdapter(Adapter):
     resident = False
 
-    def __init__(self, agent, home: Path, env_config=None, *, mxc_write: bool = False) -> None:
+    def __init__(
+        self, agent, home: Path, env_config=None, *, mxc_write: bool = False, mxc_root: MxcWriteRoot | None = None
+    ) -> None:
         super().__init__(agent, home, env_config)
         # Explicit capability of a trusted host. Never inferred from a profile,
         # persisted task, request, prompt or metadata.
         self._mxc_write = mxc_write
+        self._mxc_root = mxc_root
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled: set[str] = set()
+
+    def bound_to_mxc(self, root: MxcWriteRoot) -> bool:
+        return self._mxc_root is root and self._mxc_write is True
 
     async def ensure_session(self, session: Session) -> None:
         return None
@@ -62,21 +156,9 @@ class CodexAdapter(Adapter):
 
     def _build_cmd(self, session: Session, task: Task, env: dict[str, str] | None = None) -> list[str]:
         if self._mxc_write:
-            # A controlled launcher must supply one already verified executable.
-            # Do not resolve fallbacks or probe other workers.
-            if (
-                self._mxc_write is not True
-                or task.readonly
-                or self.agent.fallback_commands
-                or self.agent.config_overrides
-                or self.agent.env
-                or len(self.agent.command) != 1
-                or not Path(self.agent.command[0]).is_absolute()
-                or not self.agent.codex_gateway_passthrough
-                or not self.agent.codex_gateway_path
-            ):
+            if self._mxc_write is not True or task.readonly:
                 raise ValueError("incompatible controlled Codex launch")
-            command = self.agent.command
+            command = _controlled_command(self.agent)
             supports_flag = True
         else:
             command = self._base_cmd(env)
@@ -87,7 +169,7 @@ class CodexAdapter(Adapter):
             raise ValueError("Codex exec does not advertise --sandbox; readonly turn refused")
         overrides = list(self.agent.config_overrides)
         if self.agent.codex_gateway_passthrough:
-            overrides.extend(gateway_overrides(self.agent.codex_gateway_path, env))
+            overrides.extend(gateway_overrides(self.agent.codex_gateway_path, env, loopback_only=self._mxc_write))
         return build_codex_exec_argv(
             command,
             readonly=task.readonly,
@@ -133,6 +215,13 @@ class CodexAdapter(Adapter):
                 proc.stdin.close()
 
     async def run_turn(self, session: Session, task: Task) -> TurnResult:
+        scope = self._mxc_root
+        if scope is not None:
+            if not self._mxc_write or task.session_id != session.session_id or self.home != scope.home:
+                raise ValueError("MXC turn is not bound to this launcher")
+            scope.verify(Path(session.cwd))
+            scope.verify(Path(task.cwd))
+            scope.check_launcher(self.agent, self.env_config)
         env = self._worker_env()
         cmd = self._build_cmd(session, task, env)
         # Snapshot the same per-turn selection as the argv builder before any
@@ -140,7 +229,17 @@ class CodexAdapter(Adapter):
         yolo = yolo_requested(self.agent.session_meta)
         state = CodexTurnState()
         state.thread_id = session.native_session_id
+        if scope is not None:
+            scope.verify(Path(task.cwd))
+            temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=scope.root)
+            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
         env = self._enforce_spawn_env(env)
+        if scope is not None and (
+            not parent_context_is_worker(env)
+            or Path(env.get("CODEX_HOME", "")) != scope.codex_home
+            or any(env.get(key) != temp for key in ("TMP", "TEMP", "TMPDIR"))
+        ):
+            raise ValueError("MXC requires worker context, dedicated Codex Home and ticket temporary directory")
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -150,6 +249,8 @@ class CodexAdapter(Adapter):
             {"text": task.message, "cmd": cmd[:8]},
             self.home,
         )
+        if scope is not None:
+            scope.verify(Path(task.cwd))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,

@@ -73,6 +73,21 @@ also closes a locally owned idle session when possible. Check `session_ended`
 in the response. For Codex workers, `readonly=True` requests a read-only sandbox.
 See [Codex CLI options and gateway passthrough](SETUP.md#worker-codex-cli).
 
+**Optional Windows MXC trial.** A trusted coordinator can start stdio with
+`agent-bridge --codex-mxc-write-root "D:\trial\workspace"`. First provision
+separate, existing absolute directories for the workspace, `AGENT_BRIDGE_HOME`
+and `CODEX_HOME`. Use a private process environment and exclusive homes. Verify
+the executable and configuration before launch. In the dedicated Bridge home's
+`agents.toml`, set `[agents.codex]` to one absolute `.exe` in `command`,
+`codex_gateway_passthrough=true` and an absolute `codex_gateway_path` with a
+numeric loopback `openai_base_url`. Keep the executable and settings outside
+the workspace. Omit launcher fallbacks, extra arguments, environment overrides
+and yolo. The flag applies to Codex writes only, with an existing local drive
+path and no junctions. Each write requests MXC at that exact directory, with
+per-turn temporary storage inside it. Use a fresh session on restart or mode
+change. Read-only turns keep their read-only sandbox. The receipt records the
+requested launch mode separately from any independently observed permissions.
+
 **Codex failure receipts.** On abnormal turns, `get_result` keeps the original
 aggregate and outcome. An optional `final_answer` points to a unique explicit
 `item.completed` agent message with phase `final_answer`. Match its task and

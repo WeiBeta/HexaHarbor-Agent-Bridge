@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -9,6 +10,7 @@ from mcp_types import ToolAnnotations
 from pydantic import StrictBool
 
 from agent_bridge.adapters.agy_shell import AgyShellConfigError
+from agent_bridge.adapters.codex import MxcWriteRoot
 from agent_bridge.logging_setup import setup_logging
 from agent_bridge.models import DEFAULT_WAIT_SEC
 from agent_bridge.paths import ensure_home
@@ -22,11 +24,26 @@ READ_ONLY = ToolAnnotations(
 )
 
 
+_mxc_root: ContextVar[MxcWriteRoot | None] = ContextVar("codex_mxc_write_root", default=None)
+
+
+def run_mxc_stdio(root: MxcWriteRoot) -> None:
+    """Bind the trusted selection to this stdio lifespan, never to tool inputs."""
+    token = _mxc_root.set(root)
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        _mxc_root.reset(token)
+
+
 @asynccontextmanager
 async def lifespan(_server: MCPServer[Registry]) -> AsyncIterator[Registry]:
-    home = ensure_home()
+    root = _mxc_root.get()
+    if root is not None:
+        root.verify(root.root)
+    home = ensure_home(root.home if root else None)
     setup_logging(home)
-    registry = Registry.create(home)
+    registry = Registry.create(home, mxc_root=root)
     await registry.start()
     try:
         yield registry

@@ -24,6 +24,7 @@ from agent_bridge.adapters.acp import AcpError
 from agent_bridge.adapters.agy_shell import AgyShellConfigError, agy_shell_config_issue, agy_shell_config_status
 from agent_bridge.adapters.antigravity import AgyAdapter, AgyCheckpointError, agy_projects_dir
 from agent_bridge.adapters.base import Adapter
+from agent_bridge.adapters.codex import CodexAdapter, MxcWriteRoot
 from agent_bridge.agy_slots import (
     BINDING_RELEASE_PREFIX,
     SlotGuardError,
@@ -225,9 +226,19 @@ class Registry:
         owner_pid: int | None = None,
         owner_create_time: float | None = None,
         runtime_context: RuntimeContext | None = None,
+        mxc_root: MxcWriteRoot | None = None,
     ) -> None:
         self.home = home
         self.config = config
+        self.runtime_context = _resolve_runtime_context(runtime_context)
+        self._mxc_root = mxc_root
+        # Session mode belongs to this launcher, not to recovered state or
+        # an adapter cache (idle adapters may be discarded between turns).
+        self._mxc_writes: dict[str, bool] = {}
+        if mxc_root is not None:
+            if home != mxc_root.home or self.runtime_context != "coordinator":
+                raise ValueError("MXC requires its dedicated coordinator Home")
+            mxc_root.check_launcher(config.get("codex"), config.env)
         self._slot_rotation = any(a.protocol == "agy" and a.agy_slots.enabled for a in config.agents.values())
         self._slot_overlay_stamp: object = object()
         self.sessions: dict[str, Session] = {}
@@ -258,7 +269,6 @@ class Registry:
         self._owner_create_time = (
             process_create_time(os.getpid()) if owner_create_time is None else owner_create_time
         )
-        self.runtime_context = _resolve_runtime_context(runtime_context)
         self.dispatch_enabled = self.runtime_context == "coordinator"
         self._sibling_cache: tuple[float, int] | None = None
         self._quota_cache = QuotaCache(config.quota.cache_sec)
@@ -280,7 +290,13 @@ class Registry:
         owner_pid: int | None = None,
         owner_create_time: float | None = None,
         runtime_context: RuntimeContext | None = None,
+        mxc_root: MxcWriteRoot | None = None,
     ) -> Registry:
+        if mxc_root is not None:
+            if home is not None and home != mxc_root.home:
+                raise ValueError("MXC requires its dedicated Bridge Home")
+            mxc_root.verify(mxc_root.root)
+            home = mxc_root.home
         resolved = ensure_home(home)
         return cls(
             resolved,
@@ -288,6 +304,7 @@ class Registry:
             owner_pid=owner_pid,
             owner_create_time=owner_create_time,
             runtime_context=runtime_context,
+            mxc_root=mxc_root,
         )
 
     def _stamp_owner(self, record: Session | Task) -> None:
@@ -1091,7 +1108,12 @@ class Registry:
         existing = self._adapters.get(session.session_id)
         if existing is not None:
             return existing
-        adapter = build_adapter(self.config.get(session.agent), self.home, self.config.env)
+        agent = self.config.get(session.agent)
+        adapter: Adapter
+        if self._mxc_root is not None and self._mxc_writes.get(session.session_id):
+            adapter = CodexAdapter(agent, self.home, self.config.env, mxc_write=True, mxc_root=self._mxc_root)
+        else:
+            adapter = build_adapter(agent, self.home, self.config.env)
         if isinstance(adapter, AgyAdapter):
             adapter.persist_checkpoint = self._persist_agy_checkpoint
         self._adapters[session.session_id] = adapter
@@ -1368,16 +1390,20 @@ class Registry:
             except ValueError:
                 raise ValueError("request_id must be a UUID") from None
         cwd_path = Path(cwd)
+        if not isinstance(readonly, bool):
+            raise ValueError("readonly must be a boolean")
+        agent_cfg = self.config.get(agent)
+        scope = self._mxc_root if agent_cfg.protocol == "codex" else None
+        if scope is not None and not readonly:
+            scope.verify(cwd_path)
+            scope.check_launcher(agent_cfg, self.config.env)
         server = self.config.server
         resolved_cwd, managed = resolve_dispatch_workspace(cwd_path, server.managed_work_root)
-        agent_cfg = self.config.get(agent)
         if server.enabled_agents and agent not in self._active_agents():
             enabled = ", ".join(sorted(self._active_agents())) or "(none)"
             raise KeyError(f"agent {agent!r} is disabled by server.enabled_agents; enabled: {enabled}")
         if agent_cfg.protocol == "agy" and (issue := agy_shell_config_issue(agent_cfg)):
             raise AgyShellConfigError(issue)
-        if not isinstance(readonly, bool):
-            raise ValueError("readonly must be a boolean")
         if readonly and agent_cfg.protocol != "codex":
             raise ValueError("readonly requires the codex protocol")
         if metadata is not None and not isinstance(metadata, dict):
@@ -1421,6 +1447,10 @@ class Registry:
                     raise KeyError(f"unknown session {session_id}")
                 if session.agent != agent:
                     raise ValueError(f"session {session_id} belongs to agent {session.agent}, not {agent}")
+                if scope is not None and self._mxc_writes.get(session_id) != (not readonly):
+                    raise ValueError("MXC requires a fresh session or the same mode in this process")
+                if scope is not None and not readonly and not session.native_session_id:
+                    raise ValueError("MXC follow-up requires an established thread")
                 if session.agy_cleanup_id:
                     raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
                 bound_cwd = Path(session.cwd)
@@ -1457,6 +1487,8 @@ class Registry:
             guarded = await self._admit_agy_turn(admissions, agent_cfg, session)
             if session_id is None:
                 self.sessions[session.session_id] = session
+                if scope is not None:
+                    self._mxc_writes[session.session_id] = not readonly
             if model:
                 session.model = model
             if effort:
@@ -1556,6 +1588,13 @@ class Registry:
         watch = None
         before: dict[str, tuple[int, int]] | None = None
         try:
+            if self._mxc_root is not None and agent_cfg.protocol == "codex":
+                if self._mxc_writes.get(session.session_id) != (not task.readonly):
+                    raise ValueError("MXC turn lost its session binding")
+                if not task.readonly:
+                    if not isinstance(adapter, CodexAdapter) or not adapter.bound_to_mxc(self._mxc_root):
+                        raise ValueError("MXC requires the controlled Codex adapter")
+                    self._mxc_root.verify(Path(task.cwd))
             if not session.agy_project_id:
                 adapter.prepare_turn(session)
             mark_worker_activity(session.session_id, self.home)
@@ -2212,6 +2251,7 @@ class Registry:
 
                 for session_id in drop_sessions:
                     session = self.sessions.pop(session_id)
+                    self._mxc_writes.pop(session_id, None)
                     forget_session(session_id, self.home)
                     self._cancel_idle(session_id)
                     log.info(
@@ -2947,6 +2987,7 @@ class Registry:
 
     async def _close_session(self, session: Session) -> dict:
         session_id = session.session_id
+        self._mxc_writes.pop(session_id, None)
         adapter = self._adapters.pop(session_id, None)
         if adapter is not None:
             await adapter.shutdown(session)

@@ -21,7 +21,9 @@ def test_bundled_agents_toml_matches_root_template():
     assert "instructions" in bundled
 
 
-def test_wheel_ships_coordinator_defaults(tmp_path: Path):
+@pytest.fixture(scope="module")
+def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmp_path = tmp_path_factory.mktemp("wheel")
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is required to build the wheel")
@@ -35,7 +37,11 @@ def test_wheel_ships_coordinator_defaults(tmp_path: Path):
     assert completed.returncode == 0, completed.stderr
     wheels = sorted(tmp_path.glob("agent_bridge-*.whl"))
     assert wheels
-    with zipfile.ZipFile(wheels[-1]) as archive:
+    return wheels[-1]
+
+
+def test_wheel_ships_coordinator_defaults(built_wheel: Path):
+    with zipfile.ZipFile(built_wheel) as archive:
         names = [name for name in archive.namelist() if name.endswith("agent_bridge/agents.toml")]
         assert names == ["agent_bridge/agents.toml"]
         text = archive.read(names[0]).decode("utf-8")
@@ -54,21 +60,8 @@ def test_wheel_ships_coordinator_defaults(tmp_path: Path):
     assert "instructions" in text
 
 
-def test_wheel_ships_dashboard_assets_and_opencodex_license(tmp_path: Path):
-    uv = shutil.which("uv")
-    if uv is None:
-        pytest.skip("uv is required to build the wheel")
-    completed = subprocess.run(
-        [uv, "build", "--wheel", "--out-dir", str(tmp_path)],
-        cwd=str(ROOT),
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, completed.stderr
-    wheels = sorted(tmp_path.glob("agent_bridge-*.whl"))
-    assert wheels
-    with zipfile.ZipFile(wheels[-1]) as archive:
+def test_wheel_ships_dashboard_assets_and_opencodex_license(built_wheel: Path):
+    with zipfile.ZipFile(built_wheel) as archive:
         names = set(archive.namelist())
         assert "agent_bridge/dashboard_assets/index.html" in names
         assert "agent_bridge/dashboard_assets/app.css" in names

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -227,7 +228,9 @@ def yolo_requested(session_meta: Mapping[str, Any] | None) -> bool:
     return value is True or value == "true" or value == 1
 
 
-def gateway_overrides(path: Path | None = None, env: Mapping[str, str] | None = None) -> list[str]:
+def gateway_overrides(
+    path: Path | None = None, env: Mapping[str, str] | None = None, *, loopback_only: bool = False
+) -> list[str]:
     """Copy only the three supported, non-authentication TOML values."""
     path = path or default_codex_home(env) / "opencodex.config.toml"
     if not path.is_absolute():
@@ -253,6 +256,7 @@ def gateway_overrides(path: Path | None = None, env: Mapping[str, str] | None = 
                     and url.hostname
                     and url.username is None
                     and not (url.query or url.fragment)
+                    and (not loopback_only or ipaddress.ip_address(url.hostname).is_loopback)
                 )
             except ValueError:
                 valid = False
@@ -263,6 +267,8 @@ def gateway_overrides(path: Path | None = None, env: Mapping[str, str] | None = 
         if key == "service_tier" and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value):
             raise ValueError("invalid gateway service tier")
         result.append(f"{key}={json.dumps(value, ensure_ascii=False)}")
+    if loopback_only and "openai_base_url" not in source:
+        raise ValueError("MXC requires an explicit loopback gateway")
     return result
 
 
