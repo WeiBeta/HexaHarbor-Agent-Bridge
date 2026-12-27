@@ -110,6 +110,21 @@ class MxcWriteRoot:
         gateway_overrides(gateway, loopback_only=True)
         self._launcher = tuple(files)
 
+    def release_empty_temp(self, path: Path, original: os.stat_result) -> None:
+        # Never sweep the workspace. Inspect at most one entry; rmdir
+        # independently refuses any content, including a concurrent write.
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            self.verify(self.root)
+            if (
+                path.parent == self.root
+                and path.name.startswith(".bridge-tmp-")
+                and os.path.samestat(original, _direct_directory(path))
+            ):
+                with os.scandir(path) as contents:
+                    if next(contents, None) is not None:
+                        return
+                path.rmdir()
+
 
 def _controlled_command(agent: AgentConfig) -> list[str]:
     # The trusted host supplies one verified executable. Do not resolve
@@ -229,38 +244,48 @@ class CodexAdapter(Adapter):
         yolo = yolo_requested(self.agent.session_meta)
         state = CodexTurnState()
         state.thread_id = session.native_session_id
-        if scope is not None:
-            scope.verify(Path(task.cwd))
-            temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=scope.root)
-            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
-        env = self._enforce_spawn_env(env)
-        if scope is not None and (
-            not parent_context_is_worker(env)
-            or Path(env.get("CODEX_HOME", "")) != scope.codex_home
-            or any(env.get(key) != temp for key in ("TMP", "TEMP", "TMPDIR"))
-        ):
-            raise ValueError("MXC requires worker context, dedicated Codex Home and ticket temporary directory")
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        append_event(
-            session.session_id,
-            "prompt_sent",
-            {"text": task.message, "cmd": cmd[:8]},
-            self.home,
-        )
+        leaf: tuple[Path, os.stat_result] | None = None
         if scope is not None:
             scope.verify(Path(task.cwd))
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=task.cwd or session.cwd,
-            limit=STDIO_LIMIT,
-            **kwargs,
-        )
+            temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=scope.root)
+            leaf = Path(temp), _direct_directory(Path(temp))
+            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
+        spawning = False
+        try:
+            env = self._enforce_spawn_env(env)
+            if scope is not None and (
+                not parent_context_is_worker(env)
+                or Path(env.get("CODEX_HOME", "")) != scope.codex_home
+                or any(env.get(key) != temp for key in ("TMP", "TEMP", "TMPDIR"))
+            ):
+                raise ValueError("MXC requires worker context, dedicated Codex Home and ticket temporary directory")
+            append_event(
+                session.session_id,
+                "prompt_sent",
+                {"text": task.message, "cmd": cmd[:8]},
+                self.home,
+            )
+            if scope is not None:
+                scope.verify(Path(task.cwd))
+            spawning = True
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=task.cwd or session.cwd,
+                limit=STDIO_LIMIT,
+                **kwargs,
+            )
+        except Exception as exc:
+            # A cancelled or indeterminate launch can still have a live child.
+            if scope is not None and leaf is not None and (not spawning or isinstance(exc, (OSError, ValueError))):
+                scope.release_empty_temp(*leaf)
+            raise
         self._procs[session.session_id] = proc
         if self._mxc_write:
             task.requested_permission_mode = "workspace_write_mxc"
@@ -432,6 +457,8 @@ class CodexAdapter(Adapter):
             await reap_subprocess(proc)
             raise
         finally:
+            if scope is not None and leaf is not None and type(getattr(proc, "returncode", None)) is int:
+                scope.release_empty_temp(*leaf)
             if not stderr_task.done():
                 stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

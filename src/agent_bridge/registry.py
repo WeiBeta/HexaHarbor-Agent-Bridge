@@ -1447,6 +1447,13 @@ class Registry:
                     raise KeyError(f"unknown session {session_id}")
                 if session.agent != agent:
                     raise ValueError(f"session {session_id} belongs to agent {session.agent}, not {agent}")
+                # Past spawn evidence can veto an ordinary resume, but it
+                # never grants authority to a new launcher.
+                if scope is None and any(
+                    turn.session_id == session_id and turn.requested_permission_mode == "workspace_write_mxc"
+                    for turn in self.tasks.values()
+                ):
+                    raise ValueError("MXC session cannot resume in ordinary mode; start a fresh session")
                 if scope is not None and self._mxc_writes.get(session_id) != (not readonly):
                     raise ValueError("MXC requires a fresh session or the same mode in this process")
                 if scope is not None and not readonly and not session.native_session_id:

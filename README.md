@@ -84,8 +84,10 @@ numeric loopback `openai_base_url`. Keep the executable and settings outside
 the workspace. Omit launcher fallbacks, extra arguments, environment overrides
 and yolo. The flag applies to Codex writes only, with an existing local drive
 path and no junctions. Each write requests MXC at that exact directory, with
-per-turn temporary storage inside it. Use a fresh session on restart or mode
-change. Read-only turns keep their read-only sandbox. The receipt records the
+per-turn temporary storage inside it. Bridge removes only its own empty leaf
+on launch refusal or confirmed exit. Files and uncertain directories stay in
+the workspace. Use a fresh session on restart or mode change. Read-only turns
+keep their read-only sandbox. The receipt records the
 requested launch mode separately from any independently observed permissions.
 
 **Codex failure receipts.** On abnormal turns, `get_result` keeps the original

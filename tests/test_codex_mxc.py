@@ -214,6 +214,19 @@ def mxc_host(tmp_path, bridge_home, monkeypatch):
     return root, bridge_home, codex_home
 
 
+def _offline_completion(thread, returncode=0):
+    stream = asyncio.StreamReader()
+    stream.feed_data(
+        (
+            f'{{"type":"thread.started","thread_id":"{thread}"}}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+            '{"type":"turn.completed"}\n'
+        ).encode()
+    )
+    stream.feed_eof()
+    return SimpleNamespace(pid=0, stdin=None, stdout=stream, stderr=None, returncode=returncode, wait=AsyncMock())
+
+
 def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
     root, home, codex_home = mxc_host
     calls = []
@@ -221,16 +234,7 @@ def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
 
     async def spawn(*args, **kwargs):
         calls.append((args, kwargs))
-        stream = asyncio.StreamReader()
-        stream.feed_data(
-            (
-                f'{{"type":"thread.started","thread_id":"{thread}"}}\n'
-                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
-                '{"type":"turn.completed"}\n'
-            ).encode()
-        )
-        stream.feed_eof()
-        return SimpleNamespace(pid=0, stdin=None, stdout=stream, stderr=None, returncode=0, wait=AsyncMock())
+        return _offline_completion(thread)
 
     async def serve():
         async with server.lifespan(server.mcp) as registry:
@@ -264,6 +268,7 @@ def test_stdio_mxc_exact_opt_in_and_resume(mxc_host, monkeypatch):
                 assert Path(env["AGENT_BRIDGE_HOME"]) == home / "nested"
                 assert env["TEMP"] == env["TMP"] == env["TMPDIR"]
                 assert Path(env["TEMP"]).parent == root
+                assert not Path(env["TEMP"]).exists()
             assert calls[0][1]["env"]["TMP"] != calls[1][1]["env"]["TMP"]
             with pytest.raises(ValueError, match="MXC"):
                 await registry.dispatch_task("codex", "wrong mode", str(root), session_id, readonly=True)
@@ -324,10 +329,11 @@ async def test_mxc_spawn_rejection_is_not_permission_evidence(mxc_host, monkeypa
         monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
         sent = await reg.dispatch_task("codex", "no worker", str(root), user_requested=True)
         result = await reg.wait_task(sent["task_id"], 10)
-        assert result["status"] == "failed"
+        assert result["status"] == "failed" and result["error"] == "synthetic spawn rejection"
         assert spawn.await_count == 1 and "workspace-write" in spawn.await_args.args
         item = reg.tasks[sent["task_id"]]
         assert item.requested_permission_mode is item.observed_permission_mode is None
+        assert not list(root.glob(".bridge-tmp-*"))
         with pytest.raises(ValueError, match="established"):
             await reg.dispatch_task("codex", "follow", str(root), sent["session_id"])
         assert spawn.await_count == 1
@@ -479,5 +485,137 @@ async def test_private_worker_paths_respect_final_environment_deny(mxc_host, mon
         assert entry["status"] == "failed" and "MXC" in entry["error"]
         assert entry["requested_permission_mode"] is entry["observed_permission_mode"] is None
         spawn.assert_not_awaited()
+        assert not list(root.glob(".bridge-tmp-*"))
     finally:
         await reg.stop()
+
+
+async def test_mxc_history_only_vetoes_cross_mode_resume(mxc_host, monkeypatch):
+    root, home, _ = mxc_host
+    thread = "12345678-9abc-7def-8123-010000000000"
+    handled = []
+
+    async def spawn(*args, **kwargs):
+        handled.append(args)
+        return _offline_completion(thread)
+
+    monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+    request = dict(
+        agent="codex",
+        message="fixed request",
+        cwd=str(root),
+        user_requested=True,
+        request_id="30345678-9abc-7def-8123-010000000000",
+    )
+    scoped = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await scoped.start()
+    try:
+        start = await scoped.dispatch_task("codex", "seed", str(root), user_requested=True)
+        assert (await scoped.wait_task(start["task_id"], 10))["status"] == "completed"
+        request["session_id"] = start["session_id"]
+        first = await scoped.dispatch_task(**request)
+        assert (await scoped.wait_task(first["task_id"], 10))["status"] == "completed"
+        assert "workspace-write" in handled[0] and handled[1][-3:] == ("resume", thread, "-")
+    finally:
+        await scoped.stop()
+
+    async with server.lifespan(server.mcp) as ordinary:
+        sid = first["session_id"]
+        assert ordinary.sessions[sid].native_session_id == thread
+        assert (await ordinary.get_result(first["task_id"]))["requested_permission_mode"] == "workspace_write_mxc"
+        resumed = await ordinary.dispatch_task(**request)
+        assert resumed["reused"] and resumed["task_id"] == first["task_id"]
+        for readonly in (True, False):
+            with pytest.raises(ValueError, match="MXC"):
+                await ordinary.dispatch_task("codex", "do not resume", str(root), sid, readonly=readonly)
+        assert len(handled) == 2
+        assert (await ordinary.ack_task(first["task_id"], end_session=True))["session_ended"]
+        clean = await ordinary.dispatch_ticket(
+            "codex",
+            "new ordinary",
+            str(root),
+            metadata={"requested_permission_mode": "workspace_write_mxc"},
+            user_requested=True,
+        )
+        assert clean["status"] == "completed" and "--approve-for-me" in handled[-1]
+
+    async with server.lifespan(server.mcp) as again:
+        with pytest.raises(ValueError, match="MXC"):
+            await again.dispatch_task("codex", "cannot reopen", str(root), sid)
+        prior = await again.dispatch_ticket(
+            "codex", "ordinary follow-up", str(root), session_id=clean["session_id"], user_requested=True
+        )
+        assert prior["status"] == "completed" and "--approve-for-me" in handled[-1]
+        assert len(handled) == 4
+    controlled = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await controlled.start()
+    try:
+        with pytest.raises(ValueError, match="MXC"):
+            await controlled.dispatch_task("codex", "old ordinary", str(root), clean["session_id"])
+        assert len(handled) == 4
+    finally:
+        await controlled.stop()
+
+
+@pytest.mark.parametrize(
+    "case", ["empty", "nonempty", "replaced", "still-live", "reparse", "cleanup-refused", "indeterminate-spawn"]
+)
+async def test_mxc_releases_only_owned_empty_temp_after_confirmed_exit(mxc_host, monkeypatch, case):
+    root, home, _ = mxc_host
+    host = Registry.create(home, mxc_root=MxcWriteRoot(root))
+    await host.start()
+    try:
+        marker = root / ".bridge-tmp-unrelated"
+        marker.mkdir()
+        leaf = None
+
+        async def spawn(*args, **kwargs):
+            nonlocal leaf
+            leaf = Path(kwargs["env"]["TEMP"])
+            assert leaf.is_dir() and not list(leaf.iterdir())
+            if case == "indeterminate-spawn":
+                raise RuntimeError("indeterminate spawn")
+            if case == "nonempty":
+                (leaf / "deliverable.txt").write_text("real change", encoding="utf8")
+            if case == "replaced":
+                leaf.rename(root / "moved")
+                leaf.mkdir()
+            if case == "reparse":
+                original = Path.lstat
+
+                def changed(path):
+                    info = original(path)
+                    if path == leaf:
+                        return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400)
+                    return info
+
+                monkeypatch.setattr(Path, "lstat", changed)
+            if case == "cleanup-refused":
+                rmdir = Path.rmdir
+
+                def refused(path):
+                    if path == leaf:
+                        raise PermissionError("synthetic cleanup failure")
+                    rmdir(path)
+
+                monkeypatch.setattr(Path, "rmdir", refused)
+            return _offline_completion("12345678-9abc-7def-8123-010000000000", None if case == "still-live" else 0)
+
+        monkeypatch.setattr(adapter.asyncio, "create_subprocess_exec", spawn)
+        sent = await host.dispatch_task("codex", "temp lifecycle", str(root), user_requested=True)
+        result = await host.wait_task(sent["task_id"], 10)
+        if case == "still-live":
+            assert result["status"] == "failed" and result["stop_reason"] == "needs_verification"
+        elif case == "indeterminate-spawn":
+            assert result["status"] == "failed" and result["error"] == "indeterminate spawn"
+        else:
+            assert result["status"] == "completed", result["error"]
+        assert marker.is_dir() and leaf is not None and leaf.is_dir() is (case != "empty")
+        if case == "nonempty":
+            artifact = leaf / "deliverable.txt"
+            assert artifact.read_text(encoding="utf8") == "real change"
+            assert artifact.relative_to(root).as_posix() in result["files_changed"]
+        if case == "replaced":
+            assert (root / "moved").is_dir()
+    finally:
+        await host.stop()
