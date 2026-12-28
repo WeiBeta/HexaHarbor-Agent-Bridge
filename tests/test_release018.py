@@ -360,6 +360,73 @@ def test_tool_guard_normal_progress(adapter):
             )
 
 
+def _codex_exec(guard, index, **fields):
+    item = {"type": "tool_call", "name": "exec", "id": f"exec_{index}", **fields}
+    guard.codex({"type": "item.completed", "item": item})
+
+
+def test_codex_opaque_exec_keeps_progress_without_a_signature():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    progress = []
+    task._progress = lambda: progress.append((task.last_tool, task.last_active_step))
+    guard.codex({"type": "item.started", "item": {"type": "tool_call", "name": "exec", "id": "exec_0"}})
+    for i in range(12):
+        _codex_exec(guard, i)
+    _codex_exec(guard, 11, error=True)
+    assert progress == [("exec", "tool 1 started"), *(("exec", f"tool {i + 1}") for i in range(12))]
+    assert not guard.calls and guard.failures == 0
+
+    for i in range(12):
+        guard.codex({"type": "item.completed", "item": {"type": "command_execution", "command": f"demo {i}"}})
+        before = list(guard.calls)
+        _codex_exec(guard, i + 12)
+        assert list(guard.calls) == before
+    assert len(guard.calls) == 12 and guard.count == 36
+    assert progress[-1] == ("exec", "tool 36") and len(progress) == 37
+
+
+def test_codex_opaque_exec_does_not_mask_identical_commands():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    command = {"type": "item.completed", "item": {"type": "command_execution", "command": "sensitive fixture"}}
+    for i in range(12):
+        _codex_exec(guard, i)
+        assert len(guard.calls) == i
+        if i == 11:
+            with pytest.raises(ToolLoopAborted, match="12 identical tool calls"):
+                guard.codex(command)
+        else:
+            guard.codex(command)
+    assert guard.count == 24 and len(guard.calls) == 12
+    assert task.last_active_step == "tool 24" and "sensitive fixture" not in str(task.warnings)
+
+
+def test_codex_opaque_exec_still_aborts_on_eighth_consecutive_error():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(7):
+        _codex_exec(guard, i, status="failed")
+    _codex_exec(guard, 7)
+    assert guard.failures == 0
+    for i in range(8, 15):
+        _codex_exec(guard, i, error="sensitive fixture")
+    with pytest.raises(ToolLoopAborted, match="8 consecutive tool errors"):
+        _codex_exec(guard, 15, error="sensitive fixture")
+    assert guard.failures == 8 and guard.count == 16 and not guard.calls
+    assert task.warnings == [f"step {n} exec: failed" for n in (14, 15, 16)]
+
+
+def test_codex_exec_with_explicit_empty_arguments_still_counts():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(11):
+        _codex_exec(guard, i, arguments={})
+    with pytest.raises(ToolLoopAborted, match="12 identical tool calls"):
+        _codex_exec(guard, 11, arguments={})
+    assert guard.count == len(guard.calls) == 12
+
+
 def test_logger_uses_process_id(tmp_path):
     from agent_bridge.paths import log_path
 

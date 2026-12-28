@@ -11,6 +11,7 @@ from typing import Any
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import TERMINAL_STATUSES, Task
 
+_OPAQUE_CODEX_CALL = object()
 _CODEX_TOOL_TYPES = {
     "command_execution",
     "mcp_tool_call",
@@ -42,6 +43,16 @@ def _safe_tool_name(name: str) -> str:
     if re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", name) and redact_diagnostic(name) == name:
         return name
     return "tool"
+
+
+def _call_digest(server: str | None, name: str, args: Any) -> bytes:
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = args.strip()
+    signature = json.dumps([server, name, args], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(signature.encode()).digest()
 
 
 class ToolLoopAborted(Exception):
@@ -96,6 +107,7 @@ class ToolWatch:
     def __init__(self, task: Task) -> None:
         self.task = task
         self.calls: deque[tuple[bytes, str]] = deque(maxlen=12)
+        self._recent_failures: deque[str] = deque(maxlen=3)
         self.failures = 0
         self.count = 0
         self.seen: set[str] = set()
@@ -135,13 +147,7 @@ class ToolWatch:
             if call_id in self.seen:
                 return
             self.seen.add(call_id)
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                args = args.strip()
-        signature = json.dumps([server, name, args], sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-        digest = hashlib.sha256(signature.encode()).digest()
+        digest = None if args is _OPAQUE_CODEX_CALL else _call_digest(server, name, args)
         self.count += 1
         self.failures = self.failures + 1 if failed else 0
         self.task.last_tool = _safe_tool_name(name)
@@ -149,11 +155,15 @@ class ToolWatch:
         if self.task._progress is not None:
             self.task._progress()
         summary = f"step {self.count} {self.task.last_tool}: {'failed' if failed else 'completed'}"
-        self.calls.append((digest, summary))
-        cause = ""
+        if digest is not None:
+            self.calls.append((digest, summary))
+        if failed:
+            self._recent_failures.append(summary)
         if self.failures >= 8:
-            cause = "8 consecutive tool errors"
-        elif len(self.calls) == 12:
+            self.task.warnings.extend(self._recent_failures)
+            raise ToolLoopAborted("8 consecutive tool errors")
+        cause = ""
+        if digest is not None and len(self.calls) == 12:
             keys = [key for key, _ in self.calls]
             if len(set(keys)) == 1:
                 cause = "12 identical tool calls"
@@ -175,7 +185,9 @@ class ToolWatch:
         if obj["type"] == "item.started":
             self.started(str(item.get("tool") or item.get("name") or kind))
             return
-        args = next((item[k] for k in ("arguments", "input", "command", "changes", "query") if k in item), None)
+        # An opaque outer frame proves activity but says nothing about repeated inputs.
+        missing = _OPAQUE_CODEX_CALL if kind == "tool_call" else None
+        args = next((item[k] for k in ("arguments", "input", "command", "changes", "query") if k in item), missing)
         result = item.get("result")
         failed = bool(
             item.get("error")
