@@ -55,6 +55,41 @@ def _call_digest(server: str | None, name: str, args: Any) -> bytes:
     return hashlib.sha256(signature.encode()).digest()
 
 
+def _patch_evidence(change: dict[str, Any]) -> dict[str, str]:
+    keys = ("content", "diff", "patch", "sha256", "hash", "content_hash", "patch_hash", "diff_hash", "digest")
+    return {key: change[key] for key in keys if isinstance(change.get(key), str) and change[key]}
+
+
+def _codex_arguments(kind: str, item: dict[str, Any]) -> Any:
+    # An explicit {} is a real input. Missing inputs cannot establish a repeat.
+    for key in ("arguments", "input", "command"):
+        if item.get(key) is not None:
+            return item[key]
+
+    if kind == "file_change" or "changes" in item:
+        # Exec normally emits only path/kind. Without a whole-patch identity,
+        # every target needs evidence: a partially projected batch can also repeat.
+        patch = _patch_evidence(item)
+        changes = item.get("changes", [item])
+        if not isinstance(changes, list) or not changes:
+            return _OPAQUE_CODEX_CALL
+        inputs = []
+        for change in changes:
+            if not isinstance(change, dict):
+                return _OPAQUE_CODEX_CALL
+            evidence = _patch_evidence(change)
+            if not (patch or evidence):
+                return _OPAQUE_CODEX_CALL
+            inputs.append((change.get("path"), change.get("kind"), evidence))
+        return patch, inputs
+
+    if kind == "collab_tool_call" and item.get("prompt"):
+        return item["prompt"]
+    if item.get("query"):
+        return item["query"]
+    return _OPAQUE_CODEX_CALL
+
+
 class ToolLoopAborted(Exception):
     """Only ordinal numbers and stable loop labels cross this boundary."""
 
@@ -185,9 +220,7 @@ class ToolWatch:
         if obj["type"] == "item.started":
             self.started(str(item.get("tool") or item.get("name") or kind))
             return
-        # An opaque outer frame proves activity but says nothing about repeated inputs.
-        missing = _OPAQUE_CODEX_CALL if kind == "tool_call" else None
-        args = next((item[k] for k in ("arguments", "input", "command", "changes", "query") if k in item), missing)
+        args = _codex_arguments(kind, item)
         result = item.get("result")
         failed = bool(
             item.get("error")

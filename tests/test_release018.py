@@ -427,6 +427,102 @@ def test_codex_exec_with_explicit_empty_arguments_still_counts():
     assert guard.count == len(guard.calls) == 12
 
 
+def _codex_file(guard, index, *, failed=False, **fields):
+    change = {"path": "sensitive.py", "kind": "update", **fields}
+    item = {"type": "file_change", "id": str(index), "status": "failed" if failed else "completed", "changes": [change]}
+    guard.codex({"type": "item.completed", "item": item})
+
+
+def test_codex_projected_file_changes_keep_progress_and_preserve_loop_history():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    progress = []
+    task._progress = lambda: progress.append((task.last_tool, task.last_active_step))
+    for i in range(15):
+        _codex_file(guard, i)
+    _codex_file(guard, 14, failed=True)
+    assert progress == [("file_change", f"tool {n}") for n in range(1, 16)]
+    assert guard.count == 15 and not guard.calls and not guard.failures and not task.warnings
+
+    for i in range(11):
+        _codex_file(guard, 15 + i, diff="sensitive fixture")
+        _codex_file(guard, 26 + i)
+        assert len(guard.calls) == i + 1
+    with pytest.raises(ToolLoopAborted, match="12 identical tool calls"):
+        _codex_file(guard, 37, diff="sensitive fixture")
+    assert "sensitive" not in str(task.warnings)
+
+
+def test_codex_projected_file_changes_still_abort_on_eighth_consecutive_error():
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(7):
+        _codex_file(guard, i, failed=True)
+    _codex_file(guard, 7)
+    assert guard.failures == 0
+    for i in range(8, 15):
+        _codex_file(guard, i, failed=True)
+    with pytest.raises(ToolLoopAborted, match="8 consecutive tool errors"):
+        _codex_file(guard, 15, failed=True)
+    assert guard.count == 16 and guard.failures == 8 and not guard.calls
+    assert task.warnings == [f"step {n} file_change: failed" for n in (14, 15, 16)]
+
+
+@pytest.mark.parametrize("field", ["content", "diff", "sha256"])
+def test_codex_distinct_file_inputs_and_alternating_loop(field):
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(15):
+        _codex_file(guard, i, **{field: str(i)})
+    assert len({key for key, _ in guard.calls}) == 12
+    for i in range(11):
+        _codex_file(guard, i + 15, **{field: f"private-{i % 2}"}, timestamp=i)
+    with pytest.raises(ToolLoopAborted, match="6 alternating tool pairs"):
+        _codex_file(guard, 26, **{field: "private-1"}, timestamp=11)
+    assert "private" not in str(task.warnings)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "file_change", "changes": []},
+        {"type": "file_change", "changes": [{"path": "x", "kind": "update", "diff": "", "output": "ok"}]},
+        {"type": "file_change", "changes": [{"path": "x", "content": "one"}, {"path": "y", "kind": "add"}]},
+        {"type": "command_execution", "aggregated_output": "ok"},
+        {"type": "mcp_tool_call", "server": "demo", "tool": "fixture", "result": {}},
+        {"type": "dynamic_tool_call", "tool": "fixture", "output": "ok"},
+        {"type": "web_search", "query": "", "action": {"type": "other"}, "results": ["fixture"]},
+        {"type": "collab_tool_call", "tool": "wait", "prompt": None, "agents_states": {}},
+    ],
+)
+def test_codex_metadata_only_events_are_opaque(item):
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(12):
+        guard.codex({"type": "item.completed", "item": {"id": str(i), **item}})
+    assert guard.count == 12 and not guard.calls
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "file_change", "changes": [{"path": "x", "kind": "add"}], "arguments": {}},
+        {"type": "file_change", "changes": [{"path": "x", "kind": "update"}], "patch": "fixture"},
+        {"type": "file_change", "changes": [{"path": "x", "digest": "fixture"}, {"path": "y", "diff": "fixture"}]},
+        {"type": "dynamic_tool_call", "input": {}},
+        {"type": "web_search", "query": "fixture"},
+        {"type": "collab_tool_call", "tool": "send_input", "prompt": "fixture"},
+    ],
+)
+def test_codex_projected_inputs_still_detect_repeats(item):
+    task = Task(task_id="task_t", session_id="sess_s", agent="codex", message="hi", cwd=".")
+    guard = ToolWatch(task)
+    for i in range(11):
+        guard.codex({"type": "item.completed", "item": {"id": str(i), **item}})
+    with pytest.raises(ToolLoopAborted, match="12 identical tool calls"):
+        guard.codex({"type": "item.completed", "item": {"id": "11", **item}})
+
+
 def test_logger_uses_process_id(tmp_path):
     from agent_bridge.paths import log_path
 
