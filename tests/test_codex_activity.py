@@ -83,6 +83,36 @@ def test_late_creation_duplicate_and_replacement(tmp_path):
     assert not sample.grew() and sample.stopped
 
 
+def test_recheck_unique_path_only_on_growth_and_latch_ambiguity(tmp_path, monkeypatch):
+    path = rollout(tmp_path)
+    growth = RolloutGrowth(tmp_path, THREAD)
+    locate = growth._locate
+    calls = []
+
+    def discover():
+        calls.append(1)
+        return locate()
+
+    monkeypatch.setattr(growth, "_locate", discover)
+    assert not growth.grew()
+    for _ in range(4):
+        path.touch()
+        assert not growth.grew()
+    assert len(calls) == 1
+    with path.open("ab") as stream:
+        stream.write(b"+")
+    assert growth.grew() and len(calls) == 2
+    other = path.with_name(path.name.replace("01-02-03", "02-03-04"))
+    other.write_bytes(b"second")
+    with path.open("ab") as stream:
+        stream.write(b"ambiguous")
+    assert not growth.grew() and growth.stopped and len(calls) == 3
+    other.unlink()
+    with path.open("ab") as stream:
+        stream.write(b"still ambiguous")
+    assert not growth.grew() and len(calls) == 3
+
+
 def test_no_hard_links_or_links(tmp_path):
     path = rollout(tmp_path)
     outside = tmp_path / "unrelated"
@@ -273,14 +303,44 @@ def completed_command(**changes):
     return {"type": "item.completed", "item": row}
 
 
+def deliver(streams, frames, stderr, *, order="early"):
+    """Control which pipe record is observed first, independent of task scheduling."""
+
+    def send_frames():
+        feed(streams.stdout, *frames)
+        streams.stdout.feed_eof()
+
+    def send_stderr():
+        streams.stderr.feed_data(stderr.encode("utf8"))
+        streams.stderr.feed_eof()
+
+    def after_read(read, send, *, eof=True):
+        async def observe(*args):
+            data = await read(*args)
+            if eof == (not data):
+                send()
+            return data
+
+        return observe
+
+    if order == "late":
+        streams.stdout.readline = after_read(streams.stdout.readline, send_stderr)
+        send_frames()
+    elif order == "split":
+        # Observe the body, then turn.completed, and only then the unterminated record's EOF.
+        streams.stderr.read = after_read(streams.stderr.read, send_frames, eof=False)
+        streams.stdout.readline = after_read(streams.stdout.readline, streams.stderr.feed_eof)
+        streams.stderr.feed_data(stderr.encode("utf8"))
+    else:
+        streams.stderr.read = after_read(streams.stderr.read, send_frames)
+        send_stderr()
+
+
 async def settle(pipes, frames, *, mxc=True, stderr=SOCKET, code=0):
     adapter, session, task, streams = pipes
     adapter._mxc_write = mxc
     streams.returncode = code
-    feed(streams.stdout, *frames)
-    streams.stdout.feed_eof()
-    streams.stderr.feed_data(stderr.encode("utf8"))
-    streams.stderr.feed_eof()
+    deliver(streams, frames, stderr)
     return await adapter.run_turn(session, task)
 
 
@@ -393,19 +453,52 @@ async def test_clipping_never_creates_a_protocol_header(pipes):
     assert any("stderr" in warning for warning in result.warnings)
 
 
-async def test_noise_has_safe_receipt_and_result_projection(pipes, bridge_home, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "item,order,certified",
+    [
+        (None, "early", True),
+        (None, "late", False),
+        (None, "split", False),
+        (
+            {"type": "file_change", "status": "failed", "changes": [{"kind": "update", "path": "demo.txt"}]},
+            "early",
+            False,
+        ),
+        ({"type": "mcp_tool_call", "status": "failed", "error": {"message": "fixture failure"}}, "early", False),
+        ({"type": "collab_tool_call", "status": "failed", "agents_states": {}}, "early", False),
+        ({"type": "mcp_tool_call", "status": "completed", "error": {"message": "fault"}}, "early", False),
+        ({"type": "collab_tool_call", "status": "interrupted"}, "early", False),
+        (
+            {"type": "collab_tool_call", "status": "completed", "agents_states": {"child": {"status": "errored"}}},
+            "early",
+            False,
+        ),
+        ({"type": "tool_call", "tool": "synthetic", "status": "failed"}, "early", False),
+        ({"type": "file_change", "status": "completed", "changes": []}, "early", True),
+        ({"type": "mcp_tool_call", "status": "completed", "error": None, "result": {"content": []}}, "early", True),
+        ({"type": "collab_tool_call", "status": "completed", "agents_states": {}}, "early", True),
+    ],
+)
+async def test_noise_has_safe_receipt_and_result_projection(
+    pipes, bridge_home, tmp_path, monkeypatch, item, order, certified
+):
     from agent_bridge.paths import receipt_path
     from agent_bridge.registry import Registry
+    from agent_bridge.transcript import read_events
 
     adapter, _, _, streams = pipes
     adapter.home = bridge_home
     monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
     reg = Registry.create(bridge_home)
     reg.config.get("codex").codex_gateway_passthrough = False
-    feed(streams.stdout, *BEGIN, *DONE)
-    streams.stdout.feed_eof()
-    streams.stderr.feed_data((SOCKET + "\n").encode())
-    streams.stderr.feed_eof()
+    items = []
+    if item:
+        if item["type"] == "mcp_tool_call":
+            items.append(
+                {"type": "item.started", "item": {"id": "tool", "type": item["type"], "status": "in_progress"}}
+            )
+        items.append({"type": "item.completed", "item": {"id": "tool", **item}})
+    deliver(streams, [*BEGIN, *items, *DONE], SOCKET if order == "split" else SOCKET + "\n", order=order)
     await reg.start()
     try:
         ticket = await reg.dispatch_task("codex", "fake", str(tmp_path), readonly=True, user_requested=True)
@@ -413,14 +506,44 @@ async def test_noise_has_safe_receipt_and_result_projection(pipes, bridge_home, 
         await reg.wait_task(task_id, 4)
         receipt = json.loads(receipt_path(task_id, bridge_home).read_text(encoding="utf-8"))
         result = await reg.get_result(task_id)
-        assert receipt["benign_platform_noise"] == result["benign_platform_noise"] == {"responses_websocket": 1}
+
+        expected = {"responses_websocket": 1} if certified else None
+        assert receipt.get("benign_platform_noise") == result.get("benign_platform_noise") == expected
+        payloads = [row["data"].get("payload") for row in read_events(ticket["session_id"], bridge_home)]
+        assert all(frame in payloads for frame in items)
         assert result["warnings"] == [] and result["error"] is None and result["status"] == "completed"
         assert result["result_text"] == "ok" and SOCKET not in json.dumps(receipt)
     finally:
         await reg.stop()
 
 
-@pytest.mark.parametrize("kind", ["silent", "retry", "rollout"])
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "file_change", "status": "failed"},
+        {"type": "mcp_tool_call", "status": "failed"},
+        {"type": "collab_tool_call", "status": "failed"},
+        {"type": "sub_agent_activity", "kind": "interrupted"},
+    ],
+)
+async def test_tool_failure_cannot_be_hidden_by_a_clean_drive_command(pipes, item):
+    failure = {"type": "item.completed", "item": {"id": "failed", **item}}
+    result = await settle(pipes, [*BEGIN, failure, completed_command(), *DONE], stderr="")
+    assert result.stop_reason == "end_turn" and result.error is None
+    assert not result.benign_platform_noise
+
+
+async def test_later_completion_cannot_erase_a_reported_failure(pipes):
+    item = {"type": "mcp_tool_call", "status": "in_progress", "id": "synthetic"}
+    start = {"type": "item.started", "item": item}
+    update = {"type": "item.updated", "item": {**item, "error": {"message": "failure"}}}
+    end = {"type": "item.completed", "item": {**item, "status": "completed", "error": None}}
+    result = await settle(pipes, [*BEGIN, start, update, end, *DONE])
+    assert not result.benign_platform_noise
+    assert result.stop_reason == "end_turn" and result.error is None
+
+
+@pytest.mark.parametrize("kind", ["silent", "retry", "rollout", "ambiguous", "ambiguous_resume"])
 async def test_registry_watchdog_distinguishes_stall_and_absolute_cap(pipes, bridge_home, tmp_path, monkeypatch, kind):
     from agent_bridge.registry import Registry
 
@@ -430,6 +553,27 @@ async def test_registry_watchdog_distinguishes_stall_and_absolute_cap(pipes, bri
     monkeypatch.setattr("agent_bridge.registry.STALL_POLL_SEC", 0.05)
     monkeypatch.setattr(codex_activity, "_POLL_SEC", 0.03)
     stopped = asyncio.Event()
+    ambiguous = kind in ("ambiguous", "ambiguous_resume")
+    bound = asyncio.Event()
+    if ambiguous:
+        original = RolloutGrowth.grew
+        loop = asyncio.get_running_loop()
+
+        def sample(growth):
+            observed = original(growth)
+            if growth.previous is not None:
+                loop.call_soon_threadsafe(bound.set)
+            return observed
+
+        monkeypatch.setattr(RolloutGrowth, "grew", sample)
+    if kind == "ambiguous_resume":
+        run = CodexAdapter.run_turn
+
+        async def resume(self, session, task):
+            session.native_session_id = THREAD
+            return await run(self, session, task)
+
+        monkeypatch.setattr(CodexAdapter, "run_turn", resume)
 
     async def stop(proc):
         assert proc is streams
@@ -438,10 +582,13 @@ async def test_registry_watchdog_distinguishes_stall_and_absolute_cap(pipes, bri
         stopped.set()
 
     async def produce():
+        if ambiguous:
+            await asyncio.wait_for(bound.wait(), 3)
+            path.with_name(f"{path.stem}_{uuid4()}.jsonl").write_bytes(b"distinct")
         while not stopped.is_set():
             if kind == "retry":
                 feed(streams.stdout, {"type": "error", "message": RETRY})
-            elif kind == "rollout":
+            elif kind == "rollout" or ambiguous:
                 with path.open("ab") as stream:
                     stream.write(b"+")
             await asyncio.sleep(0.12)
@@ -458,7 +605,7 @@ async def test_registry_watchdog_distinguishes_stall_and_absolute_cap(pipes, bri
     try:
         ticket = await reg.dispatch_task("codex", "quiet", str(tmp_path), readonly=True, user_requested=True)
         ended = await reg.wait_task(ticket["task_id"], 7)
-        assert ended["stop_reason"] == ("stalled" if kind == "silent" else "timed_out"), ended
+        assert ended["stop_reason"] == ("stalled" if kind == "silent" or ambiguous else "timed_out"), ended
         assert ended["status"] == "failed" and not ended.get("benign_platform_noise")
         assert stopped.is_set()
     finally:

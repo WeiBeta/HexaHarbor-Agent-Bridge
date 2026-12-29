@@ -118,7 +118,14 @@ class RolloutGrowth:
             if not os.path.samestat(previous, current) or current.st_size < previous.st_size:
                 self.stopped = True
                 return False
-            return current.st_size > previous.st_size
+            if current.st_size == previous.st_size:
+                return False
+            # A revert can create another rollout after our first sample.
+            # Pay for bounded rediscovery only when about to credit growth.
+            if self._locate() != self.path:
+                self.stopped = True
+                return False
+            return True
         except (OSError, ValueError, OverflowError):
             # Optional telemetry must never change the turn's outcome.
             self.stopped = True

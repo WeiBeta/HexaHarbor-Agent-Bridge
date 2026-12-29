@@ -217,7 +217,14 @@ class CodexAdapter(Adapter):
         pending = b""
         oversized = False
         try:
-            while block := await proc.stderr.read(64 * 1024):
+            while True:
+                block = await proc.stderr.read(64 * 1024)
+                # Independent pipes provide no worker-side ordering. A record
+                # must close (newline or EOF) before we see the terminal frame.
+                if (block or pending) and (state.turn_completed or state.turn_failed):
+                    state.noise_disqualified = True
+                if not block:
+                    break
                 # Only a complete, strictly framed retry from this exec's
                 # dedicated pipe. Never parse a clipped tail as a new line.
                 *lines, pending = (pending + block).split(b"\n")

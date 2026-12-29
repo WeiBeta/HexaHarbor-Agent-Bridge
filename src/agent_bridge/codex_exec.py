@@ -446,6 +446,29 @@ def _unfinished(frame: Mapping[str, Any]) -> bool:
     )
 
 
+def _clean_noise_item(event: str, frame: Mapping[str, Any], item: dict[str, Any]) -> bool:
+    """A successful turn can still contain failed tools. Inspect protocol evidence only."""
+    kind = item.get("type")
+    statuses = ("completed",) if event == "item.completed" else ("started", "in_progress")
+    if kind in ("file_change", "mcp_tool_call", "collab_tool_call") and item.get("status") not in statuses:
+        return False
+    if any(
+        layer.get("error") is not None
+        or layer.get("status") not in (None, *statuses)
+        or _clipped(layer)
+        or _unfinished(layer)
+        for layer in (frame, item)
+    ):
+        return False
+    if kind == "collab_tool_call":
+        agents = item.get("agents_states", {})
+        return isinstance(agents, dict) and all(
+            isinstance(agent, dict) and agent.get("status") in ("pending_init", "running", "completed", "shutdown")
+            for agent in agents.values()
+        )
+    return kind != "error" and not (kind == "sub_agent_activity" and item.get("kind") == "interrupted")
+
+
 def _matches_item(frame: Mapping[str, Any], item: dict[str, Any]) -> bool:
     return all(
         layer.get("item_id", item.get("id")) == item.get("id")
@@ -535,7 +558,7 @@ class CodexTurnState:
         # Only tracked, unresolved starts need an attribution flag.
         self.unbound_starts: set[str] = set()
         self.command_clipped = False
-        self.unconfirmed_terminal = False
+        self.noise_disqualified = False
         self.drive_noise_candidates = 0
         self.noise_launches: dict[str, bytes | None] = {}
         self.last_exit_id: str | None = None
@@ -546,7 +569,7 @@ class CodexTurnState:
         return bool(
             self.turn_completed
             and not self.turn_failed
-            and not self.unconfirmed_terminal
+            and not self.noise_disqualified
             and not self.thread_conflict
             and not self.issues
             and not self.errors
@@ -984,6 +1007,13 @@ def apply_codex_event(
         and item_data.get("type") == "agent_message"
     ):
         state.source_incomplete = True
+    # Never turn a telemetry veto into a warning or change the task outcome.
+    if (
+        event_type in {"item.started", "item.updated", "item.completed"}
+        and isinstance(item_data, dict)
+        and not _clean_noise_item(event_type, obj, item_data)
+    ):
+        state.noise_disqualified = True
     if event_type in {"item.started", "item.completed"}:
         item = obj.get("item")
         if not isinstance(item, dict):
@@ -1028,7 +1058,7 @@ def apply_codex_event(
         if _clipped(obj) or _unfinished(obj):
             state.source_incomplete = True
         if obj.get("error") or obj.get("status") not in (None, "completed"):
-            state.unconfirmed_terminal = True
+            state.noise_disqualified = True
         state.turn_completed = True
         usage = obj.get("usage")
         if isinstance(usage, dict):
