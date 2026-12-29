@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from agent_bridge.codex_store import StoreCodex
 from agent_bridge.diagnostics import mxc_drives_candidate, pwsh_launch, redact_diagnostic
 from agent_bridge.models import CodexCommandIssue, CodexCommandSummary, CodexFinalAnswer
 from agent_bridge.processes import resolve_command
@@ -167,6 +168,43 @@ def codex_command_problem(command: list[str]) -> str | None:
     if key:
         _capability_cache[key] = help_problem
     return help_problem
+
+
+def _store_probe(binding: StoreCodex, *args: str) -> str:
+    exe = binding.executable
+    with binding.guard(exe):
+        try:
+            child = subprocess.Popen(
+                [exe, *args],
+                executable=exe,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise FileNotFoundError(f"Codex Store capability probe failed: {exc}; reload Bridge") from exc
+    with child:
+        try:
+            out, err = child.communicate(timeout=_HELP_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            return ""
+        return (out or err).decode("utf-8", errors="replace").strip() if child.returncode == 0 else ""
+
+
+def store_command(binding: StoreCodex) -> list[str]:
+    """Resolve only the pinned image, never the ordinary path/mtime caches."""
+    if binding.flags is not None:
+        binding.verify()
+    else:
+        if not looks_like_codex_version(_store_probe(binding, "--version")):
+            raise FileNotFoundError("Codex Store CLI version unavailable")
+        help_text = _store_probe(binding, "exec", "--help")
+        if problem := exec_help_problem(help_text):
+            raise FileNotFoundError(f"Codex Store {problem}")
+        binding.flags = frozenset(re.findall(r"--[a-z][a-z-]+", help_text))
+    return [binding.executable]
 
 
 def discovered_codex_commands(env: Mapping[str, str] | None = None) -> list[list[str]]:

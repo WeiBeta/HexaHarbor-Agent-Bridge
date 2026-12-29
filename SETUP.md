@@ -690,6 +690,40 @@ Default approval is `--approve-for-me` (auto review + workspace-write). `--yolo`
 
 Config, login, or execpolicy failures that happen before JSONL starts return a bounded stderr tail in `get_result.error`. `get_transcript` keeps the upstream `turn.completed` payload as `raw` and records one normalized `turn_end` per completed turn.
 
+### Optional Windows Store binding for Codex
+
+Discovery above is the default. To track Microsoft Store updates at cold start,
+add the Boolean below to the existing Codex table in each opted-in Bridge
+home. Keep the gateway, proxy, gateway file, worker homes and launch roots
+as configured. Example for two separate `agents.toml` overlays:
+
+```toml
+# .agent-bridge-mxc-s4/agents.toml (controlled coordinator, four exact write roots)
+[agents.codex]
+codex_windows_store = true
+# Keep the dedicated absolute codex_gateway_path and codex_gateway_passthrough = true.
+```
+
+```toml
+# .agent-bridge-agy-client/agents.toml (ordinary dispatch and probes)
+[agents.codex]
+codex_windows_store = true
+```
+
+Use the bundled single command or an existing single executable without
+arguments. The enabled profile replaces that executable in memory and rejects
+fallback commands. Only the current user's one registered x64 main package
+`OpenAI.Codex_2p2nqsd0c76g0` and its fixed `app\resources\codex.exe` qualify.
+Bridge checks Store origin, direct local paths and the file's own trusted
+OpenAI signature offline. Invalid registration or missing cached trust
+material prevents startup for that profile.
+It rechecks registration, file identity, content and signature before spawning,
+including resume, version/help and quota. A Store update or failed verification
+blocks new launches. Let existing turns finish, then reload that instance.
+There is no PATH, Desktop cache or `CODEX_CLI_PATH` fallback.
+To return to normal discovery, remove the option and reload that instance;
+restore a valid absolute command first for a controlled MXC launcher.
+
 ## Worker: Claude Code
 
 Product `claude` has **no** ACP profile. Bridge drives the published adapter:

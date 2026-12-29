@@ -10,8 +10,9 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, StrictBool, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, StrictBool, model_validator
 
+from agent_bridge.codex_store import StoreCodex
 from agent_bridge.paths import bridge_home, bundled_agents_toml
 from agent_bridge.persist import atomic_write_text
 
@@ -267,6 +268,9 @@ class AgentConfig(BaseModel):
     # privilege), "allow_always" persists the grant inside the worker,
     # "deny" cancels every request.
     permission_policy: str = "allow_once"
+    # Bind once per loaded profile, including its adapters, probes and quota.
+    codex_windows_store: StrictBool = False
+    _store: StoreCodex | None = PrivateAttr(default=None)
     # Codex only: each item is passed as `codex exec -c <item>` (raw TOML
     # key=value). With readonly, reject anything outside approved model
     # settings. The gateway guard never imports CLI user config.toml.
@@ -283,6 +287,28 @@ class AgentConfig(BaseModel):
     agy_shell_sandbox: StrictBool = False
     skip_permissions: bool = False
     agy_slots: AgySlotConfig = Field(default_factory=AgySlotConfig)
+
+    def model_post_init(self, context: Any) -> None:
+        if self.codex_windows_store:
+            if self.name != "codex" or self.protocol != "codex" or len(self.command) != 1 or self.fallback_commands:
+                raise ValueError("codex_windows_store requires [agents.codex] with one command and no fallbacks")
+            self._store = StoreCodex.bind()
+            self.command = [self._store.executable]
+
+    @property
+    def pinned_codex(self) -> StoreCodex | None:
+        if self._store is None and not self.codex_windows_store:
+            return None
+        if (
+            not self.codex_windows_store
+            or self._store is None
+            or self.name != "codex"
+            or self.protocol != "codex"
+            or self.command != [self._store.executable]
+            or self.fallback_commands
+        ):
+            raise FileNotFoundError("Codex Store launcher configuration changed; reload Bridge")
+        return self._store
 
     @model_validator(mode="before")
     @classmethod

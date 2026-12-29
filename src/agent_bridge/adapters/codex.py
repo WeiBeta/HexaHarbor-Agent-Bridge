@@ -24,8 +24,10 @@ from agent_bridge.codex_exec import (
     finalize_codex_turn,
     gateway_overrides,
     resolve_codex_command,
+    store_command,
     yolo_requested,
 )
+from agent_bridge.codex_store import launch_guard
 from agent_bridge.config import AgentConfig, EnvConfig
 from agent_bridge.diagnostics import benign_platform_noise, redact_diagnostic, websocket_connect_failure
 from agent_bridge.models import Session, Task, TurnResult
@@ -89,6 +91,14 @@ class MxcWriteRoot:
 
     def check_launcher(self, agent: AgentConfig, env_config: EnvConfig) -> None:
         _controlled_command(agent)
+        if binding := agent.pinned_codex:
+            # check_launcher can run before argv resolution (including MXC startup).
+            with binding.pin(agent.command[0]):
+                self._check_files(agent, env_config)
+        else:
+            self._check_files(agent, env_config)
+
+    def _check_files(self, agent: AgentConfig, env_config: EnvConfig) -> None:
         executable = Path(agent.command[0])
         gateway = agent.codex_gateway_path
         if (
@@ -175,7 +185,14 @@ class CodexAdapter(Adapter):
         return build_worker_env(self.agent.env, config=self.env_config, worker_context=True, home=self.home)
 
     def _base_cmd(self, env: dict[str, str] | None = None) -> list[str]:
+        if binding := self.agent.pinned_codex:
+            return store_command(binding)
         return resolve_codex_command(self.agent.command, self.agent.fallback_commands, env=env)
+
+    def _supports(self, command: list[str], flag: str) -> bool:
+        if binding := self.agent.pinned_codex:
+            return binding.flags is not None and flag in binding.flags
+        return exec_supports(command, flag)
 
     def _build_cmd(self, session: Session, task: Task, env: dict[str, str] | None = None) -> list[str]:
         if self._mxc_write:
@@ -185,10 +202,10 @@ class CodexAdapter(Adapter):
             supports_flag = True
         else:
             command = self._base_cmd(env)
-            supports_flag = exec_supports(command, "--no-subagents")
+            supports_flag = self._supports(command, "--no-subagents")
         if not supports_flag:
             log.warning("Codex exec lacks --no-subagents; subagent disablement not confirmed")
-        if task.readonly and not exec_supports(command, "--sandbox"):
+        if task.readonly and not self._supports(command, "--sandbox"):
             raise ValueError("Codex exec does not advertise --sandbox; readonly turn refused")
         overrides = list(self.agent.config_overrides)
         if self.agent.codex_gateway_passthrough:
@@ -279,7 +296,11 @@ class CodexAdapter(Adapter):
             scope.verify(Path(session.cwd))
             scope.check_launcher(self.agent, self.env_config)
         env = self._worker_env()
-        cmd = self._build_cmd(session, task, env)
+        binding = self.agent.pinned_codex
+        if binding is not None:
+            cmd = await asyncio.to_thread(self._build_cmd, session, task, env)
+        else:
+            cmd = self._build_cmd(session, task, env)
         # Only explicit launcher routes. A shell name, ticket metadata or
         # a configuration default cannot prove what this exec requested.
         mxc_requested = self._mxc_write or (
@@ -293,6 +314,8 @@ class CodexAdapter(Adapter):
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        if binding is not None:
+            kwargs["executable"] = cmd[0]
         leaf: tuple[Path, Path, os.stat_result] | None = None
         if scope is not None:
             scope.verify(workspace)
@@ -314,20 +337,27 @@ class CodexAdapter(Adapter):
                 {"text": task.message, "cmd": cmd[:8]},
                 self.home,
             )
-            if scope is not None:
-                scope.verify(workspace)
-            spawning = True
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                cwd=task.cwd or session.cwd,
-                limit=STDIO_LIMIT,
-                **kwargs,
-            )
-        except Exception as exc:
+            async with launch_guard(binding, cmd[0]):
+                if binding is not self.agent.pinned_codex:
+                    raise FileNotFoundError("Codex Store binding changed; reload Bridge")
+                if scope is not None:
+                    scope.verify(workspace)
+                    if binding is not None:
+                        # Recheck the controlled launcher's gateway as well
+                        # after the asynchronous Store verification.
+                        scope.check_launcher(self.agent, self.env_config)
+                spawning = True
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                    cwd=task.cwd or session.cwd,
+                    limit=STDIO_LIMIT,
+                    **kwargs,
+                )
+        except (Exception, asyncio.CancelledError) as exc:
             # A cancelled or indeterminate launch can still have a live child.
             if scope is not None and leaf is not None and (not spawning or isinstance(exc, (OSError, ValueError))):
                 scope.release_empty_temp(*leaf)

@@ -19,7 +19,8 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from agent_bridge.codex_exec import resolve_codex_command
+from agent_bridge.codex_exec import resolve_codex_command, store_command
+from agent_bridge.codex_store import StoreCodex, launch_guard
 from agent_bridge.config import AgentConfig
 from agent_bridge.processes import reap_subprocess
 from agent_bridge.quota import (
@@ -127,21 +128,26 @@ async def _send(proc: asyncio.subprocess.Process, payload: Mapping[str, Any]) ->
     await proc.stdin.drain()
 
 
-async def read_codex_rate_limits(command: list[str], env: Mapping[str, str]) -> Mapping[str, Any]:
+async def read_codex_rate_limits(
+    command: list[str], env: Mapping[str, str], binding: StoreCodex | None = None
+) -> Mapping[str, Any]:
     """One-shot JSON-RPC exchange: initialize, initialized, account/rateLimits/read."""
     kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        "app-server",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        env=dict(env),
-        limit=READ_LIMIT,
-        **kwargs,
-    )
+    if binding is not None:
+        kwargs["executable"] = command[0]
+    async with launch_guard(binding, command[0]):
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            "app-server",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=dict(env),
+            limit=READ_LIMIT,
+            **kwargs,
+        )
     try:
         await _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": CLIENT_INFO}})
         await _read_response(proc, 1)
@@ -163,6 +169,10 @@ async def read_codex_rate_limits(command: list[str], env: Mapping[str, str]) -> 
 async def fetch_codex_quota(cfg: AgentConfig, env: Mapping[str, str]) -> QuotaStatus:
     if reason := quota_block_reason(cfg, env):
         return unknown_quota(reason, source=SOURCE)
-    command = await asyncio.to_thread(resolve_codex_command, cfg.command, cfg.fallback_commands, env=env)
-    result = await read_codex_rate_limits(command, env)
+    if binding := cfg.pinned_codex:
+        command = await asyncio.to_thread(store_command, binding)
+        result = await read_codex_rate_limits(command, env, binding)
+    else:
+        command = await asyncio.to_thread(resolve_codex_command, cfg.command, cfg.fallback_commands, env=env)
+        result = await read_codex_rate_limits(command, env)
     return parse_codex_rate_limits(result)

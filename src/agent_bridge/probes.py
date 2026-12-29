@@ -8,7 +8,8 @@ from pathlib import Path
 
 from agent_bridge.adapters.antigravity import discovered_agy_commands
 from agent_bridge.claude_meta import apply_claude_gateway_env, claude_config_home, describe_claude_auth
-from agent_bridge.codex_exec import resolve_codex_command
+from agent_bridge.codex_exec import resolve_codex_command, store_command
+from agent_bridge.codex_store import StoreCodex, launch_guard
 from agent_bridge.config import AgentConfig, EnvConfig
 from agent_bridge.devin_meta import apply_devin_env
 from agent_bridge.dsh_home import (
@@ -43,15 +44,19 @@ def _recognized_version(output: bytes) -> str:
     return ""
 
 
-async def _version_string(executable: str) -> str:
+async def _version_string(executable: str, binding: StoreCodex | None = None) -> str:
     for args in ([executable, "--version"], [executable, "-V"]):
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except OSError:
+            async with launch_guard(binding, executable):
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    executable=executable if binding else None,
+                )
+        except OSError as exc:
+            if binding is not None:
+                raise FileNotFoundError(f"Codex Store version check failed: {exc}; reload Bridge") from exc
             continue
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=6)
@@ -166,6 +171,8 @@ async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None, *, 
         if cfg.name == "dsh":
             return resolve_dsh_command(cfg.command, cfg.fallback_commands)
         if cfg.protocol == "codex":
+            if binding := cfg.pinned_codex:
+                return store_command(binding)
             return resolve_codex_command(cfg.command, cfg.fallback_commands, env=resolved)
         if cfg.protocol == "agy":
             return resolve_command(
@@ -176,6 +183,10 @@ async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None, *, 
 
     try:
         command = await asyncio.to_thread(_resolve_probe_command)
+        if binding := cfg.pinned_codex:
+            version = await _version_string(command[0], binding)
+        else:
+            version = await _version_string(command[0])
     except FileNotFoundError as exc:
         unavailable = {"agent": cfg.name, "available": False, "version": None, "detail": str(exc)}
         if include_models and cfg.protocol == "agy":
@@ -188,7 +199,6 @@ async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None, *, 
         return unavailable
 
     details: list[str] = [f"command={command[0]}"]
-    version = await _version_string(command[0])
 
     if cfg.name == "dsh":
         bin_path = next((arg for arg in command if arg.endswith((".js", ".ts"))), None)
@@ -348,6 +358,8 @@ def command_exists(cfg: AgentConfig, *, env: dict[str, str] | None = None) -> bo
         if cfg.name == "dsh":
             resolve_dsh_command(cfg.command, cfg.fallback_commands)
         elif cfg.protocol == "codex":
+            if binding := cfg.pinned_codex:
+                return bool(store_command(binding))
             resolve_codex_command(
                 cfg.command,
                 cfg.fallback_commands,
