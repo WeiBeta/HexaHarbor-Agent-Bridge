@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -118,6 +119,18 @@ def skill_stamp_path(home: Path | None = None) -> Path:
     return root / "skill.sha256"
 
 
+_NOISE_REFERENCE = Path("references") / "known-noise.md"
+
+
+def _skill_files(source: Path) -> dict[Path, bytes]:
+    entry = source.read_bytes()
+    files = {}
+    if f"({_NOISE_REFERENCE.as_posix()})".encode("ascii") in entry:
+        files[_NOISE_REFERENCE] = (source.parent / _NOISE_REFERENCE).read_bytes()
+    files[Path("SKILL.md")] = entry
+    return files
+
+
 def ensure_coordinator_skill(*, home: Path | None = None) -> list[Path]:
     """Drop the skill into host skill dirs. Fail-open; skip under pytest.
 
@@ -131,8 +144,10 @@ def ensure_coordinator_skill(*, home: Path | None = None) -> list[Path]:
     if os.environ.get("AGENT_BRIDGE_SKIP_SKILL") == "1":
         return []
     try:
-        text = bundled_skill().read_text(encoding="utf-8")
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        bundle = hashlib.sha256()
+        for content in _skill_files(bundled_skill()).values():
+            bundle.update(hashlib.sha256(content).digest())
+        digest = bundle.hexdigest()
         stamp = skill_stamp_path(home)
         try:
             current = stamp.read_text(encoding="utf-8").strip()
@@ -153,13 +168,25 @@ def install_skill(*, home: Path | None = None, only_existing: bool = False) -> l
     source = bundled_skill()
     if not source.is_file():
         raise FileNotFoundError(f"bundled skill not found at {source}")
-    content = source.read_bytes()
+    files = _skill_files(source)
     written: list[Path] = []
     for dest in skill_destinations(home or Path.home()):
         if only_existing and not dest.is_file():
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(content)
+        # Install references first. Never redirect a newly introduced
+        # nested write through another directory's symlink or junction.
+        for relative, content in files.items():
+            target = dest.parent / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if relative == _NOISE_REFERENCE:
+                if target.parent.resolve() != dest.parent.resolve() / relative.parent:
+                    raise OSError("refusing an indirect skill reference directory")
+                with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                    temporary = Path(staging) / target.name
+                    temporary.write_bytes(content)
+                    temporary.replace(target)
+            else:
+                target.write_bytes(content)
         written.append(dest)
     return written
 

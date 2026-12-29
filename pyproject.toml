@@ -42,6 +42,7 @@ packages = ["src/agent_bridge"]
 "src/agent_bridge/share/dsh-acp.cordis.yml" = "agent_bridge/share/dsh-acp.cordis.yml"
 "src/agent_bridge/share/dashboard-tray.ps1" = "agent_bridge/share/dashboard-tray.ps1"
 "skills/agent-bridge/SKILL.md" = "agent_bridge/share/skills/agent-bridge/SKILL.md"
+"skills/agent-bridge/references/known-noise.md" = "agent_bridge/share/skills/agent-bridge/references/known-noise.md"
 "ORCHESTRATION.md" = "agent_bridge/share/ORCHESTRATION.md"
 "ORCHESTRATION.zh-CN.md" = "agent_bridge/share/ORCHESTRATION.zh-CN.md"
 

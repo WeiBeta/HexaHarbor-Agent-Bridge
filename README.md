@@ -48,10 +48,21 @@ On Windows, you can use a fixed volume or an optional VHDX for managed task work
 
 A wait timeout is not a worker failure. A separate `stall_timeout_sec` watchdog (default 600 s) detects a worker that stops producing output; `check_task` reports `silent_for_sec`. To read long results, follow `next_cursor` while `has_more` is `true`. Bridge never automatically replays a failed prompt. See [work tickets and local records](SETUP.md#work-tickets-and-local-records), [failure diagnostics](SETUP.md#acp-failure-diagnostics), and [quota reporting](SETUP.md#remaining-quota-in-list_agents).
 
+For Codex JSONL, Bridge credits specific reconnect signals and growth of the
+active native thread's rollout. It checks file identity and size only, never
+rollout contents. Discovery is bounded and can miss older legacy sessions,
+redirected storage or nonstandard filenames. Existing bytes, timestamps,
+unrelated sessions and a live PID do not buy time. A completely silent model
+step with no observable growth can still stall. The independent `turn_timeout_sec`
+cap applies even to continuous retries.
+
 For multiple workers, dispatch with a small routing envelope such as
 `metadata={"ticket_id": "work-29", "reply_to": "reviewer"}` (up to 16 string
 pairs, 512 characters each). Use `wait_next_event(timeout_sec=45)` to get the
 oldest unacknowledged completion in this home, or a timeout with the active count.
+The inbox accepts 1–300 seconds (default 45). Keep 45 until the new server is active.
+Before using 300, verify the host's effective MCP call timeout exceeds 300 seconds
+with headroom for transport and settlement. Worker silence limits do not extend host calls.
 Pass `exclude_task_ids=[...]` to skip completions already delivered for a decision
 on that call. On each call, a coordinator should pass every task ID already delivered
 to its seat. After a reconnect, reconcile with an unfiltered

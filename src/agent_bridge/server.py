@@ -302,7 +302,7 @@ async def wait_next_event(
     filter_agent: str | None = None,
     exclude_task_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Wait 1-180s for the oldest unacked completion, optionally skipping excluded task IDs. Ack only after handling it."""
+    """Wait 1-300s for the oldest unacked completion, optionally skipping excluded task IDs. Ack only after handling it."""
     try:
         return {
             "ok": True,

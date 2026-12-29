@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
+from agent_bridge.diagnostics import PlatformNoise
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -260,6 +262,7 @@ class Task(BaseModel):
     result_stored: bool = False
     codex_final: CodexFinalAnswer | None = None
     codex_commands: CodexCommandSummary | None = None
+    benign_platform_noise: PlatformNoise = Field(default_factory=dict)
     files_changed: list[str] = Field(default_factory=list)
     files_changed_total: int = 0
     files_changed_truncated: bool = False
@@ -295,6 +298,7 @@ class TurnResult(BaseModel):
     text: str = ""
     codex_final: CodexFinalAnswer | None = None
     codex_commands: CodexCommandSummary | None = None
+    benign_platform_noise: PlatformNoise = Field(default_factory=dict)
     files_changed: list[str] = Field(default_factory=list)
     stop_reason: str = "end_turn"
     usage: dict[str, Any] = Field(default_factory=dict)

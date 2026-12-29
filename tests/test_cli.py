@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -57,12 +58,51 @@ def test_install_skill_writes_host_dirs(tmp_path):
         assert dest.read_bytes() == bundled_skill().read_bytes()
 
 
+def test_embedded_skill_references_are_frozen_installed_and_refreshed(tmp_path, monkeypatch):
+    import tomllib
+
+    path = Path("references/known-noise.md")
+    source = bundled_skill()
+    text = source.read_text(encoding="utf-8")
+    assert text.index("metadata.readonly") < text.index("## Step 1")
+    assert all(word in text for word in ("snapshot_workspace", "readonly requires the codex protocol", "SHA256"))
+    assert f"({path.as_posix()})" in text
+    config = tomllib.loads((source.parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
+    resources = config["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert (
+        resources[f"skills/agent-bridge/{path.as_posix()}"]
+        == f"agent_bridge/share/skills/agent-bridge/{path.as_posix()}"
+    )
+    local = tmp_path / "bundle"
+    (local / path).parent.mkdir(parents=True)
+    (local / path).write_bytes((source.parent / path).read_bytes())
+    (local / "SKILL.md").write_bytes(source.read_bytes())
+    monkeypatch.setattr("agent_bridge.cli.bundled_skill", lambda: local / "SKILL.md")
+    assert ensure_coordinator_skill(home=tmp_path) == skill_destinations(tmp_path)
+    for dest in skill_destinations(tmp_path):
+        assert (dest.parent / path).read_bytes() == (local / path).read_bytes()
+    (local / path).write_bytes(b"updated noise table")
+    assert ensure_coordinator_skill(home=tmp_path) == skill_destinations(tmp_path)
+    assert all((dest.parent / path).read_bytes() == b"updated noise table" for dest in skill_destinations(tmp_path))
+
+
+def test_missing_skill_reference_fails_before_publishing_entry(tmp_path, monkeypatch):
+    local = tmp_path / "bundle" / "SKILL.md"
+    local.parent.mkdir()
+    local.write_bytes(b"[known noise](references/known-noise.md)")
+    monkeypatch.setattr("agent_bridge.cli.bundled_skill", lambda: local)
+    with pytest.raises(FileNotFoundError):
+        install_skill(home=tmp_path)
+    assert not any(path.exists() for path in skill_destinations(tmp_path))
+
+
 def test_install_skill_only_existing(tmp_path):
     dest = tmp_path / ".cursor" / "skills" / "agent-bridge" / "SKILL.md"
     dest.parent.mkdir(parents=True)
     dest.write_text("old", encoding="utf-8")
     written = install_skill(home=tmp_path, only_existing=True)
     assert written == [dest]
+    assert (dest.parent / "references" / "known-noise.md").is_file()
     assert dest.read_bytes() == bundled_skill().read_bytes()
     assert not (tmp_path / ".codex" / "skills" / "agent-bridge" / "SKILL.md").exists()
 

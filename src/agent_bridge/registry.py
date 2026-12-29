@@ -389,6 +389,7 @@ class Registry:
                 "result_stored": False,
                 "codex_final": None,
                 "codex_commands": None,
+                "benign_platform_noise": {},
                 "requested_permission_mode": None,
                 "files_changed_scope": None,
                 "usage": {},
@@ -854,6 +855,7 @@ class Registry:
             task.result_stored = False
             task.codex_final = None
             task.codex_commands = None
+            task.benign_platform_noise = {}
             task.finished_at = iso()
             if task.files_changed_state == FilesChangedState.pending:
                 task.files_changed_state = (
@@ -1706,6 +1708,8 @@ class Registry:
                     task.status = TaskStatus.cancelled
                 else:
                     task.status = TaskStatus.completed
+                    if agent_cfg.protocol == "codex":
+                        task.benign_platform_noise = result.benign_platform_noise
             session.turns += 1
         except ToolLoopAborted as exc:
             if task.status not in TERMINAL_STATUSES:
@@ -1832,8 +1836,8 @@ class Registry:
         turn_cap: int = 0,
     ) -> None:
         """Dual watchdog: ``limit`` bounds worker silence, ``turn_cap`` bounds
-        total turn wall-clock. Silence only counts worker-originated transcript
-        events, so a heartbeat-spamming worker still needs the cap (H-16)."""
+        total turn wall-clock. Silence counts worker events and attributable
+        adapter activity, so a heartbeat-spamming worker still needs the cap (H-16)."""
         started = time.monotonic()
         while True:
             silence = worker_silence_sec(session.session_id, self.home) or 0.0
@@ -1962,6 +1966,8 @@ class Registry:
         if task.inbox_home != self._inbox_home or task.error == "bridge_restarted":
             fields["requested_permission_mode"] = None
             return fields
+        if task.status == TaskStatus.completed and task.result_stored and task.benign_platform_noise:
+            fields["benign_platform_noise"] = dict(task.benign_platform_noise)
         summary = task.codex_commands
         if summary and (summary.task_id, summary.session_id) == (task.task_id, task.session_id):
             fields["command_summary"] = summary.model_dump(mode="json")
@@ -2867,8 +2873,8 @@ class Registry:
         filter_agent: str | None = None,
         exclude_task_ids: list[str] | None = None,
     ) -> dict:
-        if not 1.0 <= timeout_sec <= 180.0:
-            raise ValueError("timeout_sec must be between 1 and 180")
+        if not 1.0 <= timeout_sec <= 300.0:
+            raise ValueError("timeout_sec must be between 1 and 300")
         if exclude_task_ids is None:
             excluded: frozenset[str] = frozenset()
         elif isinstance(exclude_task_ids, str):

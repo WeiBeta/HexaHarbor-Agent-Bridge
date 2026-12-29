@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -403,6 +404,107 @@ def _agy_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgyAdapter:
         AgentConfig(name="antigravity", protocol="agy", command=["agy"]),
         tmp_path,
     )
+
+
+@pytest.mark.parametrize("profile", ["ordinary", "sandbox", "shell", "project_binding"])
+@pytest.mark.parametrize("native", [None, "synthetic-conversation"])
+async def test_agy_child_alone_disables_swarm_rules(tmp_path, monkeypatch, profile, native):
+    import os
+
+    from agent_bridge.adapters import antigravity
+    from agent_bridge.adapters.codex import CodexAdapter
+    from agent_bridge.config import EnvConfig
+
+    key = "AGY_FAST_SWARM_RULES"
+    monkeypatch.setenv(key, "host-on")
+    # Include variants a restored host profile can add after process inheritance.
+    profile_home = tmp_path / "isolated"
+    profile_home.mkdir()
+    inherited = {
+        key: "host-on",
+        key.lower(): "on",
+        key.title(): "mixed",
+        "HOME": str(profile_home),
+        "USERPROFILE": str(profile_home),
+        "SYNTHETIC_KEEP": "yes",
+        "STRIP_ON_OUTPUT": "private",
+    }
+    original = dict(inherited)
+    monkeypatch.setattr(antigravity, "build_worker_env", lambda *_args, **_kwargs: inherited)
+    monkeypatch.setattr(antigravity, "discovered_agy_commands", lambda: [])
+    monkeypatch.setattr(antigravity, "agy_projects_dir", lambda: tmp_path / "projects")
+    monkeypatch.setattr(antigravity, "resolve_command", lambda *_: ["fake-agy"])
+    adapter = AgyAdapter(
+        AgentConfig(
+            name="agy-worker",
+            protocol="agy",
+            command=["stub"],
+            agy_sandbox=(profile == "sandbox"),
+            agy_shell_sandbox=(profile == "shell"),
+            agy_mode="accept-edits",
+        ),
+        tmp_path,
+        env_config=EnvConfig(discover_proxy=False, deny=["STRIP_*"]),
+    )
+    session = Session(session_id="s", agent="agy-worker", cwd=str(tmp_path), native_session_id=native)
+    task = Task(task_id="t", session_id="s", agent="agy-worker", message="synthetic", cwd=str(tmp_path))
+    checkpoints = []
+    if profile == "project_binding":
+        slot = SimpleNamespace(project_id="project", name="slot")
+        monkeypatch.setattr(antigravity, "bound_slot", lambda *_: slot)
+        monkeypatch.setattr(antigravity, "require_empty_project", lambda *_, **_kwargs: None)
+        session.agy_project_id = slot.project_id
+        if not native:
+            adapter.agent.agy_slots.enabled = True
+            adapter._prepared_session_id = session.session_id
+
+        async def checkpoint(*args):
+            checkpoints.append(True)
+            return True
+
+        adapter.persist_checkpoint = checkpoint
+
+    class Captured(Exception):
+        pass
+
+    launches = []
+
+    async def capture(*cmd, **kwargs):
+        launches.append((cmd, kwargs["env"]))
+        raise Captured
+
+    monkeypatch.setattr(antigravity.asyncio, "create_subprocess_exec", capture)
+    with pytest.raises(Captured):
+        await adapter.run_turn(session, task)
+    assert len(launches) == 1
+    argv, env = launches[0]
+    assert [(k, v) for k, v in env.items() if k.upper() == key] == [(key, "off")]
+    assert env["SYNTHETIC_KEEP"] == "yes" and "STRIP_ON_OUTPUT" not in env
+    assert ("--conversation" in argv) is bool(native)
+    assert ("--sandbox" in argv) is (profile in ("sandbox", "shell"))
+    assert len(checkpoints) == int(profile == "project_binding")
+    assert os.environ[key] == "host-on" and inherited == original
+    assert not adapter._procs
+    other = CodexAdapter(AgentConfig(name="test", protocol="codex", command=["fake"]), tmp_path)
+    assert other._enforce_spawn_env(inherited) == original
+    assert not any(profile_home.iterdir())
+
+
+async def test_agy_deny_policy_stops_before_any_unprotected_spawn(tmp_path, monkeypatch):
+    from agent_bridge.adapters import antigravity
+
+    adapter = _agy_adapter(tmp_path, monkeypatch)
+    adapter.env_config.deny = ["AGY_*"]
+    monkeypatch.setattr(antigravity, "build_worker_env", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(antigravity, "discovered_agy_commands", lambda: [])
+    monkeypatch.setattr(
+        antigravity.asyncio, "create_subprocess_exec", lambda *_args, **_kwargs: pytest.fail("must not spawn")
+    )
+    session = Session(session_id="s", agent="agy", cwd=str(tmp_path))
+    task = Task(task_id="t", session_id="s", agent="agy", message="offline", cwd=str(tmp_path))
+    with pytest.raises(ValueError, match="AGY_FAST_SWARM_RULES"):
+        await adapter.run_turn(session, task)
+    assert not task.agy_launch_attempted and not adapter._procs
 
 
 @pytest.mark.asyncio

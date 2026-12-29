@@ -28,6 +28,33 @@ async def test_real_tool_schema_budget():
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     print(f"tools/list: {len(tools)} tools, full aliased JSON including nulls: {len(encoded)} bytes")
     assert len(encoded) <= 13_500
+    inbox = next(t for t in tools if t.name == "wait_next_event")
+    assert inbox.input_schema["properties"]["timeout_sec"]["default"] == 45.0
+    assert "1-300s" in inbox.description
+
+
+@pytest.mark.parametrize("seconds", [None, 1, 180, 300])
+async def test_inbox_deadline_keeps_default_and_skips_host_sleep(bridge_home, seconds, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_bridge import registry
+
+    inbox = Registry.create(bridge_home)
+    now = [100.0]
+    deadlines = []
+
+    async def synthetic_rows(agent, *, deadline):
+        assert agent is None
+        deadlines.append(deadline)
+        now[0] = deadline
+        return []
+
+    monkeypatch.setattr(registry, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(inbox, "touch_activity", lambda: None)
+    monkeypatch.setattr(inbox, "_read_inbox", synthetic_rows)
+    answer = await inbox.wait_next_event() if seconds is None else await inbox.wait_next_event(seconds)
+    assert deadlines == [100.0 + (45 if seconds is None else seconds)]
+    assert answer == {"event": "timeout", "active_count": 0, "unacked_remaining": 0}
 
 
 async def test_inbox_commit_filter_ack_and_restart(bridge_home, tmp_path, monkeypatch):
@@ -64,19 +91,22 @@ async def test_inbox_commit_filter_ack_and_restart(bridge_home, tmp_path, monkey
         for invalid in [{"x": ""} | {str(i): "x" for i in range(16)}, {"x": "a" * 513}, {"x": 1}, {"a": ["v"]}]:
             with pytest.raises(ValueError):
                 await r.dispatch_task(**args, metadata=invalid)
-        waits = [asyncio.create_task(r.wait_next_event(5, "fake")) for _ in range(2)]
+        waits = [asyncio.create_task(r.wait_next_event(window, "fake")) for window in (180, 300)]
         await asyncio.sleep(0.05)
         started = time.monotonic()
         finished.set()
-        one, two = await asyncio.gather(*waits)
+        one, two = await asyncio.wait_for(asyncio.gather(*waits), timeout=3)
         assert time.monotonic() - started < 2
         assert one == two and one["task_id"] == tid and one["event"] == "task_done"
+        assert await r.wait_next_event(filter_agent="fake") == one
+        for seconds in (1, 180, 181, 300):
+            assert await r.wait_next_event(seconds, "fake") == one
         assert one["metadata"] == {"slot": "alpha", "ticket_id": "123"}
         assert one["active_count"] == 1
         assert one["result_preview"].endswith("END")
         assert len((await r.list_active_tasks(False))["tasks"]) == 1
         assert (await r.wait_next_event(1, "codex")) == {"event": "timeout", "active_count": 0, "unacked_remaining": 0}
-        for bad in [0, 0.98, 181, float("nan")]:
+        for bad in [0, 0.98, 300.01, 301, float("inf"), float("-inf"), float("nan")]:
             with pytest.raises(ValueError):
                 await r.wait_next_event(bad)
         raw = json.loads(state_path(bridge_home).read_text("utf-8"))

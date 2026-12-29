@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.diagnostics import mxc_drives_candidate, pwsh_launch, redact_diagnostic
 from agent_bridge.models import CodexCommandIssue, CodexCommandSummary, CodexFinalAnswer
 from agent_bridge.processes import resolve_command
 
@@ -535,7 +535,34 @@ class CodexTurnState:
         # Only tracked, unresolved starts need an attribution flag.
         self.unbound_starts: set[str] = set()
         self.command_clipped = False
+        self.unconfirmed_terminal = False
+        self.drive_noise_candidates = 0
+        self.noise_launches: dict[str, bytes | None] = {}
         self.last_exit_id: str | None = None
+
+    @property
+    def clean_completion(self) -> bool:
+        """Narrow evidence gate for telemetry, never a substitute for finalize_codex_turn."""
+        return bool(
+            self.turn_completed
+            and not self.turn_failed
+            and not self.unconfirmed_terminal
+            and not self.thread_conflict
+            and not self.issues
+            and not self.errors
+            and self.thread_started
+            and self.turn_started
+            and not self.multiple_turns
+            and not self.frame_loss
+            and not self.source_incomplete
+            and not self.open_items
+            and not self.command_incomplete
+            and not self.failed_commands
+            and not self.command_clipped
+            and not self.output_clipped
+            and not self.duplicate_keys
+            and not self.command_issues
+        )
 
     @property
     def in_turn(self) -> bool:
@@ -728,6 +755,8 @@ class CodexTurnState:
                 bound = False
             if not bound and item_id in self.open_items:
                 self.unbound_starts.add(item_id)
+            if item_id in self.open_items:
+                self.noise_launches[item_id] = pwsh_launch(item.get("command"))
             self.pending_commands.add(item_id)
             return
         # Some CLI streams only contain the completion. It cannot close any
@@ -753,6 +782,21 @@ class CodexTurnState:
             self.issues.add("inconsistent command completion")
         if self.last_exit != 0 or status == "failed" or item.get("error"):
             self.failed_commands += 1
+        if (
+            self.last_exit_id
+            and self.last_exit == 0
+            and frame.get("command", item.get("command")) == item.get("command")
+            and frame.get("aggregated_output", item.get("aggregated_output")) == item.get("aggregated_output")
+            and status == "completed"
+            and not any(
+                _clipped(layer) or layer.get("output_clipped") or layer.get("stderr") or layer.get("error")
+                for layer in (frame, item)
+            )
+            and mxc_drives_candidate(item.get("command"), item.get("aggregated_output"))
+            and (item_id not in self.noise_launches or self.noise_launches[item_id] == pwsh_launch(item.get("command")))
+        ):
+            self.drive_noise_candidates += 1
+        self.noise_launches.pop(item_id, None)
         if self.last_exit_id and (self.last_exit != 0 or status not in (None, "completed") or item.get("error")):
             issue = _command_issue(item, self.event_index)
             if issue.kind in ("unknown", "inconsistent"):
@@ -983,6 +1027,8 @@ def apply_codex_event(
     if event_type == "turn.completed":
         if _clipped(obj) or _unfinished(obj):
             state.source_incomplete = True
+        if obj.get("error") or obj.get("status") not in (None, "completed"):
+            state.unconfirmed_terminal = True
         state.turn_completed = True
         usage = obj.get("usage")
         if isinstance(usage, dict):

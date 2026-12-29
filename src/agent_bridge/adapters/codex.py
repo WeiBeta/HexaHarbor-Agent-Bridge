@@ -8,15 +8,18 @@ import os
 import subprocess
 import sys
 import tempfile
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from agent_bridge.adapters.base import STDIO_LIMIT, Adapter
+from agent_bridge.codex_activity import attributable, reconnecting, watch_rollout
 from agent_bridge.codex_exec import (
     CodexTurnState,
     apply_codex_event,
     build_codex_exec_argv,
     codex_effort,
+    default_codex_home,
     exec_supports,
     finalize_codex_turn,
     gateway_overrides,
@@ -24,7 +27,7 @@ from agent_bridge.codex_exec import (
     yolo_requested,
 )
 from agent_bridge.config import AgentConfig, EnvConfig
-from agent_bridge.diagnostics import redact_diagnostic
+from agent_bridge.diagnostics import benign_platform_noise, redact_diagnostic, websocket_connect_failure
 from agent_bridge.models import Session, Task, TurnResult
 from agent_bridge.paths import parent_context_is_worker
 from agent_bridge.processes import (
@@ -35,7 +38,7 @@ from agent_bridge.processes import (
     reap_subprocess,
     record_pid,
 )
-from agent_bridge.transcript import append_event
+from agent_bridge.transcript import append_event, mark_worker_activity
 from agent_bridge.turn_guard import ToolLoopAborted, ToolWatch
 from agent_bridge.worker_env import build_worker_env
 from agent_bridge.workspace import resolve_dispatch_workspace
@@ -203,14 +206,38 @@ class CodexAdapter(Adapter):
             config_overrides=overrides,
         )
 
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process, session_id: str) -> tuple[str, bool]:
+    async def _drain_stderr(
+        self, proc: asyncio.subprocess.Process, session_id: str, state: CodexTurnState
+    ) -> tuple[str, bool]:
         """Keep draining even after a huge diagnostic, or a full pipe can block exit."""
         if proc.stderr is None:
             return "", False
         tail = b""
         clipped = False
+        pending = b""
+        oversized = False
         try:
             while block := await proc.stderr.read(64 * 1024):
+                # Only a complete, strictly framed retry from this exec's
+                # dedicated pipe. Never parse a clipped tail as a new line.
+                *lines, pending = (pending + block).split(b"\n")
+                for line in lines:
+                    # Before thread.started, connection setup still belongs to
+                    # this specific spawn. Stop as soon as it loses ownership.
+                    if (
+                        not oversized
+                        and len(line) <= 512
+                        and not (state.thread_conflict or state.frame_loss or state.multiple_turns)
+                        and not (state.turn_completed or state.turn_failed)
+                        and self._procs.get(session_id) is proc
+                        and session_id not in self._cancelled
+                        and websocket_connect_failure(line.decode("ascii", "replace") + "\n")
+                    ):
+                        mark_worker_activity(session_id, self.home)
+                    oversized = False
+                if len(pending) > 512:
+                    pending = b""
+                    oversized = True
                 clipped |= len(tail) + len(block) > STDERR_TAIL_LIMIT
                 tail = (tail + block)[-STDERR_TAIL_LIMIT:]
         except OSError:
@@ -246,6 +273,11 @@ class CodexAdapter(Adapter):
             scope.check_launcher(self.agent, self.env_config)
         env = self._worker_env()
         cmd = self._build_cmd(session, task, env)
+        # Only explicit launcher routes. A shell name, ticket metadata or
+        # a configuration default cannot prove what this exec requested.
+        mxc_requested = self._mxc_write or (
+            task.readonly and sys.platform == "win32" and ("-c", 'windows.sandbox="mxc"') in pairwise(cmd)
+        )
         # Snapshot the same per-turn selection as the argv builder before any
         # await. A failed spawn is not evidence that the worker was asked.
         yolo = yolo_requested(self.agent.session_meta)
@@ -307,7 +339,8 @@ class CodexAdapter(Adapter):
                 process_create_time(proc.pid),
                 process_image_name(proc.pid),
             )
-        stderr_task = asyncio.create_task(self._drain_stderr(proc, session.session_id))
+        stderr_task = asyncio.create_task(self._drain_stderr(proc, session.session_id, state))
+        rollout: asyncio.Task[None] | None = None
         task.last_active_step = "stream"
         watch = ToolWatch(task)
         loop_error: str | None = None
@@ -363,6 +396,24 @@ class CodexAdapter(Adapter):
                     # transcript, tool progress, or result (including on cancel).
                     await interrupt_then_reap(proc)
                     break
+                if attributable(state):
+                    if (
+                        obj.get("type") == "error"
+                        and obj.get("will_retry", True) is True
+                        and obj.get("session_id", session.session_id) == session.session_id
+                        and reconnecting(obj.get("message"))
+                    ):
+                        mark_worker_activity(session.session_id, self.home)
+                    if obj.get("type") == "turn.started" and rollout is None and self.agent.stall_timeout_sec:
+                        rollout = asyncio.create_task(
+                            watch_rollout(
+                                default_codex_home(env),
+                                state,
+                                lambda: mark_worker_activity(session.session_id, self.home),
+                                self.agent.stall_timeout_sec,
+                            ),
+                            name=f"codex-rollout-{task.task_id}",
+                        )
                 if obj.get("type") in {"turn.started", "thread.started"} and task.last_active_step == "stream":
                     task.last_active_step = "turn_started"
                     if task._progress is not None:
@@ -390,6 +441,8 @@ class CodexAdapter(Adapter):
                 if event_type == "message_chunk" or (event == "item.completed" and item_type == "command_execution"):
                     data.update(task_id=task.task_id, event_index=state.event_index)
                 append_event(session.session_id, event_type, data, self.home)
+            if rollout is not None:
+                rollout.cancel()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=60)
             except TimeoutError:
@@ -434,6 +487,17 @@ class CodexAdapter(Adapter):
             text = "\n\n".join(state.agent_messages) if partial else state.text
             return TurnResult(
                 text=text,
+                benign_platform_noise=benign_platform_noise(
+                    mxc_commands=state.drive_noise_candidates if mxc_requested else 0,
+                    stderr=stderr_tail,
+                    confirmed=(
+                        not partial
+                        and type(proc.returncode) is int
+                        and proc.returncode == 0
+                        and not stderr_clipped
+                        and state.clean_completion
+                    ),
+                ),
                 codex_final=state.final_source(task.task_id, task.session_id, text) if partial else None,
                 codex_commands=state.command_summary(task.task_id, task.session_id),
                 files_changed=sorted(state.files),
@@ -464,6 +528,10 @@ class CodexAdapter(Adapter):
             await reap_subprocess(proc)
             raise
         finally:
+            if rollout is not None:
+                rollout.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await rollout
             if scope is not None and leaf is not None and type(getattr(proc, "returncode", None)) is int:
                 scope.release_empty_temp(*leaf)
             if not stderr_task.done():

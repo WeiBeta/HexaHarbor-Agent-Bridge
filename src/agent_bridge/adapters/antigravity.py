@@ -454,9 +454,16 @@ class AgyAdapter(Adapter):
         """
         task.agy_launch_attempted = False
         cmd = self._build_cmd(session, task)
-        env = self._enforce_spawn_env(
-            build_worker_env(self.agent.env, config=self.env_config, worker_context=True, home=self.home)
-        )
+        # agy-fast's SessionStart hook otherwise generates GEMINI.md in
+        # the ticket workspace. Eliminate all inherited spellings before the
+        # final policy gate: Windows can treat them as one environment key.
+        worker = build_worker_env(self.agent.env, config=self.env_config, worker_context=True, home=self.home)
+        switch = "AGY_FAST_SWARM_RULES"
+        env = {key: value for key, value in worker.items() if key.upper() != switch}
+        env[switch] = "off"
+        env = self._enforce_spawn_env(env)
+        if env.get(switch) != "off":
+            raise ValueError("env.deny prevents the required AGY_FAST_SWARM_RULES=off launch guard")
         if self.agent.agy_shell_sandbox:
             check_agy_shell_approval_profile(env, windows=sys.platform == "win32")
         kwargs: dict[str, Any] = {}
