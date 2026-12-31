@@ -20,7 +20,7 @@ For both `dispatch_task` and `dispatch_ticket`, set the **top-level boolean** `r
 
 1. Freeze a disposable, independent copy at a fixed revision. Exclude `.git`, shared Git metadata, hard links, redirects and write-through paths. Record the source and disposable copy separately.
 2. Require an empty write set inside and outside the copy. Deliver only in the final response. No file reports, build or test writes, or commits.
-3. Require the host's complete before/after manifests and SHA-256 for every file, including ignored, added and deleted files. Bridge's `snapshot_workspace` is supplementary. An unavailable snapshot does not overturn a complete unchanged host manifest.
+3. Require the host's complete before/after manifests and SHA256 for every file, including ignored, added and deleted files. Bridge's `snapshot_workspace` is supplementary. An unavailable snapshot does not overturn a complete unchanged host manifest.
 4. Stop acceptance and preserve evidence on a difference, an observed outside effect or missing host evidence. Do not submit a different form of the rejected ticket. A zero net difference shows only the observed end state. Temporary writes, effects outside the observed boundary and OS enforcement remain unproven. The full eight-point contract is in SETUP.md.
 
 See [known platform noise](references/known-noise.md) for exact, outcome-bound diagnostic grades. They do not certify delivery.

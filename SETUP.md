@@ -62,11 +62,13 @@ full-result digest. Their generic fingerprint fields remain null.
 ### Read-only dispatch
 
 1. Explicitly set the top-level Boolean `readonly` on `dispatch_task` or
-   `dispatch_ticket`. Codex `true` requests OS-enforced read-only with approvals
-   disabled on Windows MXC. An unsupported or rejected launch stops the ticket.
+   `dispatch_ticket`. On Windows MXC, Codex `true` requests OS-enforced write
+   prevention through `--sandbox read-only` and disables approvals. An
+   unsupported or rejected launch stops the ticket.
 2. Antigravity and other non-Codex protocols refuse `true` before dispatch.
    Use `false` for a contractual review only on a new ticket that explicitly
-   accepts this host-verified boundary. Keep OS read-only when the user requires it.
+   accepts this host-verified boundary. When the user requires OS enforcement,
+   do not substitute a contractual review.
 3. Freeze a fixed-revision disposable copy for the ticket. Keep the worker
    away from the original workspace.
 4. Exclude `.git`, linked Git metadata, reparse points, hard links and any
