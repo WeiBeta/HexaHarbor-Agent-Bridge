@@ -216,6 +216,13 @@ def _read_inbox_state(path: Path, deadline: float | None, *, locked: bool = Fals
     return read_json_strict(path, {})
 
 
+def _unique_receipt_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous recovery receipt")
+    return fields
+
+
 def _decode_task(raw: dict) -> Task:
     task = Task.model_validate(raw)
     if task.status in TERMINAL_STATUSES:
@@ -2743,8 +2750,12 @@ class Registry:
             or result["result_bytes"] != 0
             or task.files_changed_total
             or task.files_outside_cwd_total
+            or task.files_changed
+            or task.files_outside_cwd
             or not task.requested_permission_mode
             or session is None
+            or (session.agent, session.cwd, session.model, session.effort)
+            != (task.agent, task.cwd, task.model, task.effort)
             or not session.native_session_id
             or session._latest_local_task != task.task_id
             or session.proc_state != ProcState.idle_unloaded
@@ -2753,20 +2764,7 @@ class Registry:
             or (self._mxc_root is not None and self._mxc_writes.get(task.session_id) != (not task.readonly))
         ):
             return None
-        try:
-            receipt = read_json_strict(receipt_path(task.task_id, self.home), None)
-        except (OSError, ValueError):
-            return None
-        if (
-            not isinstance(receipt, dict)
-            or receipt.get("native_session_id") != session.native_session_id
-            or any(receipt.get(key) != result.get(key) for key in _RECEIPT_GENERATION_KEYS)
-        ):
-            return None
-        return {
-            "source": "codex_exec_empty_terminal_failure",
-            "original_request_id": next((rid for rid, (_, tid) in self._requests.items() if tid == task.task_id), None),
-            "worker_exit_code": task.codex_empty_failure_exit,
+        route = {
             "task_id": task.task_id,
             "session_id": task.session_id,
             "native_session_id": session.native_session_id,
@@ -2776,6 +2774,36 @@ class Registry:
             "readonly": task.readonly,
             "model": task.model,
             "effort": task.effort,
+        }
+        # A missing field is not an explicit null, and JSON bools and floats
+        # must not stand in for integers that compare equal in Python.
+        expected = {
+            **{key: result[key] for key in _RECEIPT_GENERATION_KEYS},
+            **route,
+            "observed_model": task.observed_model,
+            "observed_effort": task.observed_effort,
+            "observed_permission_mode": task.observed_permission_mode,
+            "files_changed_total": task.files_changed_total,
+            "files_outside_cwd_total": task.files_outside_cwd_total,
+            "files_changed": task.files_changed,
+            "files_outside_cwd": task.files_outside_cwd,
+            "result_file": str(result_path(task.task_id, self.home)),
+        }
+        try:
+            formal_text = receipt_path(task.task_id, self.home).read_text(encoding="utf-8")
+            receipt = json.loads(formal_text, object_pairs_hook=_unique_receipt_fields)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(receipt, dict) or any(
+            key not in receipt or type(receipt[key]) is not type(value) or receipt[key] != value
+            for key, value in expected.items()
+        ):
+            return None
+        return {
+            **route,
+            "source": "codex_exec_empty_terminal_failure",
+            "original_request_id": next((rid for rid, (_, tid) in self._requests.items() if tid == task.task_id), None),
+            "worker_exit_code": task.codex_empty_failure_exit,
         }
 
     def _read_result_artifact(self, task: Task) -> tuple[str, str]:

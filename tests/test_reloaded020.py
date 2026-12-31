@@ -361,3 +361,80 @@ async def test_disk_write_failure_cannot_certify_even_if_a_file_appears(bridge_h
         assert result["result_text"] == "retained state" and result["result_integrity"] == "unavailable"
     finally:
         await reg.stop()
+
+
+@pytest.mark.parametrize("explicit_selection", [False, True])
+async def test_429_retry_requires_exact_formal_route_evidence(bridge_home, tmp_path, monkeypatch, explicit_selection):
+    install_worker(tmp_path / "worker.py", monkeypatch)
+    reg = Registry.create(bridge_home)
+    await reg.start()
+    try:
+        original = await reg.dispatch_ticket(
+            "codex",
+            "fixture",
+            str(tmp_path),
+            readonly=True,
+            model="fixture-model" if explicit_selection else None,
+            effort="high" if explicit_selection else None,
+        )
+        host, now = trusted_host_sample(original)
+        assert empty_turn_recovery_blocks(original, host, now=now) == ()
+        path = receipt_path(original["task_id"], bridge_home)
+        original_bytes = path.read_bytes()
+        formal = json.loads(original_bytes)
+        assert "observed_permission_mode" in formal and formal["observed_permission_mode"] is None
+        if not explicit_selection:
+            assert "model" in formal and formal["model"] is None
+            assert "effort" in formal and formal["effort"] is None
+        conflicts = [
+            {"readonly": False, "requested_permission_mode": "approve_for_me"},
+            {"readonly": 1},
+            {"readonly": "true"},
+            {"requested_permission_mode": None},
+            {"observed_permission_mode": "yolo"},
+            {"cwd": str(tmp_path / "other")},
+            {"agent": "fake"},
+            {"model": "different"},
+            {"effort": ["low"]},
+            {"observed_model": "different"},
+            {"observed_effort": "different"},
+            {"result_bytes": False},
+            {"result_bytes": 0.0},
+            {"files_changed_total": 1},
+            {"files_outside_cwd_total": 1},
+            {"files_changed": ["other.txt"]},
+            {"result_file": str(tmp_path / "other.txt")},
+        ]
+        missing_fields = [
+            "readonly",
+            "cwd",
+            "requested_permission_mode",
+            "model",
+            "effort",
+            "observed_model",
+            "observed_effort",
+            "observed_permission_mode",
+            "result_bytes",
+            "result_file",
+        ]
+        conflicting_records = [
+            *(json.dumps({**formal, **change}) for change in conflicts),
+            *(json.dumps({key: value for key, value in formal.items() if key != omit}) for omit in missing_fields),
+            '{"readonly": false, ' + json.dumps(formal)[1:],
+        ]
+        try:
+            for record in conflicting_records:
+                path.write_text(record, encoding="utf-8")
+                view = await reg.get_result(original["task_id"])
+                assert "retry_evidence" not in view
+                assert empty_turn_recovery_blocks(view, host, now=now)
+                assert view["status"] == "failed" and view["result_integrity"] == "verified"
+                assert view["result_text"] == "" and view["result_sha256"] == original["result_sha256"]
+                assert view["persisted"] and not view["acked"]
+        finally:
+            path.write_bytes(original_bytes)
+        recovered = await reg.get_result(original["task_id"])
+        assert empty_turn_recovery_blocks(recovered, host, now=now) == ()
+        assert len(reg.tasks) == 1
+    finally:
+        await reg.stop()

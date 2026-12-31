@@ -362,7 +362,7 @@ def test_find_agy_project_windows_drive_uris(tmp_path):
         json.dumps(
             {
                 "id": "plain-id",
-                "projectResources": {"resources": [{"folderUri": "file://E:/inkcraft-next"}]},
+                "projectResources": {"resources": [{"folderUri": "file://E:/example-workspace"}]},
             }
         ),
         encoding="utf-8",
@@ -377,7 +377,7 @@ def test_find_agy_project_windows_drive_uris(tmp_path):
                     "resources": [
                         {
                             "gitFolder": {
-                                "folderUri": "file:///e%3A%5Cinkcraft-next",
+                                "folderUri": "file:///e%3A%5Cexample-workspace",
                                 "defaultBranch": "main",
                             }
                         }
@@ -387,8 +387,8 @@ def test_find_agy_project_windows_drive_uris(tmp_path):
         ),
         encoding="utf-8",
     )
-    assert find_agy_project("E:\\inkcraft-next", plain) == "plain-id"
-    assert find_agy_project("E:\\inkcraft-next", encoded) == "encoded-id"
+    assert find_agy_project("E:\\example-workspace", plain) == "plain-id"
+    assert find_agy_project("E:\\example-workspace", encoded) == "encoded-id"
 
 
 def _agy_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgyAdapter:

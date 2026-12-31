@@ -512,6 +512,15 @@ workspace for continuation; keep its history and make a separate authorized
 dispatch if further work is needed. Older result files can stay in place.
 Bridge does not generate new integrity evidence for them.
 
+Before restarting a controlled MXC write launcher, verify that its final
+worker environment permits both `CODEX_HOME` and the new `CODEX_SQLITE_HOME`,
+and that both resolve to the same dedicated Codex directory configured at
+startup. An existing strict deny filter may remove the new variable.
+A missing or mismatched value for either variable stops launch. Keep the
+filter in force and check the dedicated launcher policy explicitly. This
+check confirms Bridge's launch inputs. The native SQLite storage path still
+requires runtime verification.
+
 One command, after you close every coordinator that is holding a Bridge instance (Windows will lock the tool exe while one is running):
 
 ```powershell
