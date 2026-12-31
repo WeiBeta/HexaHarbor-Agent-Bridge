@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes as c
+import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
@@ -419,8 +420,20 @@ async def test_four_controlled_slots_keep_homes_gateway_and_no_probe(package, tm
     cfg = _enabled(codex_gateway_passthrough=True, codex_gateway_path=gateway)
     scope = adapter.MxcWriteRoot(*slots)
     worker = adapter.CodexAdapter(cfg, bridge, EnvConfig(discover_proxy=False), mxc_write=True, mxc_root=scope)
+    parent_home = tmp_path / "untrusted-parent-home"
+    parent_sqlite = tmp_path / "untrusted-parent-sqlite"
+    monkeypatch.setenv("CODEX_HOME", str(parent_home))
+    monkeypatch.setenv("CODEX_SQLITE_HOME", str(parent_sqlite))
     monkeypatch.setattr(
-        worker, "_worker_env", lambda: {"AGENT_BRIDGE_PARENT_CONTEXT": "worker", "CODEX_HOME": str(codex)}
+        worker,
+        "_worker_env",
+        lambda: {
+            "AGENT_BRIDGE_PARENT_CONTEXT": "worker",
+            "CODEX_HOME": str(parent_home),
+            "codex_home": str(parent_home),
+            "CODEX_SQLITE_HOME": str(parent_sqlite),
+            "codex_sqlite_home": str(parent_sqlite),
+        },
     )
     scope.verify_startup()
     calls = []
@@ -431,8 +444,10 @@ async def test_four_controlled_slots_keep_homes_gateway_and_no_probe(package, tm
         assert cmd[:2] == (cfg.command[0], "exec")
         assert "workspace-write" in cmd and 'approval_policy="never"' in cmd and 'windows.sandbox="mxc"' in cmd
         assert "openai_base_url=" in " ".join(cmd)
-        assert kwargs["env"]["CODEX_HOME"] == str(codex)
-        assert Path(kwargs["env"]["TEMP"]).parent == Path(kwargs["cwd"])
+        worker_env = kwargs["env"]
+        assert worker_env["CODEX_HOME"] == worker_env["CODEX_SQLITE_HOME"] == str(codex)
+        assert "codex_home" not in worker_env and "codex_sqlite_home" not in worker_env
+        assert Path(worker_env["TEMP"]).parent == Path(kwargs["cwd"])
         raise ValueError("synthetic controlled spawn")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
@@ -443,6 +458,8 @@ async def test_four_controlled_slots_keep_homes_gateway_and_no_probe(package, tm
             await worker.run_turn(session, task)
         assert not list(root.glob(".bridge-tmp-*"))
     assert len(calls) == 4 and not package.probes and not package.held
+    assert os.environ["CODEX_HOME"] == str(parent_home)
+    assert os.environ["CODEX_SQLITE_HOME"] == str(parent_sqlite)
     original = cfg.pinned_codex.verify
 
     def change_gateway():

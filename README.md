@@ -6,9 +6,13 @@
 
 **Give another coding agent a job without leaving yours.** From a Codex chat, for example, you can ask Antigravity to review a change. HexaHarbor hands the task to its native CLI and brings the result back into the same conversation. You keep working in the host you chose; the worker keeps its own tools, login, and permissions.
 
+**v0.2.0 · Reloaded.** Bridge runs standalone without Skill Forge. The optional
+Skill Forge 1.2.0 · Reloaded integration requires HexaHarbor `>=0.2.0,<0.3.0`.
+Skill Forge standalone has no HexaHarbor dependency.
+
 ## Your first ticket
 
-You need [uv](https://docs.astral.sh/uv/), a coordinator such as Codex, and at least one worker CLI already installed and signed in. This example uses **Windows PowerShell + Codex + Antigravity**:
+You need [uv](https://docs.astral.sh/uv/), a coordinator such as Codex, and at least one worker CLI already installed and signed in. This example uses **Windows PowerShell + Codex**:
 
 ```powershell
 uv tool install git+https://github.com/WeiBeta/HexaHarbor-Agent-Bridge.git
@@ -18,9 +22,9 @@ codex mcp add agent_bridge -- $bridge
 
 Restart Codex and open a Git project with a small change to review. Try asking:
 
-> List the available Bridge workers. If Antigravity is available, ask it to review the current Git diff without editing files. Bring back one concrete finding, or say it found none.
+> List the available Bridge workers. If Codex is available, ask it to review the current Git diff in OS read-only mode. Bring back one concrete finding, or say it found none.
 
-First check `list_agents`: Antigravity should appear as available and `coordinator.dispatch_enabled` should be `true`. Then use `dispatch_ticket` with the project directory as `cwd`. The worker runs in that directory; once it finishes, you can inspect its receipt and check `git diff` yourself. If the wait times out, keep the returned `task_id` — **continue with `wait_task` and `get_result` on that ticket; do not submit a second one**.
+First check `list_agents` for Codex and `coordinator.dispatch_enabled=true`. Dispatch the selected project directory as `cwd` and set the top-level `readonly=true` explicitly. If the worker cannot request the OS sandbox, stop the ticket. Inspect the receipt and changes separately. If the wait times out, keep the returned `task_id` — **continue with `wait_task` and `get_result` on that ticket; do not submit a second one**.
 
 Not using Codex? [Setup by host](SETUP.md) includes registration examples for Cursor, Kimi Code, ZCode, Grok Build, and Claude Code, plus how Devin Desktop reads Cursor's configuration.
 
@@ -81,11 +85,14 @@ is confirmed gone. The 14-day window for newly recovered turns starts at
 recovery. An interruption marked `needs_verification` requires checking the worker's last step
 and actual changes before considering a retry. `ack_task(..., end_session=True)`
 also closes a locally owned idle session when possible. Check `session_ended`
-in the response. For Codex workers, `readonly=True` requests a read-only sandbox.
-See [Codex CLI options and gateway passthrough](SETUP.md#worker-codex-cli).
+in the response. Explicitly set the top-level `readonly` boolean on both dispatch
+tools. Codex `true` requests an OS read-only sandbox and refuses an unsupported
+launch. Antigravity and other protocols reject `true` before launch. For an
+explicitly accepted contractual review on those protocols, use `false` and the
+[contractual read-only checklist](SETUP.md#read-only-dispatch).
 
 **Optional Windows MXC trial.** A trusted coordinator can start stdio with
-`agent-bridge --codex-mxc-write-root "E:\zq\s1" --codex-mxc-write-root "E:\zq\s2"`.
+`agent-bridge --codex-mxc-write-root "X:\Workspaces\Example\slot-1" --codex-mxc-write-root "X:\Workspaces\Example\slot-2"`.
 Repeat the flag once per trusted workspace, or supply just one pair. Provision
 existing, absolute, mutually disjoint directories for every workspace and the
 two dedicated homes, `AGENT_BRIDGE_HOME` and `CODEX_HOME`. Use a private process
@@ -96,16 +103,28 @@ launch. In the dedicated Bridge home's
 numeric loopback `openai_base_url`. Keep the executable and settings outside
 all write workspaces. In the same `agents.toml`, set `enabled=false` under `[quota]`
 to skip quota probes. Under `[server]`, `managed_work_root` can be a common parent
-such as `E:/zq` when paired with `managed_volume_id`. The MXC write list still
+such as `X:/Workspaces/Example` when paired with `managed_volume_id`. The MXC write list still
 requires an exact `cwd` match. It excludes parents, children and unlisted siblings.
 Omit launcher fallbacks, extra arguments, environment overrides and yolo. The
 flag applies to Codex writes only, on existing local drive paths without
 junctions. Each write requests MXC at its own exact directory, with
-per-turn temporary storage inside it. Bridge removes only its own empty leaf
+per-turn temporary storage inside it. Controlled writes pin `CODEX_HOME` and
+`CODEX_SQLITE_HOME` to the chosen dedicated Codex home before spawning. Prefer
+separate homes for independent launchers. A single launcher with four exact
+roots can share one dedicated Codex home; concurrent database writes may contend.
+Bridge removes only its own empty leaf
 on launch refusal or confirmed exit. Files and uncertain directories stay in
 the workspace. Start a fresh session after a restart or when changing mode or
 workspace. Read-only turns keep their read-only sandbox. The receipt records the
 requested launch mode separately from any independently observed permissions.
+
+**Result integrity.** New settled success and failure artifacts carry
+`result_bytes` and `result_sha256` for the original UTF-8 bytes. Join all pages,
+then compare both values with the final receipt. The first page can report
+`result_complete=true` while `has_more=true` because the artifact was verified
+but the caller has only received a page. Older artifacts can still paginate
+with `result_integrity=legacy_unverified`. For a missing or damaged file, the
+remaining state text is partial evidence. [Result states and recovery](SETUP.md#result-integrity).
 
 **Codex failure receipts.** On abnormal turns, `get_result` keeps the original
 aggregate and outcome. An optional `final_answer` points to a unique explicit
@@ -113,7 +132,7 @@ aggregate and outcome. An optional `final_answer` points to a unique explicit
 session IDs, then call `get_result` with `cursor=result_offset` and collect exactly
 `chars` Unicode characters using `next_cursor` (limit each page to the remaining
 length). Require `result_complete`, the same locator on every page, and verify
-the UTF-8 `sha256` of the assembled range. `result_sha256` covers the full
+the UTF-8 `sha256` of the assembled range. `final_answer.result_sha256` covers the full
 aggregate. The 1-based `event_index` identifies the worker frame within this
 task, alongside the original `item_id`. Only the frame is complete. An answer
 cannot authorize a retry, acknowledge a ticket or change a failed outcome.

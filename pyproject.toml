@@ -1,7 +1,7 @@
 [project]
 name = "agent-bridge"
-version = "0.1.8"
-description = "HexaHarbor Agent Bridge: connect local coding agents through their native harnesses."
+version = "0.2.0"
+description = "HexaHarbor Agent Bridge · Reloaded: connect local coding agents through their native harnesses."
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "LICENSES/Agent-Bridge-MIT.txt", "LICENSES/opencodex-MIT.txt", "NOTICE.md"]

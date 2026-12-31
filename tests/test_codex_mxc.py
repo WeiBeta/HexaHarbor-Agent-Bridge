@@ -620,7 +620,7 @@ async def test_mxc_rejects_stale_shared_ordinary_adapter(mxc_host, monkeypatch):
         await reg.stop()
 
 
-@pytest.mark.parametrize("denied", ["TEMP", "CODEX_HOME"])
+@pytest.mark.parametrize("denied", ["TEMP", "CODEX_HOME", "CODEX_SQLITE_HOME"])
 async def test_private_worker_paths_respect_final_environment_deny(mxc_host, monkeypatch, denied):
     root, home, _ = mxc_host
     reg = Registry.create(home, mxc_root=MxcWriteRoot(root))

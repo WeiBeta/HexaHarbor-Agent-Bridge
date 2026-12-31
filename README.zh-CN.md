@@ -6,9 +6,11 @@
 
 **不必换掉手上的编程助手，也能把活交给另一位。** 比如你在 Codex 里写代码，想让 Antigravity 帮忙审一眼改动：六库仙贼把工单交给它原生的 CLI，做完再把结果带回当前对话。你继续留在原本的宿主里推进工作；接单的执行端则保持自己的工具、登录态和权限。
 
+**v0.2.0 · Reloaded。** HexaHarbor 可独立运行，不依赖 Skill Forge。可选的 Skill Forge 1.2.0 · Reloaded 集成要求 HexaHarbor `>=0.2.0,<0.3.0`。Skill Forge 独立模式无需 HexaHarbor。
+
 ## 派出第一单
 
-先准备好 [uv](https://docs.astral.sh/uv/)、一个主控（如 Codex），以及至少一个已安装并登录的执行端 CLI。以下以 **Windows PowerShell + Codex + Antigravity** 为例：
+先准备好 [uv](https://docs.astral.sh/uv/)、一个主控（如 Codex），以及至少一个已安装并登录的执行端 CLI。以下以 **Windows PowerShell + Codex** 为例：
 
 ```powershell
 uv tool install git+https://github.com/WeiBeta/HexaHarbor-Agent-Bridge.git
@@ -18,9 +20,9 @@ codex mcp add agent_bridge -- $bridge
 
 重启 Codex，打开一个带有少量改动的 Git 项目，在对话里试试：
 
-> 列出 Bridge 能用的执行端。如果 Antigravity 可用，请它审一下当前 Git diff，不修改文件。带回一条具体发现；没发现问题就直说。
+> 列出 Bridge 能用的执行端。如果 Codex 可用，请它在操作系统只读模式下审查当前 Git diff，带回一条具体发现。没有发现就直说。
 
-先看 `list_agents`：Antigravity 应显示为可用，且 `coordinator.dispatch_enabled` 为 `true`。接着用 `dispatch_ticket` 派单，`cwd` 指向项目目录。执行端会在该目录运行；完成后你可以查看回执，并自己用 `git diff` 核对。如果只是等待超时，**保留返回的 `task_id`，用 `wait_task` 和 `get_result` 继续等这一单，不要重复再派一单**。
+先用 `list_agents` 核 Codex 可用且 `coordinator.dispatch_enabled=true`。用 `dispatch_ticket` 时，把指定项目目录填入 `cwd`，并显式传顶层 `readonly=true`。执行端无法请求操作系统沙箱时停单。回执和实际变更应分别核对。如果只是等待超时，**保留返回的 `task_id`，用 `wait_task` 和 `get_result` 继续等这一单，不要重复再派一单**。
 
 主控不是 Codex？[按宿主接入](SETUP.md)里提供了 Cursor、Kimi Code、ZCode、Grok Build 和 Claude Code 的接入示例，也说明了 Devin Desktop 如何复用 Cursor 的配置。
 
@@ -49,6 +51,10 @@ Windows 可使用固定卷或可选 VHDX 作为受管任务工位，见[Windows 
 **等待超时不等于任务失败。** 如果执行端长时间没有任何输出，会由独立的 `stall_timeout_sec` 静默看门狗处理（默认 1800 秒），可通过 `check_task` 返回的 `silent_for_sec` 区分。长结果按 `next_cursor` 翻页，直到 `has_more` 为 `false`。Bridge 不会自动重发失败的提示词。详见[工单与本地记录](SETUP.md#work-tickets-and-local-records)、[失败诊断](SETUP.md#acp-failure-diagnostics)和[额度读数](SETUP.md#remaining-quota-in-list_agents)。
 
 **谁来决定要不要派工？** 默认模式 `auto` 交由主控自行权衡，首次连接不会询问你选择模式。希望只在点名时派工，设为 `manual`（服务端强制校验，需传入 `user_requested=true`）；希望多步任务优先外派，设为 `eager`。可在 `~/.agent-bridge/agents.toml` 里设置 `[coordinator] mode`，或通过 `AGENT_BRIDGE_MODE` 单独覆盖某个宿主。[中文协调规则书](ORCHESTRATION.zh-CN.md)是可选项；`[server] auto_install_skill` 默认关闭，不会在启动时自动安装 Skill。
+
+两个派工接口均应显式传顶层布尔 `readonly`。Codex 的 `true` 请求操作系统只读模式，缺能力即拒绝。Antigravity 和其他协议收到 `true` 会在派前拒绝。只有新票明确接受异构只读合同，才用 `false` 加独立冻结副本、仓内外空写集、终文交付和宿主全量摘要核验。Bridge 工作区快照仅作辅证。详见[只读派工与八项核验](SETUP.md#read-only-dispatch)。
+
+已结新票的 `result_bytes` 和 `result_sha256` 对应原始 UTF-8 文件。取全所有页面后再核字节数与摘要。旧票无摘要时仍可读历史正文，文件缺失或不匹配时只保留不完整的状态文本。429 只在独立核实上游瞬时限流、失败已落定且进程退出、无副作用、同身份可续、外部预算与冷却全部满足后，才能另作人工决定。详见[结果完整性](SETUP.md#result-integrity)与[429 恢复条件](SETUP.md#manual-recovery-after-429)。
 
 ## 使用本地看板
 

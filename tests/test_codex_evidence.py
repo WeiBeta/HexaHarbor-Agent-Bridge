@@ -138,9 +138,7 @@ def test_second_turn_does_not_mix_command_evidence():
     assert state.final_source("task_fixture", "s", state.text) is None
 
 
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_cursor_tracks_universal_newlines_even_at_message_boundaries(monkeypatch, newline):
-    monkeypatch.setattr("agent_bridge.codex_exec.os.linesep", newline)
+def test_cursor_preserves_newline_bytes_even_at_message_boundaries():
     body = "✅\r\nanswer\r"
     frames = [
         *OPEN,
@@ -152,10 +150,9 @@ def test_cursor_tracks_universal_newlines_even_at_message_boundaries(monkeypatch
     state = run_frames(frames)
     aggregate = "\n\n".join(state.agent_messages)
     source = state.final_source("task_fixture", "s", aggregate)
-    readback = aggregate.replace("\n", newline).replace("\r\n", "\n").replace("\r", "\n")
-    assert source.matches(readback)
-    picked = readback[source.result_offset : source.result_offset + source.chars]
-    assert picked == body.replace("\n", newline).replace("\r\n", "\n").replace("\r", "\n")
+    assert source.matches(aggregate)
+    picked = aggregate[source.result_offset : source.result_offset + source.chars]
+    assert picked == body
 
 
 def test_typed_message_start_and_compatible_optional_echoes():
@@ -416,7 +413,7 @@ async def test_nonfinal_tail_and_aggregate_cursor(codex_fake):
     source = answer["final_answer"]
     assert answer["status"] == "failed" and answer["result_text"].endswith(NOTE)
     picked = await page(reg, tid, source["result_offset"], source["chars"])
-    assert picked["result_text"] == body.replace("\r\n", "\n\n" if sys.platform == "win32" else "\n")
+    assert picked["result_text"] == body
     assert picked["has_more"] and picked["next_cursor"] == source["result_offset"] + source["chars"]
     assert "command_summary" not in picked
     task = reg.tasks[tid]
@@ -440,10 +437,10 @@ async def test_frame_integrity_and_legacy_fallback(codex_fake, bridge_home, monk
 
         original = mod.atomic_write_text
 
-        def failed_write(path, text):
+        def failed_write(path, text, **kwargs):
             if path.suffix == ".txt":
                 raise OSError("synthetic write failure")
-            original(path, text)
+            original(path, text, **kwargs)
 
         monkeypatch.setattr(mod, "atomic_write_text", failed_write)
     tid = await dispatch(frames)

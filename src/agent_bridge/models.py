@@ -106,6 +106,8 @@ def grok_effort(effort: str | None) -> str | None:
 
 
 class Session(BaseModel):
+    # Continuation evidence is process-local and expires on the next admission.
+    _latest_local_task: str | None = PrivateAttr(default=None)
     session_id: str
     agent: str
     cwd: str
@@ -214,11 +216,11 @@ class CodexFinalAnswer(BaseModel):
             h.update(text[pos : min(pos + 65536, stop)].encode("utf-8"))
         return h.hexdigest()
 
-    def matches(self, text: str) -> bool:
+    def matches(self, text: str, *, verified_sha256: str | None = None) -> bool:
         end = self.result_offset + self.chars
         return (
             end <= len(text)
-            and self.digest(text) == self.result_sha256
+            and (verified_sha256 or self.digest(text)) == self.result_sha256
             and self.digest(text, self.result_offset, end) == self.sha256
         )
 
@@ -259,9 +261,13 @@ class Task(BaseModel):
     stop_reason: str | None = None
     result_text: str = ""
     result_chars: int = 0
-    result_stored: bool = False
+    # None distinguishes history from an attempted result write that failed.
+    result_stored: bool | None = None
+    result_bytes: int | None = None
+    result_sha256: str | None = None
     codex_final: CodexFinalAnswer | None = None
     codex_commands: CodexCommandSummary | None = None
+    codex_empty_failure_exit: int | None = None
     benign_platform_noise: PlatformNoise = Field(default_factory=dict)
     files_changed: list[str] = Field(default_factory=list)
     files_changed_total: int = 0
@@ -298,6 +304,7 @@ class TurnResult(BaseModel):
     text: str = ""
     codex_final: CodexFinalAnswer | None = None
     codex_commands: CodexCommandSummary | None = None
+    codex_empty_failure_exit: int | None = None
     benign_platform_noise: PlatformNoise = Field(default_factory=dict)
     files_changed: list[str] = Field(default_factory=list)
     stop_reason: str = "end_turn"

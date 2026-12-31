@@ -116,6 +116,16 @@ NESTED_END_SESSION_ERROR = (
     "session shutdown is disabled: this Agent Bridge instance was inherited inside a worker process"
 )
 
+_RECEIPT_GENERATION_KEYS = (
+    "task_id",
+    "session_id",
+    "status",
+    "stop_reason",
+    "finished_at",
+    "result_bytes",
+    "result_sha256",
+)
+
 RESULT_TAIL = 6000
 # Explicit get_result calls can read up to this many characters per page.
 RESULT_PAGE_MAX_CHARS = 60000
@@ -387,8 +397,11 @@ class Registry:
                 "result_text": "",
                 "result_chars": 0,
                 "result_stored": False,
+                "result_bytes": None,
+                "result_sha256": None,
                 "codex_final": None,
                 "codex_commands": None,
+                "codex_empty_failure_exit": None,
                 "benign_platform_noise": {},
                 "requested_permission_mode": None,
                 "files_changed_scope": None,
@@ -853,8 +866,11 @@ class Registry:
             task.result_text = ""
             task.result_chars = 0
             task.result_stored = False
+            task.result_bytes = None
+            task.result_sha256 = None
             task.codex_final = None
             task.codex_commands = None
+            task.codex_empty_failure_exit = None
             task.benign_platform_noise = {}
             task.finished_at = iso()
             if task.files_changed_state == FilesChangedState.pending:
@@ -1535,6 +1551,7 @@ class Registry:
             self._stamp_owner(task)
             self.tasks[task.task_id] = task
             self._launched.add(task.task_id)
+            session._latest_local_task = task.task_id
             if request_id is not None:
                 self._requests[request_id] = (_request_fingerprint(request), task.task_id)
             self._done[task.task_id] = asyncio.Event()
@@ -1647,14 +1664,20 @@ class Registry:
             # before it lands in state.json/transcripts/MCP replies.
             task.warnings = [redact_diagnostic(w) for w in result.warnings]
             try:
-                atomic_write_text(result_path(task.task_id, self.home), result.text)
+                raw_result = result.text.encode("utf-8")
+                byte_count, digest = len(raw_result), hashlib.sha256(raw_result).hexdigest()
+                del raw_result
+                atomic_write_text(result_path(task.task_id, self.home), result.text, newline="")
+                task.result_bytes = byte_count
+                task.result_sha256 = digest
                 task.result_stored = True
                 task.result_text = _tail(result.text)
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
+                task.result_stored = False
                 task.result_text = _tail(result.text, RESULT_STORE_MAX)
-                task.warnings.append(
-                    f"full result persistence failed: {type(exc).__name__}: {exc}"
-                )
+                if isinstance(exc, UnicodeError):
+                    task.result_text = task.result_text.encode("utf-8", "replace").decode("utf-8")
+                task.warnings.append(f"full result persistence failed: {type(exc).__name__}: {exc}")
                 log.exception("could not persist full result for task %s", task.task_id)
             if before is not None:
                 inside_changed, outside_changed = await asyncio.to_thread(
@@ -1665,6 +1688,7 @@ class Registry:
                 self._set_files_changed(task, inside_changed, outside_changed)
             if agent_cfg.protocol == "codex":
                 task.codex_commands = result.codex_commands
+                task.codex_empty_failure_exit = result.codex_empty_failure_exit
                 source = result.codex_final
                 if (
                     task.result_stored
@@ -1989,8 +2013,22 @@ class Registry:
             fields["final_answer"] = source.model_dump(mode="json")
         return fields
 
+    def _result_file(self, task: Task) -> Path | None:
+        if (
+            task.result_stored is False
+            or task.error == "bridge_restarted"
+            or task.inbox_home not in (None, self._inbox_home)
+        ):
+            return None
+        return result_path(task.task_id, self.home)
+
+    @staticmethod
+    def _result_digest(task: Task) -> dict[str, int | str | None]:
+        return {"result_bytes": task.result_bytes, "result_sha256": task.result_sha256}
+
     def _receipt_payload(self, task: Task, session: Session | None) -> dict[str, Any]:
-        res_file = result_path(task.task_id, self.home)
+        res_file = self._result_file(task)
+        artifact = res_file is not None and res_file.is_file()
         return {
             "task_id": task.task_id,
             "session_id": task.session_id,
@@ -2018,10 +2056,11 @@ class Registry:
             "files_outside_cwd": list(task.files_outside_cwd),
             "files_outside_cwd_total": task.files_outside_cwd_total,
             "result_chars": task.result_chars,
+            **self._result_digest(task),
             "result_preview": _tail(task.result_text),
-            **self._codex_projection(task, artifact=res_file.is_file()),
+            **self._codex_projection(task, artifact=artifact),
             "failure": task.failure.model_dump(mode="json") if task.failure else None,
-            "result_file": str(res_file) if task.error != "bridge_restarted" and res_file.is_file() else None,
+            "result_file": str(res_file) if artifact else None,
             "usage": dict(task.usage),
             "warnings": list(task.warnings),
             "error": task.error,
@@ -2082,10 +2121,7 @@ class Registry:
             if (
                 not isinstance(payload, dict)
                 or dest.exists()
-                or any(
-                    payload.get(k) != row.get(k)
-                    for k in ("task_id", "session_id", "status", "stop_reason", "finished_at")
-                )
+                or any(payload.get(key) != row.get(key) for key in _RECEIPT_GENERATION_KEYS)
             ):
                 # A different settlement won. Never export the losing draft.
                 os.replace(staged, dest.with_suffix(f".uncommitted-{uuid.uuid4().hex}"))
@@ -2656,20 +2692,13 @@ class Registry:
                 "hint": "Settlement pending. Continue with wait_task and get_result before treating output as final.",
             }
         await self._refresh_ack(task)
-        path = result_path(task.task_id, self.home)
-        artifact = task.error != "bridge_restarted" and path.is_file()
-        try:
-            text = path.read_text(encoding="utf-8") if artifact else task.result_text
-        except (OSError, UnicodeDecodeError) as exc:
-            log.warning("could not read full result for task %s: %s", task.task_id, exc)
-            artifact = False
-            text = task.result_text
-        if artifact and task.codex_final and not task.codex_final.matches(text):
-            # A missing, truncated or exchanged file cannot certify a range.
-            # Retain only this ticket's existing incomplete tail in that case.
-            artifact = False
-            text = task.result_text
-        if cursor > len(text):
+        text, integrity = self._read_result_artifact(task)
+        artifact = integrity in ("verified", "legacy_unverified")
+        if not artifact and cursor and task.result_sha256 is not None:
+            # A cursor from an earlier verified page cannot address a fallback
+            # tail after the file disappears or changes.
+            text = ""
+        elif cursor > len(text):
             raise ValueError(f"cursor exceeds result length ({len(text)})")
         end = min(len(text), cursor + max_chars)
         has_more = end < len(text)
@@ -2683,8 +2712,10 @@ class Registry:
                 "next_cursor": end if has_more else None,
                 "has_more": has_more,
                 "result_truncated": has_more,
-                "result_complete": artifact,
+                "result_complete": integrity == "verified",
                 "result_source": "artifact" if artifact else "legacy_state",
+                "result_integrity": integrity,
+                **self._result_digest(task),
                 "usage": task.usage,
                 "hint": self._result_hint(
                     task,
@@ -2693,7 +2724,86 @@ class Registry:
                 ),
             }
         )
-        return await self._with_persisted(task, payload)
+        payload = await self._with_persisted(task, payload)
+        if retry := self._retry_evidence(task, payload):
+            payload["retry_evidence"] = retry
+        return payload
+
+    def _retry_evidence(self, task: Task, result: dict) -> dict[str, Any] | None:
+        # This snapshot only attests to Bridge's local, settled turn. It grants
+        # no reservation, retry authority, provider status or write guarantee.
+        session = self.sessions.get(task.session_id)
+        if (
+            task.codex_empty_failure_exit is None
+            or task.status != TaskStatus.failed
+            or not task.settled
+            or task.inbox_home != self._inbox_home
+            or not result["persisted"]
+            or result["result_integrity"] != "verified"
+            or result["result_bytes"] != 0
+            or task.files_changed_total
+            or task.files_outside_cwd_total
+            or not task.requested_permission_mode
+            or session is None
+            or not session.native_session_id
+            or session._latest_local_task != task.task_id
+            or session.proc_state != ProcState.idle_unloaded
+            or not self.dispatch_enabled
+            or self._stopping
+            or (self._mxc_root is not None and self._mxc_writes.get(task.session_id) != (not task.readonly))
+        ):
+            return None
+        try:
+            receipt = read_json_strict(receipt_path(task.task_id, self.home), None)
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("native_session_id") != session.native_session_id
+            or any(receipt.get(key) != result.get(key) for key in _RECEIPT_GENERATION_KEYS)
+        ):
+            return None
+        return {
+            "source": "codex_exec_empty_terminal_failure",
+            "original_request_id": next((rid for rid, (_, tid) in self._requests.items() if tid == task.task_id), None),
+            "worker_exit_code": task.codex_empty_failure_exit,
+            "task_id": task.task_id,
+            "session_id": task.session_id,
+            "native_session_id": session.native_session_id,
+            "cwd": task.cwd,
+            "agent": task.agent,
+            "requested_permission_mode": task.requested_permission_mode,
+            "readonly": task.readonly,
+            "model": task.model,
+            "effort": task.effort,
+        }
+
+    def _read_result_artifact(self, task: Task) -> tuple[str, str]:
+        """Verify the original bytes before decoding or serving any page."""
+        path = self._result_file(task)
+        if path is None:
+            return task.result_text, "unavailable"
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return task.result_text, "missing"
+        except OSError as exc:
+            log.warning("could not read full result for task %s: %s", task.task_id, exc)
+            return task.result_text, "unavailable"
+        bound = task.result_bytes is not None or task.result_sha256 is not None
+        if bound and (len(raw) != task.result_bytes or hashlib.sha256(raw).hexdigest() != task.result_sha256):
+            return task.result_text, "mismatch"
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return task.result_text, "mismatch"
+        # New writers preserve original newline bytes. Legacy writers used
+        # text mode; retain the old logical text for their pagination/locator.
+        if not bound:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if task.codex_final and not task.codex_final.matches(text, verified_sha256=task.result_sha256):
+            return task.result_text, "mismatch"
+        return text, "verified" if bound or task.codex_final else "legacy_unverified"
 
     def get_transcript(self, session_id: str, offset: int = 0, limit: int = 50, kinds: list[str] | None = None) -> dict:
         if session_id not in self.sessions and not transcript_path(session_id, self.home).is_file():

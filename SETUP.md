@@ -36,6 +36,54 @@ Terminal receipts are written atomically to `$AGENT_BRIDGE_HOME/receipts/<task_i
 
 For Antigravity, `[agents.antigravity]` accepts `agy_mode` (default `"auto"`), `agy_sandbox` (default `false`), and `skip_permissions` (default `false`). These select CLI flags. `[server] enabled_agents = ["antigravity", "codex"]` can restrict available workers. An empty list exposes all configured workers.
 
+### Result integrity
+
+A new terminal receipt and `get_result` (also returned by `dispatch_ticket`)
+carry `result_bytes` and lowercase `result_sha256` for the file committed to
+that ticket. These describe the original UTF-8 bytes, including empty strings,
+Unicode and original newline bytes. Pending tickets disclose no result. The
+receipt records the expected values at settlement; `get_result` compares the
+whole file with those values before returning a page. Use all pages from the
+same task and fingerprint. Concatenate the text exactly, UTF-8 encode it, then
+check the byte count and digest. Cursor offsets are Unicode character offsets.
+`result_complete=true` attests to the stored artifact, so keep reading while
+`has_more=true` to complete collection.
+
+| `result_integrity` | What the caller received |
+| --- | --- |
+| `verified` | A slice of an intact original result. The recorded task status still determines success. |
+| `legacy_unverified` | A slice of the historical file without a recorded fingerprint. Both fingerprint fields are null. |
+| `missing` / `mismatch` / `unavailable` | The available state text only. Treat it as partial. If present, the fingerprint describes the original file, never this state text. |
+
+Existing Codex final-answer range evidence remains separate. Older files with
+a valid Codex range locator can still verify against the locator's original
+full-result digest. Their generic fingerprint fields remain null.
+
+### Read-only dispatch
+
+1. Explicitly set the top-level Boolean `readonly` on `dispatch_task` or
+   `dispatch_ticket`. Codex `true` requests OS-enforced read-only with approvals
+   disabled on Windows MXC. An unsupported or rejected launch stops the ticket.
+2. Antigravity and other non-Codex protocols refuse `true` before dispatch.
+   Use `false` for a contractual review only on a new ticket that explicitly
+   accepts this host-verified boundary. Keep OS read-only when the user requires it.
+3. Freeze a fixed-revision disposable copy for the ticket. Keep the worker
+   away from the original workspace.
+4. Exclude `.git`, linked Git metadata, reparse points, hard links and any
+   path that can write through to the original or another workspace.
+5. Set an empty write set inside and outside the copy. No file reports,
+   builds, commits or auxiliary writes are permitted by the ticket.
+6. Require findings in the final response only.
+7. At the host, compare complete before/after manifests and per-file SHA-256,
+   including ignored, added and deleted files. Use Bridge's
+   `snapshot_workspace` evidence as a supplementary check. An `unavailable`
+   snapshot does not override a complete, unchanged host manifest.
+8. Stop acceptance on a difference, an observed outside effect or missing
+   host evidence. Keep the original result and evidence. Do not re-submit the
+   rejected or uncertain request in another form. A zero net difference shows
+   the observed end state only. Temporary writes and effects outside the
+   observed boundaries remain unproven. OS enforcement requires separate proof.
+
 ### Antigravity terminal sandbox
 
 Add this under the Antigravity worker configuration in `agents.toml` and
@@ -451,6 +499,19 @@ no_proxy = "localhost,127.0.0.1,::1"
 
 ## Update
 
+Reloaded (0.2.0) is standalone. The optional Skill Forge 1.2.0 · Reloaded
+integration requires HexaHarbor `>=0.2.0,<0.3.0`. Skill Forge standalone has no
+HexaHarbor dependency. Bridge has no dependency on Skill Forge.
+
+Before moving a live coordinator, let current tickets settle and back up its
+configuration, Home, result files, receipts and transcripts without editing
+them. Keep the old runtime and its rollback pointer until the new runtime
+and its tool list are verified. Avoid concurrent writers of different
+versions in one Home. An MXC session cannot migrate to another process or
+workspace for continuation; keep its history and make a separate authorized
+dispatch if further work is needed. Older result files can stay in place.
+Bridge does not generate new integrity evidence for them.
+
 One command, after you close every coordinator that is holding a Bridge instance (Windows will lock the tool exe while one is running):
 
 ```powershell
@@ -498,6 +559,50 @@ A positive `idle_exit_sec` opts into server shutdown after that many seconds wit
 - `stderr_summary`: recognized generic diagnostic phrases only, at most 2048 characters, or `null`. Raw stderr, arbitrary lines, credentials, URLs and local paths are not included. The human-readable `error` is also bounded and common credential fields are redacted.
 
 `failure = null` means no structured evidence is available (including old records, other adapters and interrupted tasks restored after a Bridge restart), not that retrying is safe. Bridge does not automatically replay failed prompts. Even `false` does not prove initialization was side-effect-free. An uncertain dispatch response can be retried with its original `request_id`; replaying that ID retrieves the same retained task, not a fresh execution of a failed task. `available` still describes command resolution, not authentication or session health.
+
+### Manual recovery after 429
+
+Decide on a recovery only when all five gates are supported for the exact
+failed ticket. An MCP wait timeout, a tool error, free-text `429` or a quota
+warning establishes none of these gates.
+
+| Gate | Evidence and owner |
+| --- | --- |
+| Transient upstream rate limit | The trusted host correlates a structured upstream HTTP 429 with this attempt and verifies a transient limit. Exhausted quota, authentication, policy, approvals, ordinary tool failures and unknown causes stop recovery. |
+| Durable failed turn and worker exit | Bridge supplies `get_result.retry_evidence` only after it observed an exact empty Codex exec failure stream, a nonzero worker exit and the durable failed result and receipt. The live local session must still be idle. |
+| No side effects | The Bridge result must certify an empty artifact and have no observed task file changes. The host independently checks complete activity records for tools, deliveries and writes inside and outside the workspace. A caller assertion, empty text, or a net workspace snapshot alone is insufficient. |
+| Same resumable identity | Bridge checks the latest local ticket and live session binding. The host independently verifies the original executable/account, project/workspace, requested and actual permission boundaries, native thread and live coordinator. A missing native ID, a changed or inaccessible binding, or a process-restarted MXC route stops recovery. |
+| Budget and timing | The host records the original-to-new correlation and reserves one attempt durably before dispatch, then verifies remaining attempts and time, the absolute deadline and the upstream cooldown. An unknown reservation or outcome is not another attempt. |
+
+Python hosts can call
+`agent_bridge.empty_turn_recovery.empty_turn_recovery_blocks(result, host, now=...)`
+using the genuine `get_result` and records verified by their own trusted
+systems. It returns failed gate names, with an empty tuple allowing a manual
+decision. It does not fetch or authenticate external records. Do not feed it
+unverified model output or hand-entered statements. Each of the four `host`
+records carries the same `task_id`, `session_id` and `native_session_id` from
+the correlated record and an `evidence_ref` to its independent evidence:
+
+- `provider` has `source=upstream_response`, numeric `http_status=429`,
+  `classification=transient_rate_limit` and timezone-aware ISO `retry_not_before`.
+- `activity` has `source=complete_host_activity_audit` and integer counts
+  `tool_starts`, `deliveries`, `writes`, each verified as zero over the complete
+  attempt. Unknown counts or incomplete observation stop recovery.
+- `route` has `source=live_host_binding`,
+  `owner_and_native_thread=same_and_resumable` and fields that match Bridge
+  `retry_evidence` for `agent`, `cwd`, `requested_permission_mode`, `readonly`,
+  `model` and `effort`. Only use this source after independently verifying the
+  binding, including effective launcher and permissions.
+- `debit` has `state=durably_reserved`, integer `attempts_before`,
+  `attempts_after`, `attempt_limit`, ISO `deadline` with offset, positive
+  `minimum_window_sec` and the different canonical UUID `new_request_id`.
+
+Revalidate at dispatch time. A retained identical UUID and original arguments
+retrieve the same task. An authorized recovery is a separate request with its
+own pre-debited UUID and the original session, and the host records the
+original task ID. Bridge does not schedule, reserve, claim, acknowledge or
+dispatch a retry. The checks provide neither distributed atomicity nor an
+exactly-once execution guarantee.
 
 ## Remaining quota in `list_agents`
 
@@ -599,7 +704,7 @@ If a worker is missing, `list_agents` reports `available: false` and the coordin
 The coordinator can pin a worker model and thinking intensity on `dispatch_task`:
 
 ```text
-dispatch_task(agent="antigravity", model="gemini-3.7-flash", effort="low", ...)
+dispatch_task(agent="antigravity", model="gemini-3.7-flash", effort="low", readonly=False, ...)
 ```
 
 `agy models` lists slugs such as `gemini-3.7-flash-low`. Either pass that full slug, or pass the family plus `effort=off|low|medium|high|xhigh|max` (`off` maps to `low`; `xhigh` is independent of `max` and supported on `antigravity` and `codex`). New agy sessions reuse the existing Antigravity project whose folder is the cwd via `--project <id>` (creating one with `--new-project` only if none exists), plus `--add-dir <cwd>`, so work stays in the requested repo, not `~\.gemini\antigravity-cli\scratch`. Grok accepts a `grok models` slug plus `effort=off|low|medium|high|max` (`off` maps to Grok `none`, `max` to Grok `xhigh`). Grok `/new` still starts on the campaign default (currently grok-4.6 xhigh); Bridge calls `session/setModel` after the session exists. Accept Grok model selection from `get_result.observed_model` (Grok `turn_started.model_id`), not from the worker quoting `You are Grok 4.6`. Kimi accepts one of the slugs its own session advertises (`kimi-code/k3`, `kimi-code/k3-256k`, `kimi-code/kimi-for-coding`, ...) plus `effort=off|low|medium|high|max`. OpenCode accepts a `provider/model` slug the session advertises plus the same five effort tokens mapped onto that model's variants. DSH accepts `model="deepseek-official/deepseek-v4-flash"` and `effort=low|high|max`. Changing DSH model/effort on an existing session respawns the process. Claude Code accepts a slug the session advertises (`sonnet`, `opus`, `haiku`, or a full id) plus `effort=off|low|medium|high|max` mapped onto that model's levels (`off` → `default`, `max` → `xhigh` unless the session lists `max`). Codex CLI accepts a Codex slug plus `effort=off|low|medium|high|max` (`off` → `none`). Bridge runs `codex exec --json` with the prompt on stdin and `--approve-for-me` by default. Devin CLI accepts a model id the session advertises (`swe-1-7-medium`, `claude-opus-5-high`, …); the level is part of the id and `effort` is ignored with a warning.
@@ -668,7 +773,7 @@ embedded credentials or query strings.
 
 Bridge drives Desktop-bundled or PATH `codex` through `codex exec --json`. It does not open ChatGPT.exe. Discovery order: `CODEX_CLI_PATH` (env or `$CODEX_HOME/config.toml` / `~/.codex/config.toml`), then `%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<hash>\\codex.exe` (newest mtime among binaries that pass `exec --help` capability checks), then PATH `codex`.
 
-Login stays in `$CODEX_HOME` when set, otherwise `~/.codex`. `--ignore-user-config` skips Desktop `config.toml` (MCP / Computer Use), and Bridge adds `-c cli_auth_credentials_store="auto"` so ChatGPT login still resolves from keyring or `auth.json`. Project `.codex/config.toml` and project hooks/rules normally do not load, because Codex reads project trust from the user config this flag skips; `AGENTS.md` and rules under `$CODEX_HOME/rules` still apply. Bridge inherits `CODEX_HOME` so a custom home used by Desktop is visible to the worker.
+Login stays in `$CODEX_HOME` when set, otherwise `~/.codex`. `--ignore-user-config` skips Desktop `config.toml` (MCP / Computer Use), and Bridge adds `-c cli_auth_credentials_store="auto"` so ChatGPT login still resolves from keyring or `auth.json`. Project `.codex/config.toml` and project hooks/rules normally do not load, because Codex reads project trust from the user config this flag skips; `AGENTS.md` and rules under `$CODEX_HOME/rules` still apply. Ordinary launches inherit `CODEX_HOME`. Controlled MXC writes set it and `CODEX_SQLITE_HOME` to the dedicated startup Codex home in the final worker environment. If a deny policy removes either variable, launch stops.
 
 `[agents.codex] config_overrides` adds raw `codex exec -c <item>` pairs — for settings `--ignore-user-config` would skip, e.g. a custom model provider. The block below merges field-wise into the bundled codex entry, so only `config_overrides` is needed:
 
@@ -698,7 +803,7 @@ home. Keep the gateway, proxy, gateway file, worker homes and launch roots
 as configured. Example for two separate `agents.toml` overlays:
 
 ```toml
-# .agent-bridge-mxc-s4/agents.toml (controlled coordinator, four exact write roots)
+# .agent-bridge-mxc-example/agents.toml (controlled coordinator, four exact write roots)
 [agents.codex]
 codex_windows_store = true
 # Keep the dedicated absolute codex_gateway_path and codex_gateway_passthrough = true.

@@ -321,13 +321,24 @@ class CodexAdapter(Adapter):
             scope.verify(workspace)
             temp = tempfile.mkdtemp(prefix=".bridge-tmp-", dir=workspace)
             leaf = workspace, Path(temp), _direct_directory(Path(temp))
-            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
+            # Use the trusted startup selection at the last configuration
+            # layer. The ordinary Codex route retains its existing environment.
+            for key in list(env):
+                if key.upper() in {"CODEX_HOME", "CODEX_SQLITE_HOME"}:
+                    del env[key]
+            env.update(
+                CODEX_HOME=str(scope.codex_home),
+                CODEX_SQLITE_HOME=str(scope.codex_home),
+                TEMP=temp,
+                TMP=temp,
+                TMPDIR=temp,
+            )
         spawning = False
         try:
             env = self._enforce_spawn_env(env)
             if scope is not None and (
                 not parent_context_is_worker(env)
-                or Path(env.get("CODEX_HOME", "")) != scope.codex_home
+                or any(Path(env.get(key, "")) != scope.codex_home for key in ("CODEX_HOME", "CODEX_SQLITE_HOME"))
                 or any(env.get(key) != temp for key in ("TMP", "TEMP", "TMPDIR"))
             ):
                 raise ValueError("MXC requires worker context, dedicated Codex Home and ticket temporary directory")
@@ -536,6 +547,9 @@ class CodexAdapter(Adapter):
                     ),
                 ),
                 codex_final=state.final_source(task.task_id, task.session_id, text) if partial else None,
+                codex_empty_failure_exit=state.empty_failure_exit(proc.returncode)
+                if stop_reason == "error" and not stderr_tail and not stderr_clipped
+                else None,
                 codex_commands=state.command_summary(task.task_id, task.session_id),
                 files_changed=sorted(state.files),
                 stop_reason=stop_reason,

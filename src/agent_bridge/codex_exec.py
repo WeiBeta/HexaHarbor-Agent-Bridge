@@ -560,11 +560,17 @@ def _command_issue(item: dict[str, Any], event_index: int) -> CodexCommandIssue:
     return CodexCommandIssue(event_index=event_index, kind="unknown", exit_code=code)
 
 
+# Only this complete CLI frame sequence can contribute empty-turn evidence.
+# Even this sequence does not identify a provider status or prove no side effects.
+_EMPTY_FAILURE_FRAMES = ("thread.started", "turn.started", "turn.failed")
+
+
 class CodexTurnState:
     def __init__(self) -> None:
         self.thread_id: str | None = None
         self.thread_conflict = False
         self.event_index = 0
+        self.empty_failure_shape = True
         self.thread_started = False
         self.turn_started = False
         self.turn_id: str | None = None
@@ -634,6 +640,24 @@ class CodexTurnState:
             and not self.turn_completed
             and not self.turn_failed
         )
+
+    def empty_failure_exit(self, returncode: int | None) -> int | None:
+        if (
+            self.empty_failure_shape
+            and self.event_index == len(_EMPTY_FAILURE_FRAMES)
+            and self.turn_failed
+            and not self.thread_conflict
+            and not self.multiple_turns
+            and not self.duplicate_keys
+            and not self.source_incomplete
+            and not self.frame_loss
+            and not self.issues
+            and _codex_thread_key(self.thread_id) is not None
+            and type(returncode) is int
+            and returncode > 0
+        ):
+            return returncode
+        return None
 
     def matches_thread(self, echoed: object) -> bool:
         if not self.thread_id:
@@ -735,15 +759,6 @@ class CodexTurnState:
         size = len(self.agent_messages[index])
         if not aggregate.startswith(self.agent_messages[index], start):
             return None
-        # Mirror read_text() on the already existing artifact; keep the legacy
-        # aggregate exactly as it was passed to the writer.
-        normalized = aggregate
-        if os.linesep == "\n":
-            # An earlier message may end in CR just before the separator's LF.
-            size -= aggregate.count("\r\n", start, start + size)
-            start -= aggregate.count("\r\n", 0, start)
-            normalized = aggregate.replace("\r\n", "\n")
-        normalized = normalized.replace("\r", "\n")
         return CodexFinalAnswer(
             task_id=task_id,
             session_id=session_id,
@@ -751,8 +766,8 @@ class CodexTurnState:
             item_id=item_id,
             result_offset=start,
             chars=size,
-            result_sha256=CodexFinalAnswer.digest(normalized),
-            sha256=CodexFinalAnswer.digest(normalized, start, start + size),
+            result_sha256=CodexFinalAnswer.digest(aggregate),
+            sha256=CodexFinalAnswer.digest(aggregate, start, start + size),
         )
 
     def command_summary(self, task_id: str, session_id: str) -> CodexCommandSummary | None:
@@ -968,6 +983,24 @@ def apply_codex_event(
         return
     state.event_index += 1
     event_type = str(obj.get("type") or "")
+    if state.empty_failure_shape:
+        index = state.event_index - 1
+        error = obj.get("error")
+        state.empty_failure_shape = (
+            index < len(_EMPTY_FAILURE_FRAMES)
+            and event_type == _EMPTY_FAILURE_FRAMES[index]
+            and not _clipped(obj)
+            and not _unfinished(obj)
+            and (
+                isinstance(error, dict)
+                and set(error) == {"message"}
+                and isinstance(error["message"], str)
+                and bool(error["message"].strip())
+                if event_type == "turn.failed"
+                else error is None
+            )
+            and set(obj) <= {"type", "task_id", "turn_id", "thread_id", "error"}
+        )
     if not event_type:
         state.frame_loss = True
     if "task_id" in obj and obj["task_id"] != task_id:

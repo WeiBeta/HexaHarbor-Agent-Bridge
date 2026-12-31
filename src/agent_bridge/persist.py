@@ -68,11 +68,11 @@ def file_lock(path: Path, *, timeout_sec: float = 5.0) -> Iterator[None]:
             _unlock(handle)
 
 
-def atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str, *, newline: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline=newline)
         os.replace(tmp, path)
     except Exception:
         with contextlib.suppress(OSError):

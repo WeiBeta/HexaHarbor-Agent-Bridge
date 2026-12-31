@@ -811,8 +811,13 @@ async def test_deliver_after_commit_only(bridge_home, tmp_path, monkeypatch):
         assert await asyncio.to_thread(entered.wait, 2)
         await asyncio.sleep(0.05)
         assert not event.is_set() and not watcher.done()
+        pending = await r.get_result(tid)
+        assert not pending["result_complete"] and not pending.get("result_sha256")
+        assert pending.get("result_bytes") is None
         gate.set()
         done = await watcher
+        completed = await r.get_result(tid)
+        assert completed["result_integrity"] == "verified" and completed["result_bytes"] == 2
         assert event.is_set() and done["task_id"] == tid
         await r.ack_task(tid)
         r.save()
@@ -1100,7 +1105,7 @@ def test_exact_version_and_effort():
     from agent_bridge import __version__
     from agent_bridge.models import normalize_effort
 
-    assert __version__ == "0.1.8"
+    assert __version__ == "0.2.0"
     assert normalize_effort("xhigh", agent="codex", allow_xhigh=True) == "xhigh"
 
 
