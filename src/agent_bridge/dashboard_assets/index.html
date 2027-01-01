@@ -475,6 +475,7 @@
               <h2 class="section-title">
                 <span data-i18n="agySlots.title">AGY 槽位轮转与清理</span>
                 <span class="badge" id="agy-slots-state-badge" data-i18n="agySlots.badgeLoading">加载中</span>
+                <span class="badge hidden" id="agy-slots-policy-badge"></span>
                 <span class="badge hidden" id="agy-slots-cleaner-badge"></span>
               </h2>
               <div class="section-sub" data-i18n="agySlots.subtitle">查看每日轮转槽位状态、执行无破坏预演，并对已过冷静期且无活跃会话的槽位执行二次确认清理。</div>
@@ -485,6 +486,26 @@
           </div>
 
           <div id="agy-slots-root"></div>
+        </div>
+
+        <!-- Codex Home Storage Observability (Read-Only) -->
+        <div class="panel ch-storage-panel hidden" id="codex-home-storage-panel" data-readonly="1">
+          <div class="section-head ch-storage-head">
+            <div class="ch-head-text">
+              <h2 class="section-title">
+                <span data-i18n="codexHome.title">Codex Home 存储观测</span>
+                <span class="badge" data-i18n="codexHome.badgeReadOnly">只读</span>
+                <span class="badge" id="codex-home-state-badge" data-i18n="codexHome.badgeLoading">加载中</span>
+              </h2>
+              <div class="section-sub" data-i18n="codexHome.subtitle">只读观测显式登记的 Codex Home 分项容量与趋势、卷余量水位、MXC 非空临时目录残留、热保护索引及 sqlite_home 风险；不含任何删除或释放动作。</div>
+            </div>
+            <div class="inline-actions ch-storage-head-actions">
+              <span class="muted small-note mono" id="codex-home-sampled-at"></span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-codex-home-refresh" data-i18n="codexHome.refreshBtn">刷新观测</button>
+            </div>
+          </div>
+
+          <div id="codex-home-storage-root"></div>
         </div>
 
         <div class="kpi-grid" id="storage-kpis"></div>
