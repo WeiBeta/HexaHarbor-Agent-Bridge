@@ -137,6 +137,18 @@ async function main() {
     return dim;
   };
   const blockCard = '.agy-slot-card[data-slot-name="earlier"]';
+  const emptyHome = '[data-ch-home="blank_home"]';
+  const mixedHome = '[data-ch-home="mixed_home"]';
+  const emptyDetails = emptyHome + " details[data-ch-home-details]";
+  const mixedDetails = mixedHome + " details[data-ch-home-details]";
+  const scopeDetails = panel + " details[data-ch-scope-details]";
+  const stateBadge = mixedHome + ' [data-cat-key="state_sqlite"] .ch-cat-state .badge';
+  const height = () => evaluate("document.querySelector('" + panel + "').getBoundingClientRect().height");
+  const fold = async (selector, open) => {
+    const details = "document.querySelector(" + JSON.stringify(selector) + ")";
+    if (await evaluate(details + ".open") !== open) await click(selector + " > summary");
+    await waitFor(details + ".open === " + open);
+  };
   await control({slots_payload: agy("calendar_day", "blocked"), codex_home_status: 200, codex_home_payload: sample()});
   await cdp("Page.enable");
   await cdp("Runtime.enable");
@@ -153,10 +165,31 @@ async function main() {
   await click('.agy-slot-card[data-slot-name="yesterday"]');
   assert.equal(await evaluate("document.getElementById('btn-agy-preview')?.disabled"), true);
 
-  assert.ok(await evaluate(exists('[data-ch-home="blank_home"] [data-cat-key="sessions"][data-cat-state="zero"]')));
-  assert.ok(await evaluate(exists('[data-ch-home="mixed_home"] [data-cat-key="state_sqlite"][data-cat-state="unknown"]')));
+  const detailStates = await evaluate(
+    "Array.from(document.querySelectorAll('" + panel + " details[data-ch-home-details], " +
+    panel + " details[data-ch-scope-details]'), el => el.open)"
+  );
+  assert.deepEqual(detailStates, [false, false, false]);
+  assert.ok(await evaluate(exists(emptyHome + ' [data-trend-delta="empty"]')));
+  const compactHeight = await height();
+  await fold(emptyDetails, true);
+  assert.ok(await evaluate(exists(emptyDetails + '[open] [data-cat-key="sessions"][data-cat-state="zero"]')));
+  const noTrend = await evaluate("document.querySelector(" + JSON.stringify(emptyDetails + " [data-ch-trend]") +
+    ").textContent");
+  assert.ok(noTrend.includes("暂无趋势样本"));
+  assert.ok(await evaluate(exists(emptyDetails + ' [data-trend-points="0"]')));
+  assert.equal(await evaluate("document.querySelector(" + JSON.stringify(emptyDetails + ' [data-trend-bars]') + ") !== null"), false);
+  await fold(emptyDetails, false);
+  await fold(mixedDetails, true);
+  const expandedHeight = await height();
+  assert.ok(expandedHeight > compactHeight + 60, JSON.stringify({compactHeight, expandedHeight}));
+  assert.ok(await evaluate(exists(mixedDetails + '[open] [data-cat-key="state_sqlite"][data-cat-state="unknown"]')));
   assert.ok(await evaluate(exists('[data-trend-date="2027-01-01"][data-value-kind="zero"]')));
   assert.ok(await evaluate(exists('[data-trend-date="2027-01-02"][data-value-kind="missing"]')));
+  await fold(mixedDetails, false);
+  await fold(scopeDetails, true);
+  assert.ok(await evaluate(exists(scopeDetails + "[open]")));
+  await fold(scopeDetails, false);
   assert.ok(await evaluate(exists('[data-ch-volume="offline"][data-ch-volume-state="unknown"]')));
   assert.ok(await evaluate(exists('[data-ch-mxc-ws="sample"] [data-value-kind="numeric"]')));
   assert.ok(await evaluate(exists('[data-ch-sqlite-home="conflict"]')));
@@ -165,7 +198,8 @@ async function main() {
   assert.strictEqual(await evaluate("document.querySelector('" + panel + "').getAttribute('data-readonly')"), "1");
 
   const dims = {};
-  for (const [locale, label] of [["zh", "Codex Home 存储观测"], ["en", "Codex Home Storage Observability"]]) {
+  let unavailable;
+  for (const [locale, label] of [["zh", "Codex Home 存储观测"], ["en", "Codex Home Storage"]]) {
     if (locale === "en") {
       await click("#btn-lang-en");
       await waitFor('document.documentElement.lang === "en"');
@@ -178,12 +212,36 @@ async function main() {
       dims[locale + viewport] = [await geometry(panel, viewport), await geometry("#agy-slots-panel", viewport)];
       await screenshot(panel, locale + "-" + viewport + "-storage");
       await screenshot("#agy-slots-panel", locale + "-" + viewport + "-agy");
+      await fold(mixedDetails, true);
+      await geometry(panel, viewport);
+      if (locale === "en" && viewport === 1280) {
+        unavailable = await evaluate("(() => {" +
+          " const badge = document.querySelector(" + JSON.stringify(stateBadge) + ");" +
+          " const label = document.createRange(); label.selectNodeContents(badge);" +
+          " const text = label.getBoundingClientRect(); const cell = badge.parentElement.getBoundingClientRect();" +
+          " return { text: badge.textContent.trim(), lines: label.getClientRects().length," +
+          "   visible: text.height > 0 && text.left >= cell.left && text.right <= cell.right + 1 }; })()");
+        assert.deepEqual(unavailable, {text: "Unavailable", lines: 1, visible: true});
+        await screenshot(mixedDetails + " [data-ch-categories]", "en-1280-storage-expanded-unavailable");
+      }
+      await fold(mixedDetails, false);
     }
   }
   await click("#btn-theme");
   await waitFor('document.documentElement.getAttribute("data-theme") === "light"');
   dims.en375light = [await geometry(panel, 375), await geometry("#agy-slots-panel", 375)];
   await screenshot(panel, "en-375-storage-light");
+  await fold(emptyDetails, true);
+  await geometry(panel, 375);
+  await fold(emptyDetails, false);
+  await width(1280);
+  dims.en1280light = [await geometry(panel, 1280), await geometry("#agy-slots-panel", 1280)];
+  await click("#btn-lang-zh");
+  await waitFor('document.documentElement.lang === "zh-CN"');
+  dims.zh1280light = [await geometry(panel, 1280), await geometry("#agy-slots-panel", 1280)];
+  await screenshot(panel, "zh-1280-storage-light");
+  await width(375);
+  dims.zh375light = [await geometry(panel, 375), await geometry("#agy-slots-panel", 375)];
 
   await control({slots_payload: agy("grace_hours", "unknown"), clear_requests: true});
   await click("#btn-agy-slots-refresh");
@@ -199,6 +257,20 @@ async function main() {
   await waitFor(exists(slotRoot + " [data-agy-cleanup-disabled-banner]"));
   assert.equal(await evaluate("document.getElementById('btn-agy-preview')?.disabled"), true);
 
+  const legacy = agy("grace_hours", "blocked");
+  delete legacy.rotation_policy;
+  for (const slot of legacy.slots) {
+    delete slot.slot_role;
+    delete slot.cleanup_readiness;
+    delete slot.cleanup_block_reasons;
+  }
+  await control({slots_payload: legacy});
+  await click("#btn-agy-slots-refresh");
+  await waitFor("!document.querySelector('" + slotRoot + " [data-agy-slot-contract]')");
+  await click('.agy-slot-card[data-slot-name="yesterday"]');
+  assert.equal(await evaluate("document.getElementById('btn-agy-preview')?.disabled"), false);
+  assert.equal(await evaluate("document.getElementById('btn-agy-live-open')?.disabled"), true);
+
   await control({codex_home_status: 503, codex_home_payload: {ok: false, error: "placeholder"}});
   await click("#btn-codex-home-refresh");
   await waitFor(exists(panel + '[data-ch-state="error"]'));
@@ -212,7 +284,9 @@ async function main() {
   assert.ok(observed.some(call => call.path === storagePath && call.method === "GET"));
   assert.ok(observed.filter(call => call.path === storagePath).every(call => call.method === "GET"));
   assert.ok(observed.every(call => call.method === "GET"), JSON.stringify(observed));
-  console.log(JSON.stringify({dims, checks: ["dual-language", "themes", "zero/missing", "read-only", "hourly", "guarded", "legacy-404", "503"]}));
+  console.log(JSON.stringify({dims, compactHeight, expandedHeight, unavailable,
+    checks: ["dual-language", "themes", "collapsed-details", "zero/missing", "empty-trend",
+      "read-only", "hourly", "guarded", "legacy-fields", "legacy-404", "503"]}));
   ws.close();
 }
 
@@ -242,7 +316,7 @@ def test_codex_home_and_slot_readiness_in_isolated_browser(tmp_path, chromium_la
         )
         assert run.returncode == 0, f"Isolated browser checks failed:\n{run.stdout}\n{run.stderr}"
         result = json.loads(run.stdout)
-        assert len(result["dims"]) == 5
+        assert len(result["dims"]) == 8
         (output / "layout.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     finally:
         server.shutdown()
