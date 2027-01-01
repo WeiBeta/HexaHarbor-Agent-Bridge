@@ -456,7 +456,6 @@ async def test_agy_child_alone_disables_swarm_rules(tmp_path, monkeypatch, profi
         session.agy_project_id = slot.project_id
         if not native:
             adapter.agent.agy_slots.enabled = True
-            adapter._prepared_session_id = session.session_id
 
         async def checkpoint(*args):
             checkpoints.append(True)

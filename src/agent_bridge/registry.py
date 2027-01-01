@@ -586,8 +586,7 @@ class Registry:
                         validate_slot_state(disk)
                     if not isinstance(disk, dict):
                         disk = {}
-                    # A retry of an empty binding can switch projects or opt out
-                    # of rotation. The state lock still orders it against release.
+                    # The state lock orders an admitted bound retry against release.
                     pending_sessions = {
                         row["session_id"]
                         for row in own["tasks"]
@@ -1348,15 +1347,8 @@ class Registry:
         # admission can reload the config while this session's worker is starting.
         adapter = self._adapter_for(session)
         adapter.agent = agent
-        if not agent.agy_slots.enabled:
-            if not session.native_session_id:
-                # Opted-out retries use cwd, but a previously bound retry must
-                # still win the durable state merge against an explicit release.
-                was_bound = session.agy_project_id is not None
-                session.agy_slot = session.agy_project_id = None
-                return was_bound
-            if session.agy_slot is None and session.agy_project_id is None:
-                return False
+        if not agent.agy_slots.enabled and session.agy_slot is None and session.agy_project_id is None:
+            return False
 
         prepared = session.model_copy()
         try:
@@ -1632,7 +1624,10 @@ class Registry:
                     if not isinstance(adapter, CodexAdapter) or not adapter.bound_to_mxc(self._mxc_root):
                         raise ValueError("MXC requires the controlled Codex adapter")
                     self._mxc_root.verify(Path(task.cwd))
-            if not session.agy_project_id:
+            if agent_cfg.protocol == "agy":
+                if adapter.agent.agy_slots.enabled and not (session.agy_project_id or session.native_session_id):
+                    raise SlotGuardError("AGY worker has no persisted slot binding")
+            else:
                 adapter.prepare_turn(session)
             mark_worker_activity(session.session_id, self.home)
             if not task.readonly:

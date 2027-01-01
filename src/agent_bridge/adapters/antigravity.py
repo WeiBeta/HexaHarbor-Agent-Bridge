@@ -27,7 +27,7 @@ from agent_bridge.agy_slots import (
     require_empty_project,
     select_active_slot,
 )
-from agent_bridge.config import AgentConfig
+from agent_bridge.config import AgentConfig, AgySlotSpec
 from agent_bridge.diagnostics import redact_diagnostic
 from agent_bridge.models import Session, Task, TaskFailure, TurnResult, agy_effort
 from agent_bridge.processes import (
@@ -328,38 +328,42 @@ class AgyAdapter(Adapter):
         # Stopping the process makes agy stdout hit EOF, which is otherwise
         # indistinguishable from a normal end of stream.
         self._cancelled: set[str] = set()
-        self._prepared_session_id: str | None = None
         self.persist_checkpoint: Callable[[Session, Task, str | None], Awaitable[bool]] | None = None
 
     def prepare_turn(self, session: Session) -> None:
-        if not session.native_session_id and self.agent.agy_slots.enabled:
-            slot = select_active_slot(self.agent.agy_slots)
+        config = self.agent.agy_slots
+        slot = bound_slot(session, config)
+        if slot is None and not session.native_session_id and config.enabled:
+            slot = select_active_slot(config)
             if slot is None:
                 raise ValueError("no active AGY slot")
             require_empty_project(slot, agy_projects_dir())
             session.agy_slot, session.agy_project_id = slot.name, slot.project_id
-            self._prepared_session_id = session.session_id
+        elif slot is not None:
+            self._verify_bound_project(session, slot)
+
+    def _verify_bound_project(self, session: Session, slot: AgySlotSpec) -> None:
+        config = self.agent.agy_slots
+        require_empty_project(
+            slot,
+            agy_projects_dir(),
+            resume_id_after_opt_out=(
+                session.native_session_id if not config.enabled or slot not in config.slots else None
+            ),
+        )
 
     async def ensure_session(self, session: Session) -> None:
         return None
 
     def _build_cmd(self, session: Session, task: Task) -> list[str]:
-        if not session.native_session_id and self.agent.agy_slots.enabled:
-            if self._prepared_session_id != session.session_id:
-                self.prepare_turn(session)
-            # Consume this attempt before command resolution or any spawn can fail.
-            self._prepared_session_id = None
         slot = bound_slot(session, self.agent.agy_slots)
         if slot is not None:
-            require_empty_project(
-                slot,
-                agy_projects_dir(),
-                resume_id_after_opt_out=(
-                    session.native_session_id
-                    if not self.agent.agy_slots.enabled or slot not in self.agent.agy_slots.slots
-                    else None
-                ),
-            )
+            self._verify_bound_project(session, slot)
+        elif not session.native_session_id and self.agent.agy_slots.enabled:
+            # The Registry normally binds under admission before startup. Keep
+            # the direct adapter contract for callers preparing their own turn.
+            self.prepare_turn(session)
+            slot = bound_slot(session, self.agent.agy_slots)
         fallbacks = [*self.agent.fallback_commands, *discovered_agy_commands()]
         cmd = resolve_command(self.agent.command, fallbacks)
         if self.agent.agy_shell_sandbox:
@@ -382,10 +386,10 @@ class AgyAdapter(Adapter):
         if session.native_session_id:
             cmd += ["--conversation", session.native_session_id]
         else:
-            if self.agent.agy_slots.enabled:
-                if slot is None:
-                    raise ValueError("AGY session has no slot binding")
+            if slot is not None:
                 cmd += ["--project", slot.project_id]
+            elif self.agent.agy_slots.enabled:
+                raise ValueError("AGY session has no slot binding")
             else:
                 # Reuse the cwd's existing project so each dispatch does not add a
                 # duplicate to Antigravity's project list; --new-project only when none exists.
@@ -421,8 +425,7 @@ class AgyAdapter(Adapter):
                     tail = f"{tail}\n{text}"[-STDERR_TAIL_LIMIT:]
         except (ValueError, OSError):
             log.warning(
-                "stderr drain aborted for %s (line over %s MiB or stream closed); "
-                "later stderr evidence is lost",
+                "stderr drain aborted for %s (line over %s MiB or stream closed); later stderr evidence is lost",
                 session_id,
                 STDIO_LIMIT // (1024 * 1024),
                 exc_info=True,

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import psutil
 import pytest
@@ -72,13 +74,19 @@ def _three_slot_cfg(**overrides: Any) -> AgySlotConfig:
 
 
 def _write_slot_overlay(
-    home: Path, *, enabled: bool = True, grace_hours: int = 24, cleaner_mode: str = "cli_run_command"
+    home: Path,
+    *,
+    enabled: bool = True,
+    grace_hours: int = 24,
+    cleaner_mode: str = "cli_run_command",
+    rotation_policy: str = "grace_hours",
 ) -> None:
     home.mkdir(parents=True, exist_ok=True)
     toml = f"""
 [agents.antigravity.agy_slots]
 enabled = {"true" if enabled else "false"}
 rotation_tz = "+08:00"
+rotation_policy = "{rotation_policy}"
 grace_hours = {grace_hours}
 cleaner_mode = "{cleaner_mode}"
 cleaner_model = "gemini-3.8-flash-low"
@@ -302,6 +310,245 @@ def test_midnight_rotation_2_slots_alternates_daily():
     assert d1 is not None and d2 is not None and d3 is not None
     assert d1.name != d2.name
     assert d1.name == d3.name
+
+
+CALENDAR_MONDAY = datetime(2027, 1, 11, tzinfo=timezone(timedelta(hours=8)))
+
+
+async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, monkeypatch):
+    from agent_bridge.models import TurnResult
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    _write_slot_overlay(home, rotation_policy="calendar_day")
+    tuesday = CALENDAR_MONDAY + timedelta(days=1)
+    clock = tuesday - timedelta(seconds=1)
+    launched = []
+    monkeypatch.setattr(
+        "agent_bridge.adapters.antigravity.select_active_slot", lambda cfg: select_active_slot(cfg, now=clock)
+    )
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["fixture"])
+
+    async def run(self, session, task):
+        nonlocal clock
+        clock = tuesday + timedelta(seconds=2)
+        disk = json.loads(state_path(home).read_bytes())
+        saved = next(row for row in disk["sessions"] if row["session_id"] == session.session_id)
+        argv = AgyAdapter(self.agent, home)._build_cmd(session, task)
+        launched.append((saved["agy_project_id"], argv[argv.index("--project") + 1]))
+        return TurnResult(text="fixture", native_session_id=f"conv-{len(launched)}")
+
+    monkeypatch.setattr(AgyAdapter, "run_turn", run)
+    reg = Registry(home, load_config(home), runtime_context="coordinator")
+    await reg.start()
+    try:
+        ticket = await reg.dispatch_task("antigravity", "fixture", str(home), user_requested=True)
+        await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        rows = {row["name"]: row for row in overview(home, tuesday)["slots"]}
+        assert {name: row["slot_role"] for name, row in rows.items()} == {
+            SLOT_A.name: "protected_yesterday",
+            SLOT_B.name: "active_today",
+            SLOT_C.name: "cleanup_eligible",
+        }
+        clock = tuesday
+        ticket = await reg.dispatch_task("antigravity", "fixture", str(home), user_requested=True)
+        await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        assert launched == [(SLOT_A.project_id,) * 2, (SLOT_B.project_id,) * 2]
+    finally:
+        await reg.stop()
+
+
+@pytest.mark.parametrize("blocker", ["recent", "queued", "running", "worker"])
+def test_calendar_role_does_not_release_protected_objects(enabled_home, monkeypatch, blocker):
+    from agent_bridge.paths import pids_path
+
+    home = enabled_home
+    _write_slot_overlay(home, rotation_policy="calendar_day")
+    wednesday = CALENDAR_MONDAY + timedelta(days=2, hours=9)
+    item = idle_binding(home, SLOT_A, "fixture-cid")
+    tasks = []
+    if blocker == "recent":
+        item["last_active_at"] = (wednesday - timedelta(hours=15)).isoformat()
+    elif blocker == "worker":
+        atomic_write_json(pids_path(home), {item["session_id"]: {"pid": 505, "create_time": 123.0}})
+        monkeypatch.setattr(
+            agy_slots.psutil, "Process", lambda pid: SimpleNamespace(is_running=lambda: True, create_time=lambda: 123.0)
+        )
+    else:
+        tasks = [
+            Task(
+                task_id="test",
+                session_id=item["session_id"],
+                agent="antigravity",
+                message="fixture",
+                cwd=str(home),
+                status=blocker,
+            ).model_dump(mode="json")
+        ]
+    atomic_write_json(state_path(home), {"sessions": [item], "tasks": tasks})
+    [row] = [row for row in overview(home, wednesday)["slots"] if row["name"] == SLOT_A.name]
+    assert row["slot_role"] == "cleanup_eligible"
+    assert row["cleanup_readiness"] == "blocked"
+    assert row["cleanup_block_reasons"] == [
+        {"recent": "object_protected", "queued": "active_task", "running": "active_task", "worker": "worker_active"}[
+            blocker
+        ]
+    ]
+    with pytest.raises(SlotCleanupConflictError, match="blocked"):
+        cleanup_agy_slot(
+            home, SLOT_A.name, dry_run=False, confirm=SLOT_A.name, now=wednesday, cleaner_runner=unexpected_runner
+        )
+    assert json.loads(state_path(home).read_bytes())["sessions"] == [item]
+
+
+def test_calendar_preview_stops_at_new_roles(enabled_home):
+    home = enabled_home
+    _write_slot_overlay(home, rotation_policy="calendar_day")
+    wednesday = CALENDAR_MONDAY + timedelta(days=2)
+    preview = cleanup_agy_slot(
+        home,
+        SLOT_C.name,
+        dry_run=True,
+        now=wednesday - timedelta(minutes=5),
+        cleaner_runner=lambda *_a, **_kw: CleanerExecutionResult(
+            True, checked=1, would_delete=1, would_delete_ids=("old",), eligible_ids=("old",)
+        ),
+    )
+    assert preview["slot_status"] == "releasable"
+    with pytest.raises(SlotCleanupConflictError, match="active"):
+        cleanup_agy_slot(
+            home,
+            SLOT_C.name,
+            dry_run=True,
+            now=wednesday,
+            cleaner_runner=unexpected_runner,
+        )
+    with pytest.raises(SlotCleanupConflictError, match="active"):
+        cleanup_agy_slot(
+            home,
+            SLOT_C.name,
+            dry_run=False,
+            confirm=SLOT_C.name,
+            preview_operation_id=preview["operation_id"],
+            now=wednesday + timedelta(minutes=5),
+            cleaner_runner=unexpected_runner,
+        )
+
+
+async def test_calendar_reopen_skips_missed_days_without_reassigning_a_binding(enabled_home, monkeypatch):
+    from agent_bridge.models import TurnResult
+    from agent_bridge.registry import Registry
+
+    home = enabled_home
+    _write_slot_overlay(home, rotation_policy="calendar_day")
+    clock = CALENDAR_MONDAY
+    monkeypatch.setattr(
+        "agent_bridge.adapters.antigravity.select_active_slot", lambda cfg: select_active_slot(cfg, now=clock)
+    )
+    monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["fixture"])
+    commands = []
+
+    async def run(self, session, task):
+        commands.append(self._build_cmd(session, task))
+        return TurnResult(text="fixture", native_session_id=session.native_session_id or f"conv-{len(commands)}")
+
+    monkeypatch.setattr(AgyAdapter, "run_turn", run)
+
+    async def dispatch(session_id=None):
+        reg = Registry(home, load_config(home), runtime_context="coordinator")
+        await reg.start()
+        try:
+            ticket = await reg.dispatch_task(
+                "antigravity", "fixture", str(home), session_id=session_id, user_requested=True
+            )
+            await reg.wait_task(ticket["task_id"], timeout_sec=5)
+            assert reg.tasks[ticket["task_id"]].status is TaskStatus.completed
+            return ticket["session_id"]
+        finally:
+            await reg.stop()
+
+    original_id = await dispatch()
+    clock += timedelta(days=2, hours=9)
+    await dispatch(original_id)
+    await dispatch()
+    assert commands[0][commands[0].index("--project") + 1] == SLOT_A.project_id
+    assert commands[1][commands[1].index("--conversation") + 1] == "conv-1"
+    assert "--project" not in commands[1]
+    assert commands[2][commands[2].index("--project") + 1] == SLOT_C.project_id
+    old = next(s for s in json.loads(state_path(home).read_bytes())["sessions"] if s["session_id"] == original_id)
+    assert old["agy_project_id"] == SLOT_A.project_id
+
+
+@pytest.mark.parametrize(
+    "policy,hours,expected",
+    [
+        ("grace_hours", 12, 24),
+        ("grace_hours", 0, 24),
+        ("grace_hours", 36, 36),
+        ("calendar_day", 36, 36),
+    ],
+)
+def test_empty_idle_cleanup_never_shortens_the_object_cutoff(enabled_home, policy, hours, expected):
+    _write_slot_overlay(enabled_home, rotation_policy=policy, grace_hours=hours)
+    wednesday = CALENDAR_MONDAY + timedelta(days=2, hours=20)
+
+    def cleaner(request, **kw):
+        assert request.cutoff_utc == wednesday.astimezone(UTC) - timedelta(hours=expected)
+        return CleanerExecutionResult(True)
+
+    for dry_run in (True, False):
+        result = cleanup_agy_slot(
+            enabled_home,
+            SLOT_A.name,
+            dry_run=dry_run,
+            confirm=SLOT_A.name,
+            now=wednesday,
+            cleaner_runner=cleaner,
+        )
+        assert result["ok"]
+
+
+def test_calendar_requires_three_slots_and_respects_disabled_cleaner(enabled_home):
+    assert AgySlotConfig(enabled=True, slots=[SLOT_A, SLOT_B]).rotation_policy == "grace_hours"
+    with pytest.raises(ValueError, match="exactly 3 slots"):
+        AgySlotConfig(enabled=True, slots=[SLOT_A, SLOT_B], rotation_policy="calendar_day")
+    _write_slot_overlay(enabled_home, rotation_policy="calendar_day", cleaner_mode="disabled")
+    now = CALENDAR_MONDAY + timedelta(days=2)
+    [row] = [row for row in overview(enabled_home, now)["slots"] if row["name"] == SLOT_A.name]
+    assert row["slot_role"] == "cleanup_eligible" and row["cleanup_readiness"] == "disabled"
+    for dry_run in (True, False):
+        with pytest.raises(SlotConfigError, match="disabled"):
+            cleanup_agy_slot(
+                enabled_home,
+                SLOT_A.name,
+                dry_run=dry_run,
+                confirm=SLOT_A.name,
+                now=now,
+                cleaner_runner=unexpected_runner,
+            )
+
+
+def test_calendar_short_day_uses_local_role_and_elapsed_cutoff(enabled_home, monkeypatch):
+    # A synthetic TZif avoids requiring a Windows time-zone data installation.
+    # On Sunday at 07:00 UTC the offset advances from -05:00 to -04:00.
+    transition = int(datetime(2027, 3, 14, 7, tzinfo=UTC).timestamp())
+    header = b"TZif" + bytes(16) + struct.pack(">6i", 0, 0, 0, 1, 2, 8)
+    body = struct.pack(">iB", transition, 1) + struct.pack(">iBBiBB", -18000, 0, 0, -14400, 1, 4)
+    tz = ZoneInfo.from_file(io.BytesIO(header + body + b"EST\0EDT\0"))
+    monday = datetime(2027, 3, 15, tzinfo=tz)
+    monkeypatch.setattr(agy_slots, "resolve_rotation_timezone", lambda _: tz)
+    _write_slot_overlay(enabled_home, rotation_policy="calendar_day", grace_hours=0)
+    cfg = load_config(enabled_home).get("antigravity").agy_slots
+    _, schedule = compute_slot_schedule(cfg, now=monday)
+    [eligible] = [entry for entry in schedule if entry.role == "cleanup_eligible"]
+    assert not eligible.cooling(monday)
+    assert monday.astimezone(UTC) - eligible.last_active_end.astimezone(UTC) == timedelta(hours=23)
+
+    def preview(request, **kwargs):
+        assert request.cutoff_utc == monday.astimezone(UTC) - timedelta(hours=24)
+        return CleanerExecutionResult(True)
+
+    assert cleanup_agy_slot(enabled_home, eligible.spec.name, dry_run=True, now=monday, cleaner_runner=preview)["ok"]
 
 
 def test_agy_adapter_disabled_matches_v014_behavior(tmp_path: Path, monkeypatch):
@@ -2311,7 +2558,8 @@ async def test_registry_never_runs_unpersisted_slot_turn(enabled_home, monkeypat
         await reg.stop()
 
 
-async def test_pre_spawn_failure_retries_next_day_without_stale_slot(enabled_home, monkeypatch):
+@pytest.mark.parametrize("restart", [False, True])
+async def test_pre_spawn_failure_retries_next_day_with_original_slot(enabled_home, monkeypatch, restart):
     from agent_bridge.models import TurnResult
     from agent_bridge.registry import Registry
 
@@ -2331,6 +2579,11 @@ async def test_pre_spawn_failure_retries_next_day_without_stale_slot(enabled_hom
         session = reg.sessions[first["session_id"]]
         assert reg.tasks[first["task_id"]].status == TaskStatus.failed
         assert session.native_session_id is None and session.agy_project_id == SLOT_A.project_id
+        if restart:
+            await reg.stop()
+            reg = Registry(home, load_config(home), runtime_context="coordinator")
+            await reg.start()
+            session = reg.sessions[first["session_id"]]
         chosen[0] = SLOT_B
         monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["fixture"])
         commands = []
@@ -2345,7 +2598,7 @@ async def test_pre_spawn_failure_retries_next_day_without_stale_slot(enabled_hom
         )
         await reg.wait_task(second["task_id"], timeout_sec=5)
         (cmd,) = commands
-        assert cmd[cmd.index("--project") + 1] == SLOT_B.project_id == session.agy_project_id
+        assert cmd[cmd.index("--project") + 1] == SLOT_A.project_id == session.agy_project_id
     finally:
         await reg.stop()
 

@@ -6,7 +6,7 @@ import re
 import tomllib
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -207,6 +207,7 @@ class AgySlotConfig(BaseModel):
     enabled: bool = False
     slots: list[AgySlotSpec] = Field(default_factory=list)
     rotation_tz: str = "local"
+    rotation_policy: Literal["grace_hours", "calendar_day"] = "grace_hours"
     grace_hours: int = Field(default=24, ge=0)
     quarantine_retention_days: int = Field(default=7, ge=0)
     cleaner_mode: str = "cli_run_command"
@@ -218,6 +219,8 @@ class AgySlotConfig(BaseModel):
     def _validate_slots(self) -> AgySlotConfig:
         self.rotation_tz = (self.rotation_tz or "local").strip() or "local"
         resolve_rotation_timezone(self.rotation_tz)
+        if self.rotation_policy == "calendar_day" and len(self.slots) != 3:
+            raise ValueError("agy_slots.rotation_policy='calendar_day' requires exactly 3 slots")
         mode = (self.cleaner_mode or "").strip().lower()
         if mode not in AGY_CLEANER_MODES:
             raise ValueError(

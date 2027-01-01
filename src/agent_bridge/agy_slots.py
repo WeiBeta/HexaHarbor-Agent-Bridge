@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Literal, Protocol, TypeGuard
 
 import psutil
 
@@ -73,6 +73,16 @@ class SlotTiming:
     cooling_elapsed_hours: float
     grace_remaining_hours: float
     grace_until: datetime | None = None
+    calendar_day: bool = False
+
+    def cooling(self, now: datetime) -> bool:
+        return self.grace_until is not None and now.astimezone(UTC) < self.grace_until
+
+    @property
+    def role(self) -> Literal["active_today", "protected_yesterday", "cleanup_eligible"]:
+        if self.is_active:
+            return "active_today"
+        return "protected_yesterday" if self.days_since_active == 1 else "cleanup_eligible"
 
 
 @dataclass(frozen=True)
@@ -146,12 +156,8 @@ def _ensure_aware(now: datetime | None) -> datetime:
 
 def select_active_slot(slot_cfg: AgySlotConfig, *, now: datetime | None = None) -> AgySlotSpec | None:
     """Return today's active AGY slot according to ``rotation_tz``, or None when disabled."""
-    if not slot_cfg.enabled or not slot_cfg.slots:
-        return None
-    tz = None if slot_cfg.rotation_tz.lower() == "local" else resolve_rotation_timezone(slot_cfg.rotation_tz)
-    local_now = _ensure_aware(now).astimezone(tz)
-    idx = local_now.date().toordinal() % len(slot_cfg.slots)
-    return slot_cfg.slots[idx]
+    _, timings = compute_slot_schedule(slot_cfg, now=now)
+    return next((slot.spec for slot in timings if slot.is_active), None)
 
 
 def compute_slot_schedule(
@@ -168,6 +174,7 @@ def compute_slot_schedule(
     slot_count = len(slot_cfg.slots)
     local_day = local_now.date()
     active_idx = local_day.toordinal() % slot_count
+    calendar_day = slot_cfg.rotation_policy == "calendar_day"
     grace_hours = float(slot_cfg.grace_hours)
     timings: list[SlotTiming] = []
     for idx, spec in enumerate(slot_cfg.slots):
@@ -179,18 +186,21 @@ def compute_slot_schedule(
                     days_since_active=0,
                     last_active_end=None,
                     cooling_elapsed_hours=0.0,
-                    grace_remaining_hours=grace_hours,
+                    grace_remaining_hours=0.0 if calendar_day else grace_hours,
+                    calendar_day=calendar_day,
                 )
             )
             continue
         days_ago = (active_idx - idx) % slot_count
         last_active_day = local_day - timedelta(days=days_ago)
         end_day = last_active_day + timedelta(days=1)
-        last_active_end = datetime(end_day.year, end_day.month, end_day.day, 0, 0, 0, tzinfo=tz)
-        if tz is None:
-            # Resolve the OS offset for that midnight, including historical DST.
-            last_active_end = last_active_end.astimezone()
-        grace_until = last_active_end.astimezone(UTC) + timedelta(hours=slot_cfg.grace_hours)
+        # astimezone() resolves the OS offset at that midnight when using local time.
+        last_active_end = datetime.combine(end_day, datetime.min.time(), tzinfo=tz).astimezone(tz)
+        if calendar_day:
+            eligible_day = last_active_day + timedelta(days=2)
+            grace_until = datetime.combine(eligible_day, datetime.min.time(), tzinfo=tz).astimezone(UTC)
+        else:
+            grace_until = last_active_end.astimezone(UTC) + timedelta(hours=slot_cfg.grace_hours)
         elapsed_hours = max(
             0.0,
             (local_now.astimezone(UTC) - last_active_end.astimezone(UTC)).total_seconds() / 3600.0,
@@ -205,6 +215,7 @@ def compute_slot_schedule(
                 cooling_elapsed_hours=round(elapsed_hours, 3),
                 grace_remaining_hours=remaining_hours,
                 grace_until=grace_until,
+                calendar_day=calendar_day,
             )
         )
     return local_now, timings
@@ -325,6 +336,7 @@ def find_blocking_sessions(
 
 
 def _cleanup_sessions(
+    home: Path,
     spec: AgySlotSpec,
     sessions: Sequence[Session],
     tasks: Sequence[Task],
@@ -333,7 +345,7 @@ def _cleanup_sessions(
     grace_hours: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Separate stale, identifiable bindings from blockers only for confirmed cleanup."""
-    cutoff = now.astimezone(UTC) - timedelta(hours=max(24, grace_hours))
+    cutoff = _object_cutoff(now, grace_hours)
     by_id = {s.session_id: s for s in sessions}
     recent_tasks = {
         task.session_id
@@ -360,7 +372,24 @@ def _cleanup_sessions(
             idle.append(item)
         else:
             blocked.append(item)
-    return blocked, idle
+    if not idle:
+        return blocked, idle
+    workers = _worker_registrations(home)
+    verified_idle = []
+    for item in idle:
+        sid = item["session_id"]
+        presence = (
+            _worker_presence(workers[sid], fallback_images=frozenset({"agy", "agy.exe"})) if sid in workers else False
+        )
+        if presence is False:
+            verified_idle.append(item)
+        else:
+            blocked.append({**item, "reason": "worker_active" if presence else "worker_unverified"})
+    return blocked, verified_idle
+
+
+def _object_cutoff(now: datetime, grace_hours: float) -> datetime:
+    return now.astimezone(UTC) - timedelta(hours=max(24, grace_hours))
 
 
 def _worker_registrations(home: Path) -> dict[str, Any]:
@@ -407,6 +436,8 @@ def agy_event_native_ids(
 def _release_timing_open(timing: SlotTiming, now: datetime) -> bool:
     if timing.is_active or timing.grace_until is None or timing.last_active_end is None:
         return False
+    if timing.calendar_day:
+        return not timing.cooling(now)
     cutoff = max(timing.grace_until, timing.last_active_end.astimezone(UTC) + timedelta(hours=24))
     return now.astimezone(UTC) >= cutoff
 
@@ -511,6 +542,18 @@ def _binding_release_view(
 
         recent = latest.get(sid)
         last_task = recent[2] if recent else None
+        if timing.calendar_day:
+            cutoff = _object_cutoff(now, agent.agy_slots.grace_hours)
+            last_active = agy_slot_worker.parse_rfc3339(session.last_active_at)
+            finished = agy_slot_worker.parse_rfc3339(last_task.finished_at) if last_task else None
+            if (
+                "last_active_at" not in session.model_fields_set
+                or last_active is None
+                or last_active >= cutoff
+                or (last_task is not None and (finished is None or finished >= cutoff))
+            ):
+                unverified[sid] = "binding activity is recent or unverified"
+                continue
         row = {
             "session_id": sid,
             "last_active_at": session.last_active_at if "last_active_at" in session.model_fields_set else None,
@@ -1298,6 +1341,8 @@ def slot_admission(
                     raise SlotGuardError("bound AGY session is missing from persisted state")
                 if saved.agy_cleanup_id:
                     raise SlotGuardError("AGY session ended by confirmed slot cleanup or binding release")
+                if (saved.agy_slot, saved.agy_project_id) != (spec.name, spec.project_id):
+                    raise SlotGuardError("persisted AGY slot binding changed")
             owner = _read_owner(spec, home, state)
             if owner is None:
                 if "agy_slot_epoch" not in state:
@@ -1393,12 +1438,17 @@ def describe_slots(
     slot_rows: list[dict[str, Any]] = []
     for timing in timings:
         spec = timing.spec
-        blocked, idle = _cleanup_sessions(spec, sessions, tasks, agy_agents, local_now, slot_cfg.grace_hours)
+        worker_error = None
+        try:
+            blocked, idle = _cleanup_sessions(home, spec, sessions, tasks, agy_agents, local_now, slot_cfg.grace_hours)
+        except SlotGuardError as exc:
+            blocked, idle = [], []
+            worker_error = str(exc)
         if timing.is_active:
             status = "active"
             active_slot_name = spec.name
             active_project_id = spec.project_id
-        elif timing.grace_until is not None and local_now.astimezone(UTC) < timing.grace_until:
+        elif timing.cooling(local_now):
             status = "cooling"
         elif blocked:
             status = "blocked"
@@ -1406,7 +1456,8 @@ def describe_slots(
             status = "releasable"
 
         exists, is_empty, project_error = inspect_slot_project_file(spec.project_id, projects_dir)
-        guard_error = project_error or state_error or receipt_error
+        guard_error = project_error or state_error or receipt_error or worker_error
+        operation_error = False
         operation_id = None
         if not guard_error:
             try:
@@ -1416,8 +1467,10 @@ def describe_slots(
                     operation_id = _unconfirmed_operation(receipts, spec.project_id)
                 if operation_id:
                     guard_error = "cleanup completion is unconfirmed"
+                    operation_error = True
             except SlotGuardError as exc:
                 guard_error = str(exc)
+                operation_error = True
         if guard_error:
             status = "unknown"
         last_cleanup = _slot_receipt(receipts, spec)
@@ -1428,17 +1481,47 @@ def describe_slots(
             and last_cleanup.get("ok")
             and _preview_expired(last_cleanup, release_epoch, timing.last_active_end, idle)
         )
+        reasons = []
+        if timing.is_active:
+            reasons.append("active_slot")
+        elif timing.cooling(local_now):
+            reasons.append("slot_cooling")
+        reasons.extend("object_protected" if row["reason"] == "unclosed_session" else row["reason"] for row in blocked)
+        for error, code in (
+            (project_error, "project_unverified"),
+            (state_error, "state_unverified"),
+            (receipt_error, "receipt_unverified"),
+            (worker_error, "worker_unverified"),
+            (operation_error, "operation_unverified"),
+        ):
+            if error:
+                reasons.append(code)
+        if slot_cfg.cleaner_mode == "disabled":
+            readiness = "disabled"
+            reasons.append("cleaner_disabled")
+        elif guard_error:
+            readiness = "unknown"
+        elif reasons:
+            readiness = "blocked"
+        elif not avail:
+            readiness = "unavailable"
+            reasons.append("cleaner_unavailable")
+        else:
+            readiness = "ready"
         slot_rows.append(
             {
                 "name": spec.name,
                 "project_id": spec.project_id,
                 "status": status,
+                "slot_role": timing.role,
+                "cleanup_readiness": readiness,
+                "cleanup_block_reasons": list(dict.fromkeys(reasons)),
                 "is_active": timing.is_active,
                 "days_since_active": timing.days_since_active,
                 "last_active_end": timing.last_active_end.isoformat() if timing.last_active_end else None,
                 "cooling_elapsed_hours": timing.cooling_elapsed_hours,
                 "grace_remaining_hours": round(timing.grace_remaining_hours, 3),
-                "bound_sessions_count": None if state_error else len(blocked) + len(idle),
+                "bound_sessions_count": None if state_error or worker_error else len(blocked) + len(idle),
                 "guard_error": guard_error,
                 "unconfirmed_operation_id": operation_id,
                 "blocked_sessions": blocked,
@@ -1461,6 +1544,7 @@ def describe_slots(
         "ok": True,
         "enabled": slot_cfg.enabled,
         "rotation_tz": slot_cfg.rotation_tz,
+        "rotation_policy": slot_cfg.rotation_policy,
         "grace_hours": slot_cfg.grace_hours,
         "now": local_now.isoformat(),
         "active_slot": active_slot_name,
@@ -2243,12 +2327,12 @@ def _continuation_allowed(
     if (
         not owner
         or owner.get("operation_id") != operation_id
-        or _cleanup_sessions(spec, sessions, tasks, agy_agents, _ensure_aware(now), config.grace_hours)[0]
+        or _cleanup_sessions(home, spec, sessions, tasks, agy_agents, _ensure_aware(now), config.grace_hours)[0]
     ):
         return False
     local_now, timings = compute_slot_schedule(config, now=now)
     slot = next(t for t in timings if t.spec == spec)
-    if slot.is_active or (slot.grace_until is not None and local_now.astimezone(UTC) < slot.grace_until):
+    if slot.is_active or slot.cooling(local_now):
         return False
     matches, complete = _running_agy_cli_processes()
     return complete and not matches
@@ -2426,6 +2510,7 @@ def cleanup_agy_slot(
                 [(r["name"], r["project_id"]) for r in snapshot["slots"]]
                 != [(s.name, s.project_id) for s in slot_cfg.slots]
                 or snapshot["rotation_tz"] != slot_cfg.rotation_tz
+                or snapshot["rotation_policy"] != slot_cfg.rotation_policy
                 or snapshot["grace_hours"] != slot_cfg.grace_hours
                 or snapshot["cleaner"]["mode"] != slot_cfg.cleaner_mode
             ):
@@ -2433,7 +2518,8 @@ def cleanup_agy_slot(
             info = next(row for row in snapshot["slots"] if row["name"] == target_spec.name)
             status = info["status"]
             payload.update(slot_status=status, blocked_sessions=info["blocked_sessions"], executed_at=iso(current_utc))
-            if info["guard_error"] or (not dry_run and status != "releasable"):
+            calendar_protected = slot_cfg.rotation_policy == "calendar_day" and status in {"active", "cooling"}
+            if info["guard_error"] or calendar_protected or (not dry_run and status != "releasable"):
                 raise SlotGuardError(info["guard_error"] or f"slot is {status}")
             idle = info["idle_sessions"]
             targets = None
@@ -2473,7 +2559,7 @@ def cleanup_agy_slot(
                 target_spec.name,
                 target_spec.project_id,
                 allowed_project_ids,
-                current_utc - timedelta(hours=max(24, slot_cfg.grace_hours) if idle else slot_cfg.grace_hours),
+                _object_cutoff(current_utc, slot_cfg.grace_hours),
                 dry_run,
                 request_id,
                 target_ids=targets,
