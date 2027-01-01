@@ -349,16 +349,12 @@ def _cleanup_sessions(
     """Separate stale, identifiable bindings from blockers only for confirmed cleanup."""
     cutoff = _object_cutoff(now, grace_hours)
     by_id = {s.session_id: s for s in sessions}
-    recent_tasks = {
-        task.session_id
-        for task in tasks
-        if (finished := agy_slot_worker.parse_rfc3339(task.finished_at)) is None or finished >= cutoff
-    }
+    recent_tasks = _sessions_with_protected_tasks(tasks, cutoff)
+    workers = _worker_registrations(home)
     blocked = []
     idle = {}
     for item in find_blocking_sessions(spec, sessions, tasks, agents):
         session = by_id[item["session_id"]]
-        last = agy_slot_worker.parse_rfc3339(session.last_active_at)
         if (
             item["reason"] == "unclosed_session"
             and session.agent in agents
@@ -368,9 +364,7 @@ def _cleanup_sessions(
             and session.session_id not in recent_tasks
             and _valid_receipt_ids([session.session_id])
             and _valid_receipt_ids([session.native_session_id])
-            and "last_active_at" in session.model_fields_set
-            and last is not None
-            and last < cutoff
+            and _binding_activity_old(session, cutoff)
         ):
             idle[session.session_id] = item
         else:
@@ -384,9 +378,6 @@ def _cleanup_sessions(
         if session.session_id not in blocked_ids
         and (session.agy_slot == spec.name or session.agy_project_id == spec.project_id)
     ]
-    if not candidates:
-        return blocked, []
-    workers = _worker_registrations(home)
     for session in candidates:
         sid = session.session_id
         records = [workers[sid]] if sid in workers else []
@@ -403,6 +394,19 @@ def _cleanup_sessions(
 
 def _object_cutoff(now: datetime, grace_hours: float) -> datetime:
     return now.astimezone(UTC) - timedelta(hours=max(24, grace_hours))
+
+
+def _sessions_with_protected_tasks(tasks: Sequence[Task], cutoff: datetime) -> set[str]:
+    return {
+        task.session_id
+        for task in tasks
+        if (finished := agy_slot_worker.parse_rfc3339(task.finished_at)) is None or finished >= cutoff
+    }
+
+
+def _binding_activity_old(session: Session, cutoff: datetime) -> bool:
+    last = agy_slot_worker.parse_rfc3339(session.last_active_at)
+    return "last_active_at" in session.model_fields_set and last is not None and last < cutoff
 
 
 def _worker_registrations(home: Path) -> dict[str, Any]:
@@ -514,6 +518,8 @@ def _binding_release_view(
         return {"candidates": [], "unverified": {}, "error": str(exc)}
 
     pending = {t.session_id for t in tasks if t.status in {TaskStatus.queued, TaskStatus.running}}
+    cutoff = _object_cutoff(now, agent.agy_slots.grace_hours)
+    protected_tasks = _sessions_with_protected_tasks(tasks, cutoff)
     earliest = datetime.min.replace(tzinfo=UTC)
     latest: dict[str, tuple[datetime, str, Task]] = {}
     for task in tasks:
@@ -559,18 +565,9 @@ def _binding_release_view(
 
         recent = latest.get(sid)
         last_task = recent[2] if recent else None
-        if timing.calendar_day:
-            cutoff = _object_cutoff(now, agent.agy_slots.grace_hours)
-            last_active = agy_slot_worker.parse_rfc3339(session.last_active_at)
-            finished = agy_slot_worker.parse_rfc3339(last_task.finished_at) if last_task else None
-            if (
-                "last_active_at" not in session.model_fields_set
-                or last_active is None
-                or last_active >= cutoff
-                or (last_task is not None and (finished is None or finished >= cutoff))
-            ):
-                unverified[sid] = "binding activity is recent or unverified"
-                continue
+        if sid in protected_tasks or not _binding_activity_old(session, cutoff):
+            unverified[sid] = "binding activity is recent or unverified"
+            continue
         row = {
             "session_id": sid,
             "last_active_at": session.last_active_at if "last_active_at" in session.model_fields_set else None,
@@ -2536,8 +2533,12 @@ def cleanup_agy_slot(
             status = info["status"]
             payload.update(slot_status=status, blocked_sessions=info["blocked_sessions"], executed_at=iso(current_utc))
             calendar_protected = slot_cfg.rotation_policy == "calendar_day" and status in {"active", "cooling"}
-            if info["guard_error"] or calendar_protected or (not dry_run and status != "releasable"):
-                raise SlotGuardError(info["guard_error"] or f"slot is {status}")
+            if info["guard_error"]:
+                raise SlotGuardError(info["guard_error"])
+            if "worker_unverified" in info["cleanup_block_reasons"]:
+                raise SlotGuardError("Bridge worker identity is unverified")
+            if calendar_protected or (not dry_run and status != "releasable"):
+                raise SlotGuardError(f"slot is {status}")
             idle = info["idle_sessions"]
             targets = None
             release_epoch = info["binding_release_epoch"]

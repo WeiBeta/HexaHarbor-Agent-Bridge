@@ -9,7 +9,8 @@ param(
   [string]$BridgeHome = "",
   [string]$HostAddr = "127.0.0.1",
   [int]$Port = 8765,
-  [ValidateSet("Run", "Stop")][string]$Mode = "Run"
+  [ValidateSet("Run", "Stop")][string]$Mode = "Run",
+  [string]$StartupStatusFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -659,6 +660,29 @@ function Invoke-TrayMain {
   }
 }
 
+function Write-TrayFailure([string]$Stage, [int]$Code) {
+  $marker = "HH_TRAY {0} {1}" -f $Stage, $Code
+  if ($Mode -ne "Run" -or -not $StartupStatusFile) {
+    try { [Console]::Error.WriteLine($marker) } catch { $null = $_ }
+    return
+  }
+  try {
+    if ($Stage -notin @("setup", "signal", "controller", "publish", "run")) { return }
+    $file = [System.IO.FileInfo]::new($StartupStatusFile)
+    $indirect = [System.IO.FileAttributes]::ReparsePoint
+    if ($file.Name -cne "startup.status" -or $file.Directory.Name -cnotmatch '^hh-tray-start-[a-z0-9_-]{1,80}$' -or
+        -not $file.Exists -or $file.Length -ne 0 -or
+        ($file.Attributes -band $indirect) -or ($file.Directory.Attributes -band $indirect)) { return }
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes($marker + "`n")
+    # Open an existing leaf only. A late failure cannot recreate it after the
+    # launcher has returned and removed its private startup directory.
+    $stream = [System.IO.File]::Open(
+      $file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None
+    )
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+  } catch { $null = $_ }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
   $script:TrayFailureStage = "setup"
   try {
@@ -666,7 +690,7 @@ if ($MyInvocation.InvocationName -ne '.') {
   } catch {
     # Only these fixed stages and a numeric HRESULT cross into Bridge.
     $cause = $_.Exception.GetBaseException()
-    [Console]::Error.WriteLine(("HH_TRAY {0} {1}" -f $script:TrayFailureStage, $cause.HResult))
+    Write-TrayFailure $script:TrayFailureStage $cause.HResult
     exit 1
   }
 }

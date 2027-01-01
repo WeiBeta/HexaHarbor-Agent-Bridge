@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import threading
 from datetime import datetime
 from typing import BinaryIO, Literal
 
@@ -109,14 +110,16 @@ class BoundedOutput:
         self._tail_limit = limit - self._first_limit
         self._first = b""
         self._tail = b""
-        self.clipped = False
+        self._clipped = False
+        self._lock = threading.Lock()
 
     def feed(self, block: bytes) -> None:
-        first = min(self._first_limit - len(self._first), len(block))
-        self._first += block[:first]
-        remaining = block[first:]
-        self.clipped |= len(self._tail) + len(remaining) > self._tail_limit
-        self._tail = (self._tail + remaining)[-self._tail_limit :]
+        with self._lock:
+            first = min(self._first_limit - len(self._first), len(block))
+            self._first += block[:first]
+            remaining = block[first:]
+            self._clipped |= len(self._tail) + len(remaining) > self._tail_limit
+            self._tail = (self._tail + remaining)[-self._tail_limit :]
 
     def read(self, stream: BinaryIO) -> None:
         while block := stream.read(4096):
@@ -126,26 +129,31 @@ class BoundedOutput:
         while block := await stream.read(4096):
             self.feed(block)
 
+    def snapshot(self) -> tuple[bytes, bytes, bool]:
+        with self._lock:
+            return self._first, self._tail, self._clipped
+
     @property
     def data(self) -> bytes:
-        return self._first + self._tail
+        first, tail, _ = self.snapshot()
+        return first + tail
+
+    @property
+    def clipped(self) -> bool:
+        return self.snapshot()[2]
 
     def log_stderr(self, logger: logging.Logger, label: str, *, failed: bool = False) -> None:
-        if not self.data and not self.clipped:
+        first, tail, clipped = self.snapshot()
+        if not first and not tail:
             return
-        if self.clipped:
-            # A clipped line can sever the field name from a secret value.
-            raw = self._first.rpartition(b"\n")[0] + b"\n...\n" + self._tail.partition(b"\n")[2]
-        else:
-            raw = self.data
+        # A clipped line can sever the field name from a secret value.
+        raw = first.rpartition(b"\n")[0] + b"\n...\n" + tail.partition(b"\n")[2] if clipped else first + tail
         text = redact_diagnostic(raw.decode("utf-8", errors="replace"))
         # Shell diagnostics can embed paths and control sequences even after
         # URI/credential redaction.
         text = re.sub(r'(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"<>|]+', "[redacted path]", text)
         text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text).strip()
-        logger.log(
-            logging.WARNING if failed else logging.DEBUG, "%s stderr (truncated=%s): %s", label, self.clipped, text
-        )
+        logger.log(logging.WARNING if failed else logging.DEBUG, "%s stderr (truncated=%s): %s", label, clipped, text)
 
 
 async def capture_probe(proc: asyncio.subprocess.Process, stdout: BoundedOutput, stderr: BoundedOutput) -> None:

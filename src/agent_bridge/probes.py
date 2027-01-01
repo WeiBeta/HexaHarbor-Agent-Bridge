@@ -136,16 +136,19 @@ async def _agy_catalog(command: list[str], env: dict[str, str]) -> dict:
     except OSError:
         return {**unknown, "reason": "could not start catalog command"}
     out, err = BoundedOutput(256 * 1024), BoundedOutput()
+    timed_out = False
     try:
         await asyncio.wait_for(capture_probe(proc, out, err), timeout=12)
     except TimeoutError:
+        timed_out = True
+        log.warning("AGY model catalog timed out while waiting for command or output (exit=%s)", proc.returncode)
         await reap_subprocess(proc)
         return {**unknown, "reason": "catalog command timed out"}
     except asyncio.CancelledError:
         await reap_subprocess(proc)
         raise
     finally:
-        err.log_stderr(log, "AGY model catalog", failed=proc.returncode != 0)
+        err.log_stderr(log, "AGY model catalog", failed=timed_out or proc.returncode != 0)
     if proc.returncode != 0:
         return {**unknown, "reason": f"catalog command exited {proc.returncode}"}
     if out.clipped:

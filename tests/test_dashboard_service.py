@@ -689,22 +689,23 @@ def test_unreadable_tray_identity_cannot_confirm_either_operation(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    ("code", "stderr", "outcome", "stage"),
+    ("code", "status_record", "outcome", "stage"),
     [
-        (23, b"PRIVATE\nHH_TRAY controller -42\n", "failed", "start.controller"),
+        (23, b"HH_TRAY controller -42\n", "failed", "start.controller"),
         (5, b"PRIVATE arbitrary raw PowerShell diagnostic", "failed", "start.exit"),
         (0, b"", "unconfirmed", "start.confirm"),
         (None, b"", "timeout", "start.confirm"),
     ],
 )
 def test_tray_start_requires_confirmed_home_and_preserves_first_exit(
-    tmp_path, monkeypatch, tray_clock, code, stderr, outcome, stage
+    tmp_path, monkeypatch, tray_clock, code, status_record, outcome, stage
 ):
     def launch(cmd, **kwargs):
         assert cmd[cmd.index("-Mode") + 1] == "Run"
         assert cmd[cmd.index("-BridgeHome") + 1] == str(tmp_path)
         assert kwargs["creationflags"] == 0x08000000 and kwargs["stdin"] == dashboard_service.subprocess.DEVNULL
-        kwargs["stderr"].write(stderr)
+        assert kwargs["stderr"] == dashboard_service.subprocess.DEVNULL
+        Path(cmd[cmd.index("-StartupStatusFile") + 1]).write_bytes(status_record)
         return types.SimpleNamespace(poll=lambda: code)
 
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", launch)

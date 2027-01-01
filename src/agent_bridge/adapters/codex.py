@@ -401,6 +401,22 @@ class CodexAdapter(Adapter):
         loop_error: str | None = None
         observed_model = task.model or session.model
         observed_effort = codex_effort(task.effort or session.effort)
+
+        def observe_thread() -> None:
+            if (
+                (self.observed_homes or session.codex_home_evidence is not None)
+                and state.thread_id
+                and not state.thread_conflict
+                and state.thread_started
+            ):
+                observe_codex_thread(
+                    session,
+                    task,
+                    picked_home,
+                    mode="mxc_write" if self._mxc_write else "readonly" if task.readonly else "ordinary",
+                    ignore_user_config="--ignore-user-config" in cmd,
+                )
+
         try:
             await self._write_prompt(proc, task.message)
             assert proc.stdout is not None
@@ -538,20 +554,7 @@ class CodexAdapter(Adapter):
             else:
                 append_event(session.session_id, "turn_end", {"stop_reason": stop_reason}, self.home)
 
-            if (
-                (self.observed_homes or session.codex_home_evidence is not None)
-                and state.thread_id
-                and not state.thread_conflict
-                and state.thread_started
-            ):
-                observe_codex_thread(
-                    session,
-                    task,
-                    picked_home,
-                    mode="mxc_write" if self._mxc_write else "readonly" if task.readonly else "ordinary",
-                    ignore_user_config="--ignore-user-config" in cmd,
-                )
-
+            observe_thread()
             partial = stop_reason != "end_turn"
             text = "\n\n".join(state.agent_messages) if partial else state.text
             return TurnResult(
@@ -583,6 +586,7 @@ class CodexAdapter(Adapter):
             )
         except asyncio.CancelledError:
             await interrupt_then_reap(proc)
+            observe_thread()
             append_event(session.session_id, "turn_end", {"stop_reason": "cancelled"}, self.home)
             state.frame_loss = True
             return TurnResult(

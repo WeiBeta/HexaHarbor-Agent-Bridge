@@ -12,7 +12,7 @@ import stat
 import threading
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -21,7 +21,7 @@ from typing import Any
 from uuid import UUID
 
 from agent_bridge.codex_refs import dedicated_home, home_digest, protected_refs
-from agent_bridge.persist import atomic_write_json
+from agent_bridge.persist import atomic_write_text
 from agent_bridge.storage_paths import direct_directory, is_indirect, is_local_absolute, read_direct_bytes
 from agent_bridge.workspace import validate_managed_volume
 
@@ -124,7 +124,7 @@ def load_storage_settings(home: Path) -> StorageSettings:
 @dataclass
 class SampleBudget:
     deadline: float
-    remaining: int = MAX_ENTRIES
+    remaining: int
 
     def step(self) -> None:
         if self.remaining <= 0 or time.monotonic() >= self.deadline:
@@ -249,7 +249,7 @@ def _home_sample(
         budget.step()
         digest = home_digest(target.path)
         categories = _home_categories(target.path, now, budget)
-        sqlite = _sqlite_config_state(target.path)
+        sqlite = _sqlite_config_state(target.path) if time.monotonic() < budget.deadline else "unknown"
         if home_digest(target.path) != digest:
             raise OSError("Codex Home identity changed while sampling")
     except (OSError, ValueError):
@@ -258,7 +258,7 @@ def _home_sample(
         sqlite = "unknown"
     known_threads = None
     ignore = "unknown"
-    if digest:
+    if digest and time.monotonic() < budget.deadline:
         with suppress(OSError, ValueError, TypeError, OverflowError, RecursionError):
             known_threads, ignore = protected_refs(target.bridge_home or home, digest)
     complete = all(row["state"] == "ok" for row in categories.values())
@@ -286,10 +286,11 @@ def _home_sample(
     }
 
 
-def _volume_sample(target: StorageTarget, budget: SampleBudget) -> dict[str, Any]:
+def _volume_sample(target: StorageTarget, deadline: float) -> dict[str, Any]:
     row: dict[str, Any] = dict(name=target.name, state="unknown", total_bytes=None, used_bytes=None, free_bytes=None)
+    if time.monotonic() >= deadline:
+        return row
     try:
-        budget.step()
         with direct_directory(target.path):
             if target.volume_id is not None:
                 validate_managed_volume(target.path, target.volume_id)
@@ -324,58 +325,96 @@ def _mxc_sample(target: StorageTarget, budget: SampleBudget) -> dict[str, Any]:
     return row
 
 
-def _count(value: Any) -> int | None:
-    return value if type(value) is int and value >= 0 else None
+def _valid_history_point(raw: Any, day: str) -> bool:
+    if not isinstance(raw, dict) or raw.keys() != {"date", "total_bytes", "categories"} or raw["date"] != day:
+        return False
+    categories = raw["categories"]
+    if not isinstance(categories, dict) or categories.keys() != set(CATEGORIES):
+        return False
+    counts = [value for value in categories.values() if value is not None]
+    if not counts or any(type(value) is not int or value < 0 for value in counts):
+        return False
+    total = raw["total_bytes"]
+    return total is None if len(counts) < len(CATEGORIES) else type(total) is int and total == sum(counts)
 
 
-def _history_point(raw: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(raw, dict) or not isinstance(raw.get("categories"), dict):
-        raise ValueError("invalid observation history")
-    return {
-        "date": date.fromisoformat(raw["date"]).isoformat(),
-        "total_bytes": _count(raw.get("total_bytes")),
-        "categories": {key: _count(raw["categories"].get(key)) for key in CATEGORIES},
+def _day_points(path: Path, day: date) -> tuple[dict[str, Any], bool]:
+    try:
+        raw = read_direct_bytes(path, TREND_READ_LIMIT)
+    except FileNotFoundError:
+        return {}, False
+    try:
+        disk = json.loads(raw)
+        date_text = disk["date"]
+        stored_day = date.fromisoformat(date_text)
+        if date_text != stored_day.isoformat() or not isinstance(disk["homes"], dict):
+            raise ValueError("invalid observation day")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return {}, True
+    if stored_day != day:
+        return {}, (stored_day.toordinal() - day.toordinal()) % TREND_DAYS != 0
+    previous = disk["homes"]
+    valid = {
+        digest: point
+        for digest, point in previous.items()
+        if re.fullmatch(r"[a-f0-9]{64}", digest) and _valid_history_point(point, date_text)
     }
+    return valid, len(valid) != len(previous)
 
 
-def _record_trends(home: Path, samples: list[tuple[str | None, dict[str, Any]]], now: datetime) -> None:
-    if not any(digest for digest, _ in samples):
-        return
+def _record_trends(home: Path, samples: list[tuple[str | None, dict[str, Any]]], now: datetime) -> bool:
     named = {digest: row for digest, row in samples if digest}
+    if not named:
+        return True
+    healthy = True
     today = now.date()
-    # Each UTC day has an independent record. Sampling at midnight cannot
-    # overwrite another day's datums, and there are only 30 possible files.
+    # Keep the 30-day ring and existing records for temporarily absent Homes.
     for age in reversed(range(TREND_DAYS)):
         day = today - timedelta(days=age)
+        day_text = day.isoformat()
         path = home / f"codex_storage_trend_{day.toordinal() % TREND_DAYS:02d}.json"
         try:
-            disk = json.loads(read_direct_bytes(path, TREND_READ_LIMIT))
-        except FileNotFoundError:
-            disk = {}
-        if not isinstance(disk, dict):
-            raise ValueError("observation trend is invalid")
-        day_text = day.isoformat()
-        previous = disk.get("homes", {}) if disk.get("date") == day_text else {}
-        if not isinstance(previous, dict):
-            raise ValueError("observation trend is invalid")
-        retained = {}
+            previous, invalid = _day_points(path, day)
+        except OSError:
+            healthy = False
+            continue
+        healthy &= not invalid
+        retained = previous.copy()
         for digest, row in named.items():
             known = previous.get(digest)
-            if age == 0 and any(item["bytes"] is not None for item in row["categories"].values()):
-                known = {
-                    "date": day_text,
-                    "total_bytes": row["total_bytes"],
-                    "categories": {key: item["bytes"] for key, item in row["categories"].items()},
-                }
+            if age == 0:
+                values = {key: item["bytes"] for key, item in row["categories"].items()}
+                complete_as_before = known is None or all(
+                    values[key] is not None or value is None for key, value in known["categories"].items()
+                )
+                if complete_as_before and any(value is not None for value in values.values()):
+                    known = retained[digest] = {
+                        "date": day_text,
+                        "total_bytes": row["total_bytes"],
+                        "categories": values,
+                    }
             if known is not None:
-                point = _history_point(known)
-                if point["date"] != day_text:
-                    raise ValueError("observation trend date mismatch")
-                retained[digest] = point
-                row["trend"].append(point)
-        if age == 0 and retained and retained != previous:
-            with direct_directory(home):
-                atomic_write_json(path, {"date": day_text, "homes": retained})
+                row["trend"].append(known)
+        if age == 0 and retained and (invalid or retained != previous):
+            try:
+                payload = json.dumps({"date": day_text, "homes": retained}, separators=(",", ":")) + "\n"
+                if len(payload) > TREND_READ_LIMIT:
+                    raise ValueError("observation trend exceeds size limit")
+                with direct_directory(home):
+                    atomic_write_text(path, payload, newline="\n")
+            except (OSError, ValueError):
+                healthy = False
+    return healthy
+
+
+def _directory_budgets(deadline: float, targets: int) -> Iterator[SampleBudget]:
+    remaining = MAX_ENTRIES
+    for count in range(targets, 0, -1):
+        start = time.monotonic()
+        allocation = remaining // count
+        budget = SampleBudget(start + (deadline - start) / count, allocation)
+        yield budget
+        remaining -= allocation - budget.remaining
 
 
 def _empty_report(state: str, *warnings: str) -> dict[str, Any]:
@@ -397,14 +436,13 @@ def sample_storage(home: Path, *, now: datetime | None = None) -> dict[str, Any]
     if not settings.enabled:
         return _empty_report("disabled")
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    budget = SampleBudget(time.monotonic() + MAX_SAMPLE_SECONDS)
-    homes = [_home_sample(target, home, now, budget) for target in settings.codex_homes]
-    volumes = [_volume_sample(target, budget) for target in settings.volumes]
-    workspaces = [_mxc_sample(target, budget) for target in settings.mxc_workspaces]
+    deadline = time.monotonic() + MAX_SAMPLE_SECONDS
+    volumes = [_volume_sample(target, deadline) for target in settings.volumes]
+    budgets = _directory_budgets(deadline, len(settings.codex_homes) + len(settings.mxc_workspaces))
+    homes = [_home_sample(target, home, now, next(budgets)) for target in settings.codex_homes]
+    workspaces = [_mxc_sample(target, next(budgets)) for target in settings.mxc_workspaces]
     warnings: list[str] = []
-    try:
-        _record_trends(home, homes, now)
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+    if not _record_trends(home, homes, now):
         log.debug("Codex storage trend unavailable")
         warnings.append("trend_unavailable")
     rows = [*(row for _, row in homes), *volumes, *workspaces]

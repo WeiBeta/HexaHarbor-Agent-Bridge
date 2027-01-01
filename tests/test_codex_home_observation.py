@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_bridge import codex_refs, registry, storage_observation
+from agent_bridge.adapters import codex
 from agent_bridge.adapters.codex import CodexAdapter
 from agent_bridge.codex_refs import REFS_NAME, can_expire_ref, home_digest, load_refs
 from agent_bridge.dashboard_server import DashboardRequestHandler
@@ -112,6 +114,87 @@ def test_metadata_trends_sqlite_override_and_managed_storage(isolated, monkeypat
     )
     assert [item["total_bytes"] for item in changed["trend"]] == [first["total_bytes"], first["total_bytes"] + 1]
     assert not (a / REFS_NAME).exists()
+
+
+def test_storage_entry_budget_keeps_later_roots_and_volume_observable(isolated, monkeypatch):
+    home, large, small, workspace = (isolated / name for name in ("bridge", "large", "small", "workspace"))
+    for root in (large / "sessions", small, workspace / ".bridge-tmp-synthetic"):
+        root.mkdir(parents=True)
+    for index in range(40):
+        (large / "sessions" / str(index)).write_bytes(b"fixture")
+    (small / "state_1.sqlite").write_bytes(b"state")
+    (workspace / ".bridge-tmp-synthetic" / "test").write_bytes(b"123")
+    register(
+        home,
+        homes=[("large", large), ("small", small)],
+        volumes=[("volume", large)],
+        workspaces=[("work", workspace)],
+    )
+    monkeypatch.setattr(storage_observation, "MAX_ENTRIES", 24)
+    steps = []
+    real_usage = storage_observation.shutil.disk_usage
+    real_step = storage_observation.SampleBudget.step
+
+    def volume(path):
+        assert steps == []
+        return real_usage(path)
+
+    monkeypatch.setattr(storage_observation.shutil, "disk_usage", volume)
+
+    def step(budget):
+        real_step(budget)
+        steps.append(1)
+
+    monkeypatch.setattr(storage_observation.SampleBudget, "step", step)
+    report = sample_storage(home, now=NOW)
+    assert report["volumes"][0]["state"] == "ok"
+    assert report["homes"][0]["categories"]["sessions"]["bytes"] is None
+    assert report["homes"][1]["categories"]["state_sqlite"]["bytes"] == 5
+    assert report["mxc_workspaces"][0]["total_bytes"] == 3
+    assert len(steps) <= 24
+
+
+def test_same_day_samples_merge_and_bad_days_do_not_block_later_points(isolated):
+    home, a, b = (isolated / name for name in ("bridge", "a", "b"))
+    a.mkdir()
+    b.mkdir()
+    (a / "state_1.sqlite").write_bytes(b"aa")
+    (b / "state_1.sqlite").write_bytes(b"bbbb")
+    register(home, homes=[("a", a), ("b", b)])
+
+    def daily(instant):
+        return home / f"codex_storage_trend_{instant.date().toordinal() % storage_observation.TREND_DAYS:02d}.json"
+
+    sample_storage(home, now=NOW - timedelta(days=3))
+    bad = daily(NOW - timedelta(days=2))
+    bad.write_bytes(b'{"fixture":')
+    sample_storage(home, now=NOW - timedelta(days=1))
+    sample_storage(home, now=NOW)
+    register(home, homes=[("a", a)])
+    (a / "state_1.sqlite").write_bytes(b"aaa")
+    report = sample_storage(home, now=NOW)
+    assert report["warnings"] == ["trend_unavailable"]
+    assert [point["total_bytes"] for point in report["homes"][0]["trend"]] == [2, 2, 3]
+    rows = json.loads(daily(NOW).read_bytes())["homes"]
+    assert rows[home_digest(b)]["total_bytes"] == 4
+    assert bad.read_bytes() == b'{"fixture":'
+
+
+def test_trends_discard_invalid_points_without_zero_filling(isolated):
+    home, a = (isolated / name for name in ("bridge", "a"))
+    a.mkdir()
+    register(home, homes=[("a", a)])
+    before = NOW - timedelta(days=1)
+    sample_storage(home, now=before)
+    day = before.date()
+    path = home / f"codex_storage_trend_{day.toordinal() % storage_observation.TREND_DAYS:02d}.json"
+    data = json.loads(path.read_bytes())
+    data["homes"][home_digest(a)]["categories"]["sessions"] = False
+    atomic_write_json(path, data)
+    report = sample_storage(home, now=NOW)
+    assert "trend_unavailable" in report["warnings"]
+    assert [point["date"] for point in report["homes"][0]["trend"]] == [NOW.date().isoformat()]
+    assert json.loads(path.read_bytes()) == data
 
 
 def test_registration_refuses_personal_default_and_reparse_paths(isolated):
@@ -302,6 +385,72 @@ async def test_normal_adapter_records_only_resolved_explicit_home(isolated, monk
     finally:
         await reg.stop()
     assert not (home / REFS_NAME).exists()
+
+
+async def test_cancel_after_thread_started_keeps_home_evidence_and_conflict(isolated, monkeypatch):
+    home, native, other = (isolated / name for name in ("bridge", "native", "other"))
+    native.mkdir()
+    other.mkdir()
+    register(home, homes=[("native", native), ("other", other)])
+    script = isolated / "cancel_fixture.py"
+    frame = json.dumps({"type": "thread.started", "thread_id": THREAD})
+    script.write_text(
+        f"import sys, time\nsys.stdin.read()\nprint({frame!r}, flush=True)\ntime.sleep(25)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        CodexAdapter, "_build_cmd", lambda *_: [sys.executable, "-I", "-B", str(script), "--ignore-user-config"]
+    )
+    seen = asyncio.Event()
+    append = codex.append_event
+
+    def notify(session_id, event, data, path):
+        append(session_id, event, data, path)
+        if data.get("payload", {}).get("type") == "thread.started":
+            seen.set()
+
+    monkeypatch.setattr(codex, "append_event", notify)
+    monkeypatch.setenv("AGENT_BRIDGE_ENABLE_FAKE", "1")
+    actual_home = native
+    monkeypatch.setattr(
+        CodexAdapter,
+        "_worker_env",
+        lambda _: {
+            "CODEX_HOME": str(actual_home),
+            **{key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ},
+        },
+    )
+    reg = Registry.create(home)
+    await reg.start()
+    try:
+        sid = None
+        prior = None
+        for index, chosen in enumerate((native, native, other)):
+            actual_home = chosen
+            seen.clear()
+            ticket = await reg.dispatch_task(
+                "codex", "fixture", str(isolated), session_id=sid, readonly=True, user_requested=True
+            )
+            sid, tid = ticket["session_id"], ticket["task_id"]
+            await asyncio.wait_for(seen.wait(), 5)
+            # Cancel the running coroutine after the adapter consumed the frame.
+            reg._bg[tid].cancel()
+            await reg.wait_task(tid, 10)
+            result = await reg.get_result(tid)
+            assert (result["status"], result["stop_reason"]) == ("cancelled", "cancelled")
+            assert reg.sessions[sid].native_session_id == THREAD
+            evidence = reg.sessions[sid].codex_home_evidence
+            assert evidence is not None and evidence.home_sha256 == home_digest(native)
+            assert evidence.state == ("conflict" if index == 2 else "registered")
+            if index < 2:
+                assert evidence.last_task_id == tid
+            else:
+                assert evidence.last_task_id == prior
+            prior = evidence.last_task_id
+        persisted = json.loads(state_path(home).read_bytes())["sessions"]
+        assert next(row["codex_home_evidence"]["state"] for row in persisted if row["session_id"] == sid) == "conflict"
+    finally:
+        await reg.stop()
 
 
 async def test_optional_storage_corruption_preserves_normal_dispatch(isolated, monkeypatch):

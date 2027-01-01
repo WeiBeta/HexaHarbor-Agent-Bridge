@@ -90,14 +90,11 @@ async def _grok_version(cfg: AgentConfig, env: Mapping[str, str]) -> str | None:
     out, err = BoundedOutput(), BoundedOutput()
     try:
         await capture_probe(proc, out, err)
-        if proc.returncode == 0:
-            for stream in (out, err):
-                if not stream.clipped:
-                    match = re.search(
-                        r"\bgrok\s+(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)", stream.data.decode("utf-8", errors="replace")
-                    )
-                    if match:
-                        return match.group(1)
+        if proc.returncode == 0 and not out.clipped:
+            for line in out.data.decode("utf-8", errors="replace").splitlines():
+                version = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?"
+                if match := re.fullmatch(r"grok[ \t]+(" + version + ")", line.strip()):
+                    return match[1]
         return None
     finally:
         err.log_stderr(log, "Grok quota version probe", failed=proc.returncode != 0)

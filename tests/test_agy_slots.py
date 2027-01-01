@@ -3226,14 +3226,17 @@ def test_bounded_cleanup_through_production_runner(
 
     monkeypatch.setattr(agy_slots, "_running_agy_cli_processes", processes)
     if scenario == "midnight":
-        schedule = agy_slots.compute_slot_schedule
-        cfg = load_config(home).get("antigravity").agy_slots
-        active_day = next(
-            t for i in range(1, 4) if select_active_slot(cfg, now=(t := FIXED_NOW + timedelta(days=i))) == spec
-        )
-        monkeypatch.setattr(
-            agy_slots, "compute_slot_schedule", lambda cfg, now=None: schedule(cfg, now=active_day if calls else now)
-        )
+        _write_slot_overlay(home, rotation_policy="calendar_day")
+        spec = SLOT_C
+        midnight = CALENDAR_MONDAY + timedelta(days=2)
+
+        class MidnightClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                current = midnight if calls else midnight - timedelta(seconds=1)
+                return current.astimezone(tz)
+
+        monkeypatch.setattr(agy_slots, "datetime", MidnightClock)
 
     def rpc(address, token, method, payload, **kwargs):
         if method == "ListConversations":
@@ -3294,7 +3297,13 @@ def test_bounded_cleanup_through_production_runner(
         return SimpleNamespace(communicate=lambda **kw: (None, b""), returncode=0)
 
     monkeypatch.setattr(agy_slots.subprocess, "Popen", launch)
-    result = run_slot(home, spec, None, dry_run=scenario == "preview")
+    if scenario == "midnight":
+        result = cleanup_agy_slot(home, spec.name, dry_run=False, confirm=spec.name, projects_dir=agy_projects_dir())
+        assert result["outcome"] == "partial" and result["remaining_ids"] == ids[50:]
+        assert overview(home, midnight)["last_cleanup"] == result
+    else:
+        result = run_slot(home, spec, None, dry_run=scenario == "preview")
+        assert overview(home)["last_cleanup"] == result
     assert result["receipt_saved"] and result["counts_confirmed"]
     assert result["stop_reason"] == stop and len(result["batches"]) == len(set(workspaces)) == expected_batches
     assert len(calls) == expected_calls and all(
@@ -3304,7 +3313,6 @@ def test_bounded_cleanup_through_production_runner(
     assert result["worker_elapsed_ms"] == sum(b["worker_elapsed_ms"] or 0 for b in result["batches"])
     assert not set(new_controls).intersection(result["eligible_ids"])
     assert result["eligible_ids"] == ids and result["checked"] == count + 1
-    assert overview(home)["last_cleanup"] == result
     if scenario == "preview":
         assert result["would_delete_ids"] == ids and result["deleted"] == result["windows_residual_reclaimed"] == 0
         assert artifact.read_bytes() == b"fixture old conversation"
@@ -3814,18 +3822,61 @@ def _release_http(server, method, path="/api/agy/slots", payload=None, *, origin
         return result.status, json.load(result)
 
 
-def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, monkeypatch):
+@pytest.mark.parametrize("workers", ["malformed_file", "unverifiable_worker"])
+def test_worker_registry_protection_blocks_preview_and_live_cleaner(enabled_home, workers):
+    from agent_bridge.paths import pids_path
+
     home = enabled_home
+    spec = releasable_slot(home)
+    sessions = []
+    if workers == "malformed_file":
+        pids_path(home).write_bytes(b"{")
+    else:
+        item = _release_binding(home, spec, cid=str(uuid.uuid4()))
+        sessions.append(item)
+        atomic_write_json(pids_path(home), {item["session_id"]: {"pid": "unknown"}})
+    atomic_write_json(state_path(home), {"sessions": sessions, "tasks": [], "agy_slot_epoch": str(uuid.uuid4())})
+    state_before = state_path(home).read_bytes()
+    workers_before = pids_path(home).read_bytes()
+    with _release_dashboard(home, FIXED_NOW) as server:
+        status, data = _release_http(server, "GET")
+        assert status == 200
+        [slot] = [row for row in data["slots"] if row["name"] == spec.name]
+        assert "worker_unverified" in slot["cleanup_block_reasons"]
+        binding = slot["binding_release"]
+        assert not binding["candidates"]
+        if workers == "malformed_file":
+            assert slot["cleanup_readiness"] == "unknown" and binding["error"]
+        else:
+            assert slot["cleanup_readiness"] == "blocked" and binding["unverified"]
+        for dry_run in (True, False):
+            code, result = _release_http(
+                server,
+                "POST",
+                "/api/agy/slots/cleanup",
+                {"slot": spec.name, "dry_run": dry_run, "confirm": spec.name},
+            )
+            assert (code, result["outcome"]) == (409, "not_started")
+    assert state_path(home).read_bytes() == state_before
+    assert pids_path(home).read_bytes() == workers_before
+
+
+@pytest.mark.parametrize("policy", ["grace_hours", "calendar_day"])
+def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, monkeypatch, policy):
+    home = enabled_home
+    _write_slot_overlay(home, rotation_policy=policy, cleaner_mode="disabled")
     cfg = load_config(home).get("antigravity").agy_slots
     now = next(
         instant
         for n in range(3)
         if _find_roles_for_now(cfg, instant := FIXED_NOW + timedelta(days=n))["releasable"] == SLOT_C
     )
-    legacy = _release_binding(home, SLOT_C, last_active_at=(now - timedelta(minutes=1)).isoformat())
+    old_time = (now - timedelta(days=4)).isoformat()
+    recent_time = (now - timedelta(minutes=1)).isoformat()
+    legacy = _release_binding(home, SLOT_C, last_active_at=old_time)
     for field in ("agy_first_task_id", "agy_reused", "agy_native_identity_conflict"):
         legacy.pop(field)
-    old_task = _release_task(legacy, error="bridge_restarted", finished_at=now.isoformat())
+    old_task = _release_task(legacy, error="bridge_restarted", finished_at=old_time)
     old_task.pop("agy_launch_attempted")
     old_task.pop("agy_launch_persistence_required")
     conflicted = _release_binding(
@@ -3833,9 +3884,13 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
     )
     orphan = _release_binding(home, SLOT_C, cid=str(uuid.uuid4()))
     cancelled, timed_out, ordinary, no_history = (_release_binding(home, SLOT_C) for _ in range(4))
+    recent_legacy = {**legacy, "session_id": "sess_" + uuid.uuid4().hex, "last_active_at": recent_time}
+    earlier_task = _release_binding(home, SLOT_C)
+    missing_task = _release_binding(home, SLOT_C)
     timed_out.update(turns=12, agy_reused=True)
     no_history.pop("last_active_at")
-    eligible = [legacy, conflicted, orphan, cancelled, timed_out, ordinary, no_history]
+    protected = [no_history, recent_legacy, earlier_task, missing_task]
+    eligible = [legacy, conflicted, orphan, cancelled, timed_out, ordinary]
     pending = _release_binding(home, SLOT_C)
     untouched = [
         _release_binding(home, SLOT_A),
@@ -3847,12 +3902,16 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
     ]
     tasks = [
         old_task,
-        _release_task(cancelled, status="cancelled", agy_launch_attempted=True, finished_at=now.isoformat()),
-        _release_task(timed_out, error="turn_timeout", agy_launch_attempted=True, finished_at=now.isoformat()),
-        _release_task(ordinary, error="transport failure", agy_launch_attempted=False),
+        _release_task(cancelled, status="cancelled", agy_launch_attempted=True, finished_at=old_time),
+        _release_task(timed_out, error="turn_timeout", agy_launch_attempted=True, finished_at=old_time),
+        _release_task(ordinary, error="transport failure", agy_launch_attempted=False, finished_at=old_time),
+        _release_task(recent_legacy, error="bridge_restarted", finished_at=now.isoformat()),
+        _release_task(earlier_task, created_at=old_time, finished_at=recent_time),
+        _release_task(earlier_task, created_at=(now - timedelta(days=3)).isoformat(), finished_at=old_time),
+        _release_task(missing_task),
         _release_task(pending, status="queued"),
     ]
-    payload = {"sessions": [*eligible, *untouched], "tasks": tasks, "requests": []}
+    payload = {"sessions": [*eligible, *protected, *untouched], "tasks": tasks, "requests": []}
     atomic_write_json(state_path(home), payload)
     trace_dir = home / "transcripts"
     cid = str(uuid.uuid4())
@@ -3869,7 +3928,6 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
     bad_trace = trace_dir / f"{timed_out['session_id']}.jsonl"
     bad_trace.write_bytes(b'{"type":' + b"?" * 300_000)
 
-    _write_slot_overlay(home, cleaner_mode="disabled")
     (agy_projects_dir() / f"{SLOT_C.project_id}.json").unlink()
     monkeypatch.setattr(agy_slots, "_running_agy_cli_processes", unexpected_runner)
     monkeypatch.setattr(agy_slots, "_windows_residuals", unexpected_runner)
@@ -3892,7 +3950,10 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
         assert {item["session_id"] for item in candidates} == {row["session_id"] for row in eligible}
         assert {item["last_task_status"] for item in candidates} == {None, "failed", "cancelled"}
         assert any(item["has_native_id"] for item in candidates)
-        assert any(item["last_active_at"] is None for item in candidates)
+        assert all(item["last_active_at"] is not None for item in candidates)
+        assert slot["binding_release"]["unverified"] == {
+            row["session_id"]: "binding activity is recent or unverified" for row in protected
+        }
         selection = candidates[:-1]
         confirm = {
             "slot": SLOT_C.name,
@@ -3905,7 +3966,13 @@ def test_binding_release_mixed_existing_shapes_through_real_http(enabled_home, m
         assert _release_http(server, "POST", route, confirm, origin="http://localhost:1")[0] == 403
         assert _release_http(server, "POST", route, {**confirm, "acknowledge_unknown_native_session": "old"})[0] == 400
         assert _release_http(server, "POST", route, {**confirm, "confirm": "SLOTC"})[0] == 400
-        assert state_path(home).read_bytes() == before
+        for row in protected:
+            request = {
+                **confirm,
+                "bindings": [*confirm["bindings"], {"session_id": row["session_id"], "snapshot": "0" * 64}],
+            }
+            assert _release_http(server, "POST", route, request)[0] == 409
+            assert state_path(home).read_bytes() == before
         code, result = _release_http(server, "POST", route, confirm)
         assert code == 200 and result["effect"] == "release_bridge_continuation_only"
         assert result["released_session_ids"] == [item["session_id"] for item in selection]
@@ -4205,21 +4272,26 @@ async def test_hard_restart_recovers_binding_with_or_without_native_identity(tmp
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr("agent_bridge.registry.install_host_env", lambda *_: None)
     config = load_config(home)
-    now = next(
-        instant
-        for n in range(3)
-        if _find_roles_for_now(config.get("antigravity").agy_slots, instant := FIXED_NOW + timedelta(days=n))[
-            "releasable"
-        ]
-        == SLOT_B
-    )
     registry = Registry(home, config, runtime_context="coordinator")
     await registry.start()
     try:
         assert await registry.flush_state()
-        [row] = _release_rows(home, SLOT_B, now)
+        now = datetime.now(UTC)
+        slot_cfg = config.get("antigravity").agy_slots
+        recent_slot_time = next(
+            now - timedelta(days=n)
+            for n in range(3)
+            if _find_roles_for_now(slot_cfg, now - timedelta(days=n))["releasable"] == SLOT_B
+        )
+        assert not _release_rows(home, SLOT_B, recent_slot_time)
+        later = next(
+            now + timedelta(days=n)
+            for n in range(2, 5)
+            if _find_roles_for_now(slot_cfg, now + timedelta(days=n))["releasable"] == SLOT_B
+        )
+        [row] = _release_rows(home, SLOT_B, later)
         assert row["session_id"] == original["session_id"] and row["last_task_status"] == "failed"
-        assert _release(home, SLOT_B, [row], now)["released_session_ids"] == [row["session_id"]]
+        assert _release(home, SLOT_B, [row], later)["released_session_ids"] == [row["session_id"]]
         registry.save()
         assert await registry.flush_state()
         assert json.loads(state_path(home).read_bytes())["sessions"][0]["proc_state"] == "dead"
@@ -4264,9 +4336,18 @@ async def test_binding_release_rechecks_running_registry_and_survives_stale_writ
         finish.set()
         result = await registry.wait_task(ticket["task_id"], timeout_sec=5)
         assert result["status"] == "completed"
-        rows = _release_rows(home, spec)
+        assert await registry.flush_state()
+        assert not _release_rows(home, spec)
+        after_finish = datetime.now(UTC) + timedelta(days=2)
+        now = next(
+            after_finish + timedelta(days=n)
+            for n in range(3)
+            if _find_roles_for_now(cfg.get("antigravity").agy_slots, after_finish + timedelta(days=n))["releasable"]
+            == spec
+        )
+        rows = _release_rows(home, spec, now)
         assert len(rows) == 1
-        _release(home, spec, rows)
+        _release(home, spec, rows, now)
         registry.save()
         assert await registry.flush_state()
         disk = json.loads(state_path(home).read_bytes())
@@ -4434,7 +4515,11 @@ def test_binding_release_real_browser_narrow_bilingual(enabled_home, chromium_la
     home = enabled_home
     spec = releasable_slot(home)
     records = [_release_binding(home, spec, cid=str(uuid.uuid4()) if i % 2 else None) for i in range(4)]
-    tasks = [_release_task(records[1], status="completed"), _release_task(records[2], status="cancelled")]
+    closed_at = (FIXED_NOW - timedelta(days=4)).isoformat()
+    tasks = [
+        _release_task(records[1], status="completed", finished_at=closed_at),
+        _release_task(records[2], status="cancelled", finished_at=closed_at),
+    ]
     atomic_write_json(state_path(home), {"sessions": records, "tasks": tasks})
     node, endpoint = chromium_layout
     script = home / "binding-browser.cjs"
@@ -4474,7 +4559,9 @@ async def test_binding_release_keeps_selected_history_through_restart_and_normal
     aged = (now - timedelta(days=31)).isoformat()
     chosen = [
         _release_binding(home, spec, owner_pid=None, last_active_at=aged),
-        _release_binding(home, spec, owner_pid=None, cid=str(uuid.uuid4()), last_active_at=now.isoformat()),
+        _release_binding(
+            home, spec, owner_pid=None, cid=str(uuid.uuid4()), last_active_at=(now - timedelta(days=2)).isoformat()
+        ),
     ]
     unselected = _release_binding(home, spec, owner_pid=None, last_active_at=aged)
     ordinary = [
@@ -4498,7 +4585,12 @@ async def test_binding_release_keeps_selected_history_through_restart_and_normal
     )
     # More than the per-session task cap, and more released tasks than the total cap.
     selected_tasks = [
-        _release_task(session, status="completed", created_at=(now - timedelta(days=i + 1)).isoformat())
+        _release_task(
+            session,
+            status="completed",
+            created_at=(now - timedelta(days=i + 2)).isoformat(),
+            finished_at=(now - timedelta(days=i + 2)).isoformat(),
+        )
         for session in chosen
         for i in range(4)
     ]
