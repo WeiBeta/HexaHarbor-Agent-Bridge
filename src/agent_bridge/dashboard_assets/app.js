@@ -2237,6 +2237,9 @@
     if (reason === "active_session") return t("agySlots.blockedSessionReasonActiveSession");
     if (reason === "unclosed_session") return t("agySlots.blockedSessionReasonUnclosedSession");
     if (reason === "unattributed_active_task") return t("agySlots.blockedSessionReasonUnattributedActiveTask");
+    if (reason === "worker_active") return t("agySlots.blockReason_worker_active");
+    if (reason === "worker_unverified") return t("agySlots.blockReason_worker_unverified");
+    if (reason === "native_identity_conflict") return t("agySlots.blockReason_native_identity_conflict");
     return reason ? String(reason) : t("agySlots.valueUnknown");
   }
 
@@ -4572,7 +4575,9 @@
           "span",
           { className: "ch-inline-pair", attrs: { "data-hot-field": "known_threads" } },
           agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.hotKnownShort")}: ` }),
-          chRenderIntValue(h.known_threads, { showZeroSuffix: hState === "ok" })
+          chIsFiniteNumber(h.known_threads)
+            ? chValueSpan("numeric", fmtInt(h.known_threads), "mono")
+            : chValueSpan("missing", t("codexHome.valMissing"))
         ),
         agyEl("span", {
           className: "badge badge-warn ch-untracked-badge",
