@@ -317,6 +317,7 @@ CALENDAR_MONDAY = datetime(2027, 1, 11, tzinfo=timezone(timedelta(hours=8)))
 
 async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, monkeypatch):
     from agent_bridge.models import TurnResult
+    from agent_bridge.persist import file_lock
     from agent_bridge.registry import Registry
 
     home = enabled_home
@@ -329,10 +330,15 @@ async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, mon
     )
     monkeypatch.setattr("agent_bridge.adapters.antigravity.resolve_command", lambda *a: ["fixture"])
 
+    def read_state():
+        path = state_path(home)
+        with file_lock(path.with_name(f"{path.name}.lock")):
+            return json.loads(path.read_bytes())
+
     async def run(self, session, task):
         nonlocal clock
         clock = tuesday + timedelta(seconds=2)
-        disk = json.loads(state_path(home).read_bytes())
+        disk = await asyncio.to_thread(read_state)
         saved = next(row for row in disk["sessions"] if row["session_id"] == session.session_id)
         argv = AgyAdapter(self.agent, home)._build_cmd(session, task)
         launched.append((saved["agy_project_id"], argv[argv.index("--project") + 1]))
@@ -343,7 +349,8 @@ async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, mon
     await reg.start()
     try:
         ticket = await reg.dispatch_task("antigravity", "fixture", str(home), user_requested=True)
-        await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        first = await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        assert first["status"] == "completed", first
         rows = {row["name"]: row for row in overview(home, tuesday)["slots"]}
         assert {name: row["slot_role"] for name, row in rows.items()} == {
             SLOT_A.name: "protected_yesterday",
@@ -352,7 +359,8 @@ async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, mon
         }
         clock = tuesday
         ticket = await reg.dispatch_task("antigravity", "fixture", str(home), user_requested=True)
-        await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        second = await reg.wait_task(ticket["task_id"], timeout_sec=5)
+        assert second["status"] == "completed", second
         assert launched == [(SLOT_A.project_id,) * 2, (SLOT_B.project_id,) * 2]
     finally:
         await reg.stop()
