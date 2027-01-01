@@ -358,7 +358,7 @@ async def test_calendar_midnight_keeps_persisted_first_binding(enabled_home, mon
         await reg.stop()
 
 
-@pytest.mark.parametrize("blocker", ["recent", "queued", "running", "worker"])
+@pytest.mark.parametrize("blocker", ["recent", "queued", "running", "worker", "dead_worker"])
 def test_calendar_role_does_not_release_protected_objects(enabled_home, monkeypatch, blocker):
     from agent_bridge.paths import pids_path
 
@@ -369,7 +369,9 @@ def test_calendar_role_does_not_release_protected_objects(enabled_home, monkeypa
     tasks = []
     if blocker == "recent":
         item["last_active_at"] = (wednesday - timedelta(hours=15)).isoformat()
-    elif blocker == "worker":
+    elif blocker in {"worker", "dead_worker"}:
+        if blocker == "dead_worker":
+            item["proc_state"] = "dead"
         atomic_write_json(pids_path(home), {item["session_id"]: {"pid": 505, "create_time": 123.0}})
         monkeypatch.setattr(
             agy_slots.psutil, "Process", lambda pid: SimpleNamespace(is_running=lambda: True, create_time=lambda: 123.0)
@@ -390,9 +392,13 @@ def test_calendar_role_does_not_release_protected_objects(enabled_home, monkeypa
     assert row["slot_role"] == "cleanup_eligible"
     assert row["cleanup_readiness"] == "blocked"
     assert row["cleanup_block_reasons"] == [
-        {"recent": "object_protected", "queued": "active_task", "running": "active_task", "worker": "worker_active"}[
-            blocker
-        ]
+        {
+            "recent": "object_protected",
+            "queued": "active_task",
+            "running": "active_task",
+            "worker": "worker_active",
+            "dead_worker": "worker_active",
+        }[blocker]
     ]
     with pytest.raises(SlotCleanupConflictError, match="blocked"):
         cleanup_agy_slot(
@@ -2558,12 +2564,15 @@ async def test_registry_never_runs_unpersisted_slot_turn(enabled_home, monkeypat
         await reg.stop()
 
 
-@pytest.mark.parametrize("restart", [False, True])
-async def test_pre_spawn_failure_retries_next_day_with_original_slot(enabled_home, monkeypatch, restart):
+@pytest.mark.parametrize("restart,registration_lost", [(False, False), (True, False), (True, True)])
+async def test_pre_spawn_failure_retries_next_day_with_original_slot(
+    enabled_home, monkeypatch, restart, registration_lost
+):
     from agent_bridge.models import TurnResult
     from agent_bridge.registry import Registry
 
     home = enabled_home
+    _write_slot_overlay(home, rotation_policy="calendar_day")
     chosen = [SLOT_A]
     monkeypatch.setattr("agent_bridge.adapters.antigravity.select_active_slot", lambda cfg: chosen[0])
 
@@ -2593,6 +2602,14 @@ async def test_pre_spawn_failure_retries_next_day_with_original_slot(enabled_hom
             return TurnResult(text="fixture", native_session_id="fixture-native")
 
         monkeypatch.setattr(AgyAdapter, "run_turn", command_only)
+        if registration_lost:
+            (agy_projects_dir() / f"{SLOT_A.project_id}.json").unlink()
+            with pytest.raises(agy_slots.SlotGuardError, match="registration is missing"):
+                await reg.dispatch_task(
+                    "antigravity", "fixture", str(home), session_id=session.session_id, user_requested=True
+                )
+            assert not commands and session.agy_project_id == SLOT_A.project_id
+            return
         second = await reg.dispatch_task(
             "antigravity", "fixture", str(home), session_id=session.session_id, user_requested=True
         )

@@ -322,17 +322,19 @@ def find_blocking_sessions(
             reason = "native_identity_conflict" if session.agy_native_identity_conflict else "unclosed_session"
         else:
             continue
-        blocked.append(
-            {
-                "session_id": session.session_id,
-                "native_session_id": session.native_session_id,
-                "proc_state": session.proc_state.value,
-                "last_active_at": session.last_active_at,
-                "reason": reason,
-            }
-        )
+        blocked.append(_blocking_row(session, reason))
     blocked.sort(key=lambda item: str(item["session_id"]))
     return blocked
+
+
+def _blocking_row(session: Session, reason: str) -> dict[str, Any]:
+    return {
+        "session_id": session.session_id,
+        "native_session_id": session.native_session_id,
+        "proc_state": session.proc_state.value,
+        "last_active_at": session.last_active_at,
+        "reason": reason,
+    }
 
 
 def _cleanup_sessions(
@@ -352,7 +354,8 @@ def _cleanup_sessions(
         for task in tasks
         if (finished := agy_slot_worker.parse_rfc3339(task.finished_at)) is None or finished >= cutoff
     }
-    blocked, idle = [], []
+    blocked = []
+    idle = {}
     for item in find_blocking_sessions(spec, sessions, tasks, agents):
         session = by_id[item["session_id"]]
         last = agy_slot_worker.parse_rfc3339(session.last_active_at)
@@ -369,23 +372,33 @@ def _cleanup_sessions(
             and last is not None
             and last < cutoff
         ):
-            idle.append(item)
+            idle[session.session_id] = item
         else:
             blocked.append(item)
-    if not idle:
-        return blocked, idle
+    blocked_ids = {item["session_id"] for item in blocked}
+    # An old state row marked dead can still have a registered worker. The
+    # process evidence governs, even when the row no longer counts as idle.
+    candidates = [
+        session
+        for session in sessions
+        if session.session_id not in blocked_ids
+        and (session.agy_slot == spec.name or session.agy_project_id == spec.project_id)
+    ]
+    if not candidates:
+        return blocked, []
     workers = _worker_registrations(home)
-    verified_idle = []
-    for item in idle:
-        sid = item["session_id"]
-        presence = (
-            _worker_presence(workers[sid], fallback_images=frozenset({"agy", "agy.exe"})) if sid in workers else False
-        )
-        if presence is False:
-            verified_idle.append(item)
-        else:
-            blocked.append({**item, "reason": "worker_active" if presence else "worker_unverified"})
-    return blocked, verified_idle
+    for session in candidates:
+        sid = session.session_id
+        records = [workers[sid]] if sid in workers else []
+        if session.pid is not None:
+            records.append(
+                {"pid": session.pid, "create_time": session.pid_create_time, "image_name": session.image_name}
+            )
+        found = [_worker_presence(record, fallback_images=None) for record in records]
+        if True in found or None in found:
+            idle.pop(sid, None)
+            blocked.append(_blocking_row(session, "worker_active" if True in found else "worker_unverified"))
+    return blocked, list(idle.values())
 
 
 def _object_cutoff(now: datetime, grace_hours: float) -> datetime:
@@ -442,7 +455,7 @@ def _release_timing_open(timing: SlotTiming, now: datetime) -> bool:
     return now.astimezone(UTC) >= cutoff
 
 
-def _worker_presence(registration: Any, *, fallback_images: frozenset[str]) -> bool | None:
+def _worker_presence(registration: Any, *, fallback_images: frozenset[str] | None) -> bool | None:
     """Return live, absent/recycled, or unverifiable for a recorded worker PID."""
     if not isinstance(registration, dict):
         return None
@@ -470,7 +483,11 @@ def _worker_presence(registration: Any, *, fallback_images: frozenset[str]) -> b
                 return False
         # A bare PID may now belong to the Registry owner. Its current image
         # can rule it out, while a matching image alone cannot prove identity.
-        elif not good_time and ntpath.basename(proc.exe()).casefold() not in fallback_images:
+        elif (
+            not good_time
+            and fallback_images is not None
+            and ntpath.basename(proc.exe()).casefold() not in fallback_images
+        ):
             return False
         # An image alone can match a different instance after PID reuse.
         return True if good_time else None
