@@ -375,7 +375,7 @@ def _record_trends(home: Path, samples: list[tuple[str | None, dict[str, Any]]],
         path = home / f"codex_storage_trend_{day.toordinal() % TREND_DAYS:02d}.json"
         try:
             previous, invalid = _day_points(path, day)
-        except OSError:
+        except (OSError, ValueError):
             healthy = False
             continue
         healthy &= not invalid

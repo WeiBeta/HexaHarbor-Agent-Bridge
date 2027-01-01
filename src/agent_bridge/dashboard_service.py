@@ -595,7 +595,7 @@ def _change_tray(home: Path | None, *, start: bool, host: str | None = None, por
             raw = b""
             pattern = rb"HH_TRAY (setup|signal|controller|publish|run) (-?\d{1,10})"
             if status_file is not None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, ValueError):
                     raw = read_direct_bytes(status_file, 64)
                 marker = re.fullmatch(pattern + rb"\r?\n", raw)
             else:

@@ -213,8 +213,8 @@ def test_restricted_path_falls_back_to_system_powershell(tmp_path, monkeypatch):
     assert dashboard_service._powershell_executable() == str(ps)
 
 
-@pytest.mark.parametrize("usable", [True, False])
-def test_tray_start_uses_detached_stdio_and_only_accepts_a_bounded_status(tmp_path, monkeypatch, caplog, usable):
+@pytest.mark.parametrize("status_kind", ["valid", "oversized", "directory_stopped", "directory_running"])
+def test_tray_start_uses_detached_stdio_and_only_accepts_a_bounded_status(tmp_path, monkeypatch, caplog, status_kind):
     script = tmp_path / "dashboard-tray.ps1"
     script.write_text("# synthetic", encoding="utf-8")
     monkeypatch.setattr(
@@ -225,7 +225,9 @@ def test_tray_start_uses_detached_stdio_and_only_accepts_a_bounded_status(tmp_pa
             environ={},
         ),
     )
-    monkeypatch.setattr(dashboard_service, "_tray_process", lambda _: None)
+    observed = []
+    monkeypatch.setattr(dashboard_service, "_tray_process", lambda _: observed[-1] if observed else None)
+    monkeypatch.setattr(dashboard_service.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(dashboard_service, "_powershell_executable", lambda: "powershell.exe")
     monkeypatch.setattr(dashboard_service, "bundled_tray_script", lambda: script)
     monkeypatch.setattr(dashboard_service, "resolve_bridge_command", lambda: ("fixture.exe", []))
@@ -237,16 +239,27 @@ def test_tray_start_uses_detached_stdio_and_only_accepts_a_bounded_status(tmp_pa
         status = Path(cmd[cmd.index("-StartupStatusFile") + 1])
         assert status.is_file()
         records.append(status)
-        data = b"HH_TRAY setup -19\n"
-        if not usable:
-            data = b"token=fixture-private\n" + b"x" * 200 + data
-        status.write_bytes(data)
+        marker = b"HH_TRAY setup -19\n"
+        if status_kind.startswith("directory"):
+            status.unlink()
+            status.mkdir()
+            (status / "fixture-private").write_bytes(marker)
+            if os.name == "nt":
+                with pytest.raises(ValueError, match="wrong file type"):
+                    dashboard_service.read_direct_bytes(status, 64)
+            if status_kind == "directory_running":
+                observed.append(object())
+        elif status_kind == "oversized":
+            status.write_bytes(b"token=fixture-private\n" + b"x" * 200 + marker)
+        else:
+            status.write_bytes(marker)
         return SimpleNamespace(poll=lambda: 3)
 
     monkeypatch.setattr(dashboard_service.subprocess, "Popen", launch)
     result = dashboard_service.start_tray(tmp_path)
-    assert result["stage"] == ("start.setup" if usable else "start.exit") and result["exit_code"] == 3
-    if usable:
+    assert result["stage"] == ("start.setup" if status_kind == "valid" else "start.exit")
+    assert result["exit_code"] == 3 and result["running"] is (status_kind == "directory_running")
+    if status_kind == "valid":
         assert result["reason"] == "HRESULT=-19"
-    assert "fixture-private" not in str(result) + caplog.text
+    assert all(marker not in str(result) + caplog.text for marker in ("fixture-private", str(tmp_path), "ValueError"))
     assert len(records) == 1 and not records[0].parent.exists()

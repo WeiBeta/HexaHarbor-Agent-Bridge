@@ -247,6 +247,50 @@ def test_dashboard_observation_has_no_request_path_and_fails_continue(isolated):
     assert status == 200 and result["state"] == "unknown" and result["homes"] == []
 
 
+@pytest.mark.parametrize("days_ago", [2, 0], ids=["historical", "current"])
+def test_dashboard_retains_other_samples_when_a_trend_slot_is_a_directory(isolated, monkeypatch, days_ago):
+    home, native, workspace = (isolated / name for name in ("bridge", "native", "workspace"))
+    native.mkdir()
+    (workspace / ".bridge-tmp-fixture").mkdir(parents=True)
+    (workspace / ".bridge-tmp-fixture" / "file").write_bytes(b"work")
+    storage = native / "state_1.sqlite"
+    storage.write_bytes(b"ab")
+    register(home, homes=[("native", native)], volumes=[("volume", native)], workspaces=[("work", workspace)])
+
+    def trend_file(at):
+        return home / f"codex_storage_trend_{at.date().toordinal() % storage_observation.TREND_DAYS:02d}.json"
+
+    healthy_days = [NOW - timedelta(days=3), NOW - timedelta(days=1)]
+    for instant in healthy_days:
+        sample_storage(home, now=instant)
+    healthy_bytes = {trend_file(instant): trend_file(instant).read_bytes() for instant in healthy_days}
+    bad = trend_file(NOW - timedelta(days=days_ago))
+    bad.mkdir()
+    marker = bad / "keep"
+    marker.write_bytes(b"protected fixture")
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="wrong file type"):
+            storage_observation.read_direct_bytes(bad, storage_observation.TREND_READ_LIMIT)
+    storage.write_bytes(b"abc")
+
+    class FrozenTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(storage_observation, "datetime", FrozenTime)
+    status, result = _request(home, "/api/storage/codex-home")
+    assert status == 200 and result["state"] == "partial" and result["warnings"] == ["trend_unavailable"]
+    [observed] = result["homes"]
+    assert observed["total_bytes"] == 3
+    assert result["volumes"][0]["total_bytes"] > 0 and result["mxc_workspaces"][0]["total_bytes"] == 4
+    assert [point["total_bytes"] for point in observed["trend"]] == ([2, 2, 3] if days_ago else [2, 2])
+    if days_ago:
+        assert json.loads(trend_file(NOW).read_bytes())["homes"][home_digest(native)]["total_bytes"] == 3
+    assert [path.name for path in bad.iterdir()] == ["keep"] and marker.read_bytes() == b"protected fixture"
+    assert all(path.read_bytes() == raw for path, raw in healthy_bytes.items())
+
+
 def _old_session(work, native, suffix, *, state="registered"):
     return Session(
         session_id=f"sess_{suffix:010x}",
