@@ -2068,19 +2068,26 @@
     return Boolean(policy === "calendar_day" && (role === "active_today" || role === "protected_yesterday"));
   }
 
-  function agyRoleLabel(slot) {
+  function agyRoleLabel(slot, data = null) {
     const raw = agyRawRole(slot);
     if (!raw) return t("agySlots.roleNotReported");
     if (raw === "active_today") return t("agySlots.roleActiveToday");
-    if (raw === "protected_yesterday") return t("agySlots.roleProtectedYesterday");
+    if (raw === "protected_yesterday") {
+      if (data && agyRotationPolicy(data) !== "calendar_day") {
+        return t("agySlots.roleYesterdayPosition");
+      }
+      return t("agySlots.roleProtectedYesterday");
+    }
     if (raw === "cleanup_eligible") return t("agySlots.roleCleanupEligible");
     return t("agySlots.roleUnknown", { role: raw });
   }
 
-  function agyRoleBadgeClass(slot) {
+  function agyRoleBadgeClass(slot, data = null) {
     const norm = agyNormalizeRole(slot?.slot_role);
     if (norm === "active_today") return "badge badge-accent";
-    if (norm === "protected_yesterday") return "badge badge-warn";
+    if (norm === "protected_yesterday") {
+      return data && agyRotationPolicy(data) !== "calendar_day" ? "badge" : "badge badge-warn";
+    }
     if (norm === "cleanup_eligible") return "badge badge-role-eligible";
     return "badge";
   }
@@ -2143,8 +2150,7 @@
     return "agy-reason-chip tone-warn";
   }
 
-  function renderAgyBlockReasonChips(reasons, readiness, opts = {}) {
-    const showCode = Boolean(opts.showCode);
+  function renderAgyBlockReasonChips(reasons, readiness) {
     const wrap = agyEl("div", { className: "agy-reason-list", attrs: { "data-agy-block-reasons": "1" } });
     if (reasons.length === 0) {
       const isReady = readiness === "ready";
@@ -2159,10 +2165,6 @@
     }
     for (const code of reasons) {
       const label = agyBlockReasonLabel(code);
-      const chipChildren = [agyEl("span", { text: label })];
-      if (showCode && AGY_KNOWN_BLOCK_REASONS.has(code)) {
-        chipChildren.push(agyEl("span", { className: "agy-reason-code mono", text: code }));
-      }
       wrap.appendChild(
         agyEl(
           "span",
@@ -2170,7 +2172,7 @@
             className: agyBlockReasonChipClass(code),
             attrs: { "data-block-reason": code, title: code },
           },
-          chipChildren
+          agyEl("span", { text: label })
         )
       );
     }
@@ -2394,7 +2396,7 @@
       missingReasons.push(t("agySlots.checkCleanerUnavailable"));
     }
     if (isCalendarLocked) {
-      missingReasons.push(t("agySlots.checkCalendarRoleLocked", { role: agyRoleLabel(slot) }));
+      missingReasons.push(t("agySlots.checkCalendarRoleLocked", { role: agyRoleLabel(slot, data) }));
     }
     if (!hasPreview) missingReasons.push(t("agySlots.checkPreviewMissing"));
     if (!isReleasable && !isDisabled && !isCalendarLocked) {
@@ -3452,7 +3454,7 @@
       items.push({ kind: "missing", text: t("agySlots.checkCleanerUnavailable") });
     }
     if (ev.isCalendarLocked) {
-      items.push({ kind: "missing", text: t("agySlots.checkCalendarRoleLocked", { role: agyRoleLabel(slot) }) });
+      items.push({ kind: "missing", text: t("agySlots.checkCalendarRoleLocked", { role: agyRoleLabel(slot, data) }) });
     }
     items.push({
       kind: ev.hasPreview ? "ok" : "missing",
@@ -3893,7 +3895,7 @@
                 { className: "agy-contract-field", attrs: { "data-agy-role-cell": "1" } },
                 agyEl("span", { className: "agy-kv-label", text: t("agySlots.fieldSlotRole") }),
                 rawRole
-                  ? agyEl("span", { className: agyRoleBadgeClass(slot), text: agyRoleLabel(slot) })
+                  ? agyEl("span", { className: agyRoleBadgeClass(slot, data), text: agyRoleLabel(slot, data), attrs: { title: rawRole } })
                   : agyEl("span", { className: "muted small-note", text: t("agySlots.roleNotReported") })
               ),
               agyEl(
@@ -3901,7 +3903,7 @@
                 { className: "agy-contract-field", attrs: { "data-agy-readiness-cell": "1" } },
                 agyEl("span", { className: "agy-kv-label", text: t("agySlots.fieldCleanupReadiness") }),
                 readiness !== null
-                  ? agyEl("span", { className: agyReadinessBadgeClass(readiness), text: agyReadinessLabel(readiness) })
+                  ? agyEl("span", { className: agyReadinessBadgeClass(readiness), text: agyReadinessLabel(readiness), attrs: { title: readiness } })
                   : agyEl("span", { className: agyStatusBadgeClass(status), text: agyStatusLabel(status) })
               )
             ),
@@ -3909,7 +3911,7 @@
               "div",
               { className: "agy-contract-reasons", attrs: { "data-agy-reasons-cell": "1" } },
               agyEl("span", { className: "agy-kv-label", text: t("agySlots.fieldBlockReasons") }),
-              renderAgyBlockReasonChips(reasons, readiness, { showCode: false })
+              renderAgyBlockReasonChips(reasons, readiness)
             ),
             eligibleProtected
               ? agyEl(
@@ -4081,7 +4083,7 @@
               "div",
               { className: "agy-trio-val" },
               selRawRole
-                ? agyEl("span", { className: agyRoleBadgeClass(selected), text: agyRoleLabel(selected) })
+                ? agyEl("span", { className: agyRoleBadgeClass(selected, data), text: agyRoleLabel(selected, data), attrs: { title: selRawRole } })
                 : agyEl("span", { className: "muted small-note", text: t("agySlots.roleNotReported") })
             ),
             roleDescText ? agyEl("div", { className: "muted small-note agy-trio-desc", text: roleDescText }) : null
@@ -4094,7 +4096,7 @@
               "div",
               { className: "agy-trio-val" },
               selReadiness !== null
-                ? agyEl("span", { className: agyReadinessBadgeClass(selReadiness), text: agyReadinessLabel(selReadiness) })
+                ? agyEl("span", { className: agyReadinessBadgeClass(selReadiness), text: agyReadinessLabel(selReadiness), attrs: { title: selReadiness } })
                 : agyEl("span", { className: agyStatusBadgeClass(selStatus), text: agyStatusLabel(selStatus) })
             ),
             agyEl("div", { className: "muted small-note agy-trio-desc", text: readinessDescText })
@@ -4103,7 +4105,7 @@
             "div",
             { className: "agy-trio-col", attrs: { "data-trio-col": "reasons" } },
             agyEl("div", { className: "agy-trio-label", text: t("agySlots.fieldBlockReasons") }),
-            renderAgyBlockReasonChips(selReasons, selReadiness, { showCode: true })
+            renderAgyBlockReasonChips(selReasons, selReadiness)
           )
         )
       );
@@ -4486,32 +4488,32 @@
     const box = agyEl(
       "div",
       {
-        className: `ch-mini-box${cfgStateRaw === "conflict" ? " ch-mini-box-danger" : cfgStateRaw === "present" ? " ch-mini-box-warn" : ""}`,
+        className: `ch-signal-box${cfgStateRaw === "conflict" ? " ch-mini-box-danger" : cfgStateRaw === "present" ? " ch-mini-box-warn" : ""}`,
         attrs: { "data-ch-sqlite-home": cfgStateRaw },
       },
       agyEl(
         "div",
         { className: "ch-mini-head" },
-        agyEl("span", { className: "ch-mini-title", text: t("codexHome.sqliteTitle") }),
+        agyEl("span", { className: "ch-mini-title mono", text: t("codexHome.sqliteLabel") }),
         agyEl("span", {
           className: cfgBadgeClass,
           text: cfgLabel,
-          attrs: { title: t("codexHome.sqliteConfigLabel") },
+          attrs: { title: `${t("codexHome.sqliteConfigLabel")}: ${cfgStateRaw}` },
         })
       ),
       agyEl(
         "div",
-        { className: "ch-mini-kv" },
+        { className: "ch-signal-kv" },
         agyEl(
-          "div",
-          { className: "ch-kv-line", attrs: { "data-sqlite-field": "ignore_user_config" } },
-          agyEl("span", { className: "ch-kv-k", text: t("codexHome.sqliteIgnoreLabel") }),
+          "span",
+          { className: "ch-inline-pair", attrs: { "data-sqlite-field": "ignore_user_config", title: `ignore_user_config=${ignoreRaw}` } },
+          agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.sqliteIgnoreShort")}: ` }),
           agyEl("span", { className: "ch-kv-v mono", text: ignoreLabel })
         ),
         agyEl(
-          "div",
-          { className: "ch-kv-line", attrs: { "data-sqlite-field": "effective_location" } },
-          agyEl("span", { className: "ch-kv-k", text: t("codexHome.sqliteEffectiveLabel") }),
+          "span",
+          { className: "ch-inline-pair", attrs: { "data-sqlite-field": "effective_location", title: `effective_location=${effRaw}` } },
+          agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.sqliteEffectiveShort")}: ` }),
           agyEl("span", { className: "ch-kv-v mono", text: effLabel })
         )
       )
@@ -4533,8 +4535,6 @@
           attrs: { "data-sqlite-risk-alert": "present" },
         })
       );
-    } else {
-      box.appendChild(agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.sqliteSeparationNote") }));
     }
 
     return box;
@@ -4548,18 +4548,18 @@
         ? h.untracked_threads.trim()
         : "unknown_protected";
     const untrackedText =
-      untrackedRaw === "unknown_protected" ? t("codexHome.hotUntrackedProtected") : untrackedRaw;
+      untrackedRaw === "unknown_protected" ? t("codexHome.hotUntrackedBadge") : untrackedRaw;
 
     return agyEl(
       "div",
       {
-        className: "ch-mini-box",
+        className: "ch-signal-box",
         attrs: { "data-ch-hot-protection": hState },
       },
       agyEl(
         "div",
         { className: "ch-mini-head" },
-        agyEl("span", { className: "ch-mini-title", text: t("codexHome.hotTitle") }),
+        agyEl("span", { className: "ch-mini-title", text: t("codexHome.hotLabel") }),
         agyEl("span", {
           className: hState === "ok" ? "badge badge-ok" : "badge badge-warn",
           text: hState === "ok" ? t("codexHome.itemStateOk") : t("codexHome.itemStateUnknown"),
@@ -4567,21 +4567,20 @@
       ),
       agyEl(
         "div",
-        { className: "ch-mini-kv" },
+        { className: "ch-signal-kv" },
         agyEl(
-          "div",
-          { className: "ch-kv-line", attrs: { "data-hot-field": "known_threads" } },
-          agyEl("span", { className: "ch-kv-k", text: t("codexHome.hotKnownLabel") }),
+          "span",
+          { className: "ch-inline-pair", attrs: { "data-hot-field": "known_threads" } },
+          agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.hotKnownShort")}: ` }),
           chRenderIntValue(h.known_threads, { showZeroSuffix: hState === "ok" })
         ),
-        agyEl(
-          "div",
-          { className: "ch-kv-line", attrs: { "data-hot-field": "untracked_threads" } },
-          agyEl("span", { className: "ch-kv-k", text: t("codexHome.hotUntrackedLabel") }),
-          agyEl("span", { className: "badge badge-warn ch-untracked-badge", text: untrackedText })
-        )
+        agyEl("span", {
+          className: "badge badge-warn ch-untracked-badge",
+          text: untrackedText,
+          attrs: { "data-hot-field": "untracked_threads", title: untrackedRaw },
+        })
       ),
-      agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.hotDisclaimer") })
+      agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.hotDisclaimerShort") })
     );
   }
 
@@ -4590,6 +4589,7 @@
       return agyEl(
         "div",
         { className: "ch-age-wrap", attrs: { "data-age-state": "missing" } },
+        agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.ageLabel")}:` }),
         chValueSpan("missing", t("codexHome.valMissing"))
       );
     }
@@ -4606,7 +4606,12 @@
         agyEl("span", { className: "ch-age-v mono", text: isNum ? fmtInt(raw) : t("codexHome.valMissing") })
       );
     });
-    return agyEl("div", { className: "ch-age-wrap", attrs: { "data-age-state": "present" } }, chips);
+    return agyEl(
+      "div",
+      { className: "ch-age-wrap", attrs: { "data-age-state": "present" } },
+      agyEl("span", { className: "ch-kv-k", text: `${t("codexHome.ageLabel")}:` }),
+      chips
+    );
   }
 
   function chRenderCategoriesList(categories) {
@@ -4640,8 +4645,7 @@
         agyEl("span", { text: t("codexHome.colCategory") }),
         agyEl("span", { text: t("codexHome.colState") }),
         agyEl("span", { className: "num", text: t("codexHome.colFiles") }),
-        agyEl("span", { className: "num", text: t("codexHome.colBytes") }),
-        agyEl("span", { text: t("codexHome.colAgeBuckets") })
+        agyEl("span", { className: "num", text: t("codexHome.colBytes") })
       )
     );
 
@@ -4682,7 +4686,7 @@
           },
           agyEl(
             "div",
-            { className: "ch-cat-cell ch-cat-name" },
+            { className: "ch-cat-cell ch-cat-name", attrs: { title: key } },
             agyEl("span", { text: chCategoryLabel(key) })
           ),
           agyEl(
@@ -4705,7 +4709,6 @@
           agyEl(
             "div",
             { className: "ch-cat-cell ch-cat-age" },
-            agyEl("span", { className: "ch-mobile-k", text: t("codexHome.colAgeBuckets") }),
             chRenderAgeBuckets(obj ? obj.age_buckets : null)
           )
         )
@@ -4716,8 +4719,8 @@
     return wrap;
   }
 
-  function chRenderTrendSection(trendArr) {
-    const analysis = chAnalyzeTrend(trendArr);
+  function chRenderTrendSection(trendArr, precomputedAnalysis = null) {
+    const analysis = precomputedAnalysis || chAnalyzeTrend(trendArr);
     const metaBadges = [
       agyEl("span", { className: "badge", text: t("codexHome.trendNoInterpBadge") }),
     ];
@@ -4732,18 +4735,6 @@
                   valid: fmtInt(analysis.validCount),
                   total: fmtInt(analysis.points.length),
                 }),
-        })
-      );
-    }
-    if (analysis.deltaBytes !== null && analysis.firstValid && analysis.lastValid) {
-      metaBadges.push(
-        agyEl("span", {
-          className: "muted small-note mono",
-          text: t("codexHome.trendDelta", {
-            firstDate: analysis.firstValid.date || "—",
-            lastDate: analysis.lastValid.date || "—",
-            delta: chFmtSignedBytes(analysis.deltaBytes) || "—",
-          }),
         })
       );
     }
@@ -4801,13 +4792,12 @@
       if (isMissing) {
         barNode = agyEl("div", {
           className: "ch-trend-missing",
-          text: t("codexHome.valMissing"),
-          attrs: { "data-point-kind": "missing" },
+          attrs: { "data-point-kind": "missing", "aria-label": t("codexHome.valMissing") },
         });
       } else if (isZero) {
         barNode = agyEl("div", {
           className: "ch-trend-bar-zero",
-          attrs: { "data-point-kind": "zero" },
+          attrs: { "data-point-kind": "zero", "aria-label": "0 B" },
         });
       } else {
         const pct = analysis.maxBytes > 0 ? Math.max(8, Math.round((pt.totalBytes / analysis.maxBytes) * 100)) : 100;
@@ -4828,7 +4818,10 @@
               title: `${pt.date || "—"} · ${valText}`,
             },
           },
-          agyEl("div", { className: "ch-trend-val mono", text: isMissing ? "—" : valText }),
+          agyEl("div", {
+            className: `ch-trend-val mono${isMissing ? " is-missing" : isZero ? " is-zero" : ""}`,
+            text: valText,
+          }),
           agyEl("div", { className: "ch-trend-track" }, barNode),
           agyEl("div", { className: "ch-trend-date mono", text: shortDate })
         )
@@ -4836,7 +4829,7 @@
     }
     wrap.appendChild(barsWrap);
 
-    // Collapsible daily + per-category breakdown (accessible on mobile / touch)
+    // Collapsible daily + per-category breakdown (keyboard & touch accessible)
     const detailRows = analysis.points.map((pt) => {
       const catEntries = Object.keys(pt.categories);
       const orderedCats = [
@@ -4851,9 +4844,9 @@
               "span",
               {
                 className: `ch-trend-cat-chip${fmt === null ? " is-missing" : v === 0 ? " is-zero" : ""}`,
-                attrs: { "data-trend-cat": k, "data-value-kind": fmt === null ? "missing" : v === 0 ? "zero" : "numeric" },
+                attrs: { "data-trend-cat": k, "data-value-kind": fmt === null ? "missing" : v === 0 ? "zero" : "numeric", title: k },
               },
-              `${k}: ${fmt === null ? t("codexHome.valMissing") : fmt}`
+              `${chCategoryLabel(k)}: ${fmt === null ? t("codexHome.valMissing") : fmt}`
             );
           })
         : [chValueSpan("missing", t("codexHome.valMissing"))];
@@ -4871,7 +4864,7 @@
       agyEl(
         "details",
         { className: "agy-ids-details ch-trend-details" },
-        agyEl("summary", { text: t("codexHome.trendDetailsToggle", { count: fmtInt(analysis.points.length) }) }),
+        agyEl("summary", { className: "ch-sub-summary", text: t("codexHome.trendDetailsToggle", { count: fmtInt(analysis.points.length) }) }),
         agyEl("div", { className: "ch-trend-detail-list" }, detailRows)
       )
     );
@@ -4895,6 +4888,64 @@
           ? t("codexHome.itemStatePartial")
           : t("codexHome.itemStateUnknown");
 
+    const trendAnalysis = chAnalyzeTrend(h.trend);
+    let trendPill;
+    if (trendAnalysis.deltaBytes !== null && trendAnalysis.firstValid && trendAnalysis.lastValid) {
+      const signed = chFmtSignedBytes(trendAnalysis.deltaBytes) || "0 B";
+      trendPill = agyEl("span", {
+        className: `ch-trend-pill mono${trendAnalysis.deltaBytes === 0 ? " is-zero" : ""}`,
+        text: t("codexHome.homeTrendDelta", { delta: signed }),
+        attrs: {
+          "data-trend-delta": "1",
+          title: t("codexHome.homeTrendDeltaTitle", {
+            firstDate: trendAnalysis.firstValid.date || "—",
+            lastDate: trendAnalysis.lastValid.date || "—",
+            delta: signed,
+            valid: fmtInt(trendAnalysis.validCount),
+            total: fmtInt(trendAnalysis.points.length),
+          }),
+        },
+      });
+    } else if (trendAnalysis.validCount === 1 && trendAnalysis.firstValid) {
+      const shortD = trendAnalysis.firstValid.date.length >= 10
+        ? trendAnalysis.firstValid.date.slice(5, 10)
+        : trendAnalysis.firstValid.date || "—";
+      trendPill = agyEl("span", {
+        className: "ch-trend-pill mono muted",
+        text: t("codexHome.homeTrendSingle", { date: shortD }),
+        attrs: { "data-trend-delta": "single", title: trendAnalysis.firstValid.date || "" },
+      });
+    } else if (trendAnalysis.points.length > 0 && trendAnalysis.validCount === 0) {
+      trendPill = chValueSpan("missing", t("codexHome.trendAllMissing"));
+    } else {
+      trendPill = agyEl("span", {
+        className: "ch-trend-pill muted",
+        text: t("codexHome.homeTrendNoData"),
+        attrs: { "data-trend-delta": "empty" },
+      });
+    }
+
+    const catsObj = h.categories && typeof h.categories === "object" && !Array.isArray(h.categories) ? h.categories : {};
+    const catKeys = Object.keys(catsObj);
+    let unsampledCatCount = 0;
+    for (const k of catKeys) {
+      const c = catsObj[k];
+      if (!c || typeof c !== "object" || chNormalizeSimpleState(c.state) !== "ok" || !chIsFiniteNumber(c.files) || !chIsFiniteNumber(c.bytes)) {
+        unsampledCatCount += 1;
+      }
+    }
+    const detailsMetaText =
+      unsampledCatCount > 0
+        ? t("codexHome.homeDetailsMetaUnsampled", {
+            cats: fmtInt(catKeys.length),
+            missing: fmtInt(unsampledCatCount),
+            pts: fmtInt(trendAnalysis.points.length),
+          })
+        : t("codexHome.homeDetailsMeta", {
+            cats: fmtInt(catKeys.length),
+            pts: fmtInt(trendAnalysis.points.length),
+          });
+
     return agyEl(
       "article",
       {
@@ -4914,17 +4965,35 @@
           "div",
           { className: "ch-home-total" },
           agyEl("span", { className: "ch-kv-k", text: t("codexHome.homeTotalLabel") }),
-          chRenderByteValue(h.total_bytes, { partial: isPartial, showZeroSuffix: isVerifiedZero })
+          chRenderByteValue(h.total_bytes, { partial: isPartial, showZeroSuffix: isVerifiedZero }),
+          trendPill
         )
       ),
       agyEl(
         "div",
-        { className: "ch-risk-grid" },
-        chRenderSqliteHomeBox(h.sqlite_home),
-        chRenderHotProtectionBox(h.hot_protection)
+        { className: "ch-signal-grid" },
+        chRenderHotProtectionBox(h.hot_protection),
+        chRenderSqliteHomeBox(h.sqlite_home)
       ),
-      chRenderCategoriesList(h.categories),
-      chRenderTrendSection(h.trend)
+      agyEl(
+        "details",
+        { className: "ch-home-details", attrs: { "data-ch-home-details": "1" } },
+        agyEl(
+          "summary",
+          { className: "ch-details-summary" },
+          agyEl("span", { className: "ch-details-summary-title", text: t("codexHome.homeDetailsSummary") }),
+          agyEl("span", {
+            className: `ch-details-meta mono${unsampledCatCount > 0 ? " is-warn" : ""}`,
+            text: detailsMetaText,
+          })
+        ),
+        agyEl(
+          "div",
+          { className: "ch-details-body" },
+          chRenderTrendSection(h.trend, trendAnalysis),
+          chRenderCategoriesList(h.categories)
+        )
+      )
     );
   }
 
@@ -4948,7 +5017,6 @@
           attrs: { "data-ch-empty-kind": topState === "unknown" ? "unavailable" : "unregistered" },
         })
       );
-      box.appendChild(agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.volumesNote") }));
       return box;
     }
 
@@ -5021,8 +5089,8 @@
             agyEl(
               "div",
               { className: "ch-vol-metric" },
-              agyEl("span", { className: "ch-kv-k", text: t("codexHome.volTotal") }),
-              chRenderByteValue(vol.total_bytes)
+              agyEl("span", { className: "ch-kv-k", text: t("codexHome.volFree") }),
+              chRenderByteValue(vol.free_bytes)
             ),
             agyEl(
               "div",
@@ -5033,8 +5101,8 @@
             agyEl(
               "div",
               { className: "ch-vol-metric" },
-              agyEl("span", { className: "ch-kv-k", text: t("codexHome.volFree") }),
-              chRenderByteValue(vol.free_bytes)
+              agyEl("span", { className: "ch-kv-k", text: t("codexHome.volTotal") }),
+              chRenderByteValue(vol.total_bytes)
             )
           )
         )
@@ -5042,7 +5110,6 @@
     }
 
     box.appendChild(list);
-    box.appendChild(agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.volumesNote") }));
     return box;
   }
 
@@ -5066,7 +5133,6 @@
           attrs: { "data-ch-empty-kind": topState === "unknown" ? "unavailable" : "unregistered" },
         })
       );
-      box.appendChild(agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.mxcNote") }));
       return box;
     }
 
@@ -5129,164 +5195,21 @@
     }
 
     box.appendChild(list);
-    box.appendChild(agyEl("div", { className: "muted ch-micro-note", text: t("codexHome.mxcNote") }));
     return box;
   }
 
-  function chRenderSummaryStrip(data, topState) {
-    const homes = Array.isArray(data.homes) ? data.homes : [];
-    const volumes = Array.isArray(data.volumes) ? data.volumes : [];
-    const workspaces = Array.isArray(data.mxc_workspaces) ? data.mxc_workspaces : [];
-
-    // Homes summary
-    let homesText;
-    if (homes.length === 0) {
-      homesText = topState === "unknown" ? t("codexHome.summaryUnavailable") : t("codexHome.summaryNotRegistered");
-    } else {
-      let okCnt = 0;
-      let partialCnt = 0;
-      let unknownCnt = 0;
-      for (const h of homes) {
-        const s = chNormalizeHomeState(h?.state);
-        if (s === "ok") okCnt += 1;
-        else if (s === "partial") partialCnt += 1;
-        else unknownCnt += 1;
-      }
-      homesText = t("codexHome.summaryHomesCounts", {
-        total: fmtInt(homes.length),
-        ok: fmtInt(okCnt),
-        partial: fmtInt(partialCnt),
-        unknown: fmtInt(unknownCnt),
-      });
-    }
-
-    // sqlite_home risk summary
-    let sqliteText;
-    let sqliteTone = "";
-    if (homes.length === 0) {
-      sqliteText = topState === "unknown" ? t("codexHome.summaryUnavailable") : t("codexHome.summaryNotRegistered");
-    } else {
-      let conflictCnt = 0;
-      let presentCnt = 0;
-      let unknownCnt = 0;
-      for (const h of homes) {
-        const cs = h?.sqlite_home?.config_state;
-        if (cs === "conflict") conflictCnt += 1;
-        else if (cs === "present") presentCnt += 1;
-        else if (cs !== "not_set") unknownCnt += 1;
-      }
-      if (conflictCnt > 0) {
-        sqliteText = t("codexHome.summarySqliteConflict", { conflict: fmtInt(conflictCnt), present: fmtInt(presentCnt) });
-        sqliteTone = "tone-danger";
-      } else if (presentCnt > 0) {
-        sqliteText = t("codexHome.summarySqlitePresent", { present: fmtInt(presentCnt) });
-        sqliteTone = "tone-warn";
-      } else if (unknownCnt > 0) {
-        sqliteText = t("codexHome.summarySqliteUnknown", { unknown: fmtInt(unknownCnt) });
-        sqliteTone = "tone-warn";
-      } else {
-        sqliteText = t("codexHome.summarySqliteClear");
-      }
-    }
-
-    // Hot protection index summary (never treat null as 0)
-    let hotText;
-    if (homes.length === 0) {
-      hotText = topState === "unknown" ? t("codexHome.summaryUnavailable") : t("codexHome.summaryNotRegistered");
-    } else {
-      let sum = 0;
-      let hasNum = false;
-      let hasMissing = false;
-      for (const h of homes) {
-        const kt = h?.hot_protection?.known_threads;
-        const hs = chNormalizeSimpleState(h?.hot_protection?.state);
-        if (hs === "ok" && chIsFiniteNumber(kt)) {
-          sum += kt;
-          hasNum = true;
-        } else {
-          hasMissing = true;
-        }
-      }
-      if (!hasNum) {
-        hotText = t("codexHome.valMissing");
-      } else if (hasMissing) {
-        hotText = t("codexHome.summaryThreadsAtLeast", { count: fmtInt(sum) });
-      } else {
-        hotText = t("codexHome.summaryThreadsExact", { count: fmtInt(sum) });
-      }
-    }
-
-    // Volumes + MXC summary
-    const infraParts = [];
-    if (volumes.length > 0) {
-      let lowVol = 0;
-      let sampledVol = 0;
-      for (const v of volumes) {
-        const r = chComputeVolumeFreeRatio(v);
-        if (r) {
-          sampledVol += 1;
-          if (r.level === "low") lowVol += 1;
-        }
-      }
-      infraParts.push(
-        lowVol > 0
-          ? t("codexHome.summaryVolLow", { low: fmtInt(lowVol) })
-          : t("codexHome.summaryVolOk", { ok: fmtInt(sampledVol), total: fmtInt(volumes.length) })
-      );
-    }
-    if (workspaces.length > 0) {
-      let dirSum = 0;
-      let hasDirNum = false;
-      let hasDirMissing = false;
-      for (const w of workspaces) {
-        if (chNormalizeSimpleState(w?.state) === "ok" && chIsFiniteNumber(w?.nonempty_temp_dirs)) {
-          dirSum += w.nonempty_temp_dirs;
-          hasDirNum = true;
-        } else {
-          hasDirMissing = true;
-        }
-      }
-      if (!hasDirNum) {
-        infraParts.push(t("codexHome.summaryMxcMissing"));
-      } else if (hasDirMissing) {
-        infraParts.push(t("codexHome.summaryMxcAtLeast", { dirs: fmtInt(dirSum) }));
-      } else {
-        infraParts.push(t("codexHome.summaryMxcExact", { dirs: fmtInt(dirSum) }));
-      }
-    }
-    const infraText =
-      infraParts.length > 0
-        ? infraParts.join(" · ")
-        : topState === "unknown"
-          ? t("codexHome.summaryUnavailable")
-          : t("codexHome.summaryNotRegistered");
-
+  function chRenderScopeDetails() {
     return agyEl(
-      "div",
-      { className: "ch-summary-strip", attrs: { "data-ch-summary": "1" } },
+      "details",
+      { className: "ch-scope-details", attrs: { "data-ch-scope-details": "1" } },
+      agyEl("summary", { className: "ch-scope-summary", text: t("codexHome.scopeDetailsToggle") }),
       agyEl(
-        "div",
-        { className: "ch-summary-item" },
-        agyEl("span", { className: "ch-kv-k", text: t("codexHome.summaryHomes") }),
-        agyEl("span", { className: "ch-summary-val mono", text: homesText })
-      ),
-      agyEl(
-        "div",
-        { className: `ch-summary-item${sqliteTone ? ` ${sqliteTone}` : ""}` },
-        agyEl("span", { className: "ch-kv-k", text: t("codexHome.summarySqliteRisk") }),
-        agyEl("span", { className: "ch-summary-val", text: sqliteText })
-      ),
-      agyEl(
-        "div",
-        { className: "ch-summary-item" },
-        agyEl("span", { className: "ch-kv-k", text: t("codexHome.summaryHotProtection") }),
-        agyEl("span", { className: "ch-summary-val mono", text: hotText })
-      ),
-      agyEl(
-        "div",
-        { className: "ch-summary-item" },
-        agyEl("span", { className: "ch-kv-k", text: t("codexHome.summaryVolumesMxc") }),
-        agyEl("span", { className: "ch-summary-val mono", text: infraText })
+        "ul",
+        { className: "ch-scope-list" },
+        agyEl("li", { text: t("codexHome.scopeItemZeroMissing") }),
+        agyEl("li", { text: t("codexHome.scopeItemHot") }),
+        agyEl("li", { text: t("codexHome.scopeItemSqlite") }),
+        agyEl("li", { text: t("codexHome.scopeItemTrend") })
       )
     );
   }
@@ -5397,9 +5320,10 @@
     const sampledFormatted = chFmtUtcTime(data.sampled_at);
     if (sampledEl) {
       sampledEl.textContent = sampledFormatted
-        ? t("codexHome.sampledAtLabel", { time: sampledFormatted })
+        ? t("codexHome.sampledAtLabel", { time: sampledFormatted.replace(/ UTC$/, "") })
         : t("codexHome.sampledAtMissing");
       sampledEl.setAttribute("data-sampled-state", sampledFormatted ? "ok" : "missing");
+      if (sampledFormatted) sampledEl.setAttribute("title", sampledFormatted);
     }
 
     if (topState === "disabled") {
@@ -5450,7 +5374,7 @@
     if (topState === "partial") {
       root.appendChild(
         agyEl("div", {
-          className: "agy-notice agy-notice-warn",
+          className: "agy-notice agy-notice-warn ch-compact-notice",
           text: t("codexHome.partialNotice"),
           attrs: { "data-ch-partial-notice": "1" },
         })
@@ -5458,30 +5382,14 @@
     } else if (topState === "unknown") {
       root.appendChild(
         agyEl("div", {
-          className: "agy-notice agy-notice-danger",
+          className: "agy-notice agy-notice-danger ch-compact-notice",
           text: t("codexHome.unknownNotice"),
           attrs: { "data-ch-unknown-notice": "1" },
         })
       );
     }
 
-    // 4-state legend (True Zero vs Missing vs Partial vs Unavailable)
-    root.appendChild(
-      agyEl(
-        "div",
-        { className: "ch-legend", attrs: { "data-ch-legend": "1" } },
-        agyEl("span", { className: "ch-legend-title", text: t("codexHome.legendTitle") }),
-        agyEl("span", { className: "ch-legend-item is-zero", text: t("codexHome.legendZero") }),
-        agyEl("span", { className: "ch-legend-item is-missing", text: t("codexHome.legendMissing") }),
-        agyEl("span", { className: "ch-legend-item is-partial", text: t("codexHome.legendPartial") }),
-        agyEl("span", { className: "ch-legend-item is-unavail", text: t("codexHome.legendUnavailable") })
-      )
-    );
-
-    // Compact summary strip
-    root.appendChild(chRenderSummaryStrip(data, topState));
-
-    // Registered Codex Homes
+    // Registered Codex Homes (default: Total + Delta, Hot Protection, sqlite_home risk; details folded in semantic <details>)
     const homes = Array.isArray(data.homes) ? data.homes : [];
     const homesWrap = agyEl(
       "div",
@@ -5515,6 +5423,9 @@
         chRenderMxcWorkspacesSection(data.mxc_workspaces, topState)
       )
     );
+
+    // Semantic expandable legend & data boundary rules (collapsed by default, keyboard-accessible)
+    root.appendChild(chRenderScopeDetails());
   }
 
   // ==================== Navigation & Refresh ====================
