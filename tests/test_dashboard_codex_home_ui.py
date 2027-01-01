@@ -42,7 +42,7 @@ function sample() {
           {date: "2027-01-01", total_bytes: 0, categories: {sessions: 0}},
           {date: "2027-01-02", total_bytes: null, categories: {sessions: null}},
           {date: "2027-01-04", total_bytes: 4096, categories: {sessions: 4096}},
-        ], sqlite_home: sqlite, hot_protection: {...hot, known_threads: 4}},
+        ], sqlite_home: sqlite, hot_protection: {...hot, state: "unknown", known_threads: null}},
     ],
     volumes: [
       {name: "buffer", state: "ok", total_bytes: 1000000, used_bytes: 980000, free_bytes: 20000},
@@ -57,8 +57,15 @@ function agy(policy, variant) {
     guard_error: null, blocked_sessions: [], idle_sessions: [],
     project_file_exists: true, project_is_empty: true, bound_sessions_count: 0, last_cleanup: null,
   };
+  const sessionReasons = ["worker_active", "worker_unverified", "native_identity_conflict"];
   const states = {
-    blocked: {status: "blocked", cleanup_readiness: "blocked", cleanup_block_reasons: ["object_protected"]},
+    blocked: {
+      status: "blocked", cleanup_readiness: "blocked",
+      cleanup_block_reasons: ["object_protected", ...sessionReasons],
+      blocked_sessions: sessionReasons.map((reason, index) => ({
+        reason, session_id: "sess_fixture_" + index, proc_state: "idle_unloaded",
+      })),
+    },
     unknown: {status: "unknown", cleanup_readiness: "unknown", cleanup_block_reasons: ["state_unverified"]},
     disabled: {status: "releasable", cleanup_readiness: "disabled", cleanup_block_reasons: ["cleaner_disabled"]},
   };
@@ -143,6 +150,21 @@ async function main() {
   const mixedDetails = mixedHome + " details[data-ch-home-details]";
   const scopeDetails = panel + " details[data-ch-scope-details]";
   const stateBadge = mixedHome + ' [data-cat-key="state_sqlite"] .ch-cat-state .badge';
+  const workerRows = slotRoot + " [data-agy-blocked-sessions]";
+  const hotField = ' [data-ch-hot-protection] [data-hot-field="known_threads"]';
+  const copy = {
+    zh: {
+      workers: ["已登记的 AGY 工作进程运行中", "已登记的 AGY 工作进程状态未核验", "原生会话身份冲突"],
+      index: "仅已裁账索引", caution: "0 不推定活动线程或真实库为空\uFF0C不授清理资格",
+      scope: "仅统计已裁账索引", missing: "缺样",
+    },
+    en: {
+      workers: ["Registered AGY worker process active", "Registered AGY worker process unverified", "Native identity conflict"],
+      index: "Pruned index only", caution: "0 does not imply no active threads or empty DB, nor grant cleanup",
+      scope: "counts the pruned index only", missing: "No sample",
+    },
+  };
+  const text = selector => evaluate("document.querySelector(" + JSON.stringify(selector) + ").textContent.trim()");
   const height = () => evaluate("document.querySelector('" + panel + "').getBoundingClientRect().height");
   const fold = async (selector, open) => {
     const details = "document.querySelector(" + JSON.stringify(selector) + ")";
@@ -211,8 +233,28 @@ async function main() {
       assert.ok(body.toLowerCase().includes(label.toLowerCase()), body.slice(0, 140));
       dims[locale + viewport] = [await geometry(panel, viewport), await geometry("#agy-slots-panel", viewport)];
       await screenshot(panel, locale + "-" + viewport + "-storage");
+      await click(blockCard);
+      await waitFor(exists(workerRows));
+      const reasonText = await text(workerRows);
+      for (const reason of copy[locale].workers) assert.ok(reasonText.includes(reason), reasonText);
+      for (const code of ["worker_active", "worker_unverified", "native_identity_conflict"]) {
+        assert.ok(!reasonText.includes(code), reasonText);
+      }
+      assert.equal(await evaluate("document.getElementById('btn-agy-preview')?.disabled"), true);
+      assert.equal(await evaluate("document.getElementById('btn-agy-live-open')?.disabled"), true);
+      await geometry("#agy-slots-panel", viewport);
       await screenshot("#agy-slots-panel", locale + "-" + viewport + "-agy");
+      assert.ok((await text(emptyHome + hotField)).includes(copy[locale].index));
+      assert.equal(await text(emptyHome + hotField + ' [data-value-kind="numeric"]'), "0");
+      assert.ok((await text(emptyHome + " [data-ch-hot-protection] .ch-micro-note")).includes(copy[locale].caution));
+      await geometry(panel, viewport);
+      await screenshot(emptyHome + " [data-ch-hot-protection]", locale + "-" + viewport + "-hot-protection");
+      assert.equal(await text(mixedHome + hotField + ' [data-value-kind="missing"]'), copy[locale].missing);
       await fold(mixedDetails, true);
+      await fold(scopeDetails, true);
+      const scope = await text(scopeDetails);
+      assert.ok(scope.includes(copy[locale].scope) && /known_threads/.test(scope), scope);
+      await fold(scopeDetails, false);
       await geometry(panel, viewport);
       if (locale === "en" && viewport === 1280) {
         unavailable = await evaluate("(() => {" +
@@ -286,7 +328,7 @@ async function main() {
   assert.ok(observed.every(call => call.method === "GET"), JSON.stringify(observed));
   console.log(JSON.stringify({dims, compactHeight, expandedHeight, unavailable,
     checks: ["dual-language", "themes", "collapsed-details", "zero/missing", "empty-trend",
-      "read-only", "hourly", "guarded", "legacy-fields", "legacy-404", "503"]}));
+      "pruned-index-only", "worker-and-identity-reasons", "read-only", "hourly", "guarded", "legacy-fields", "legacy-404", "503"]}));
   ws.close();
 }
 
