@@ -1165,6 +1165,8 @@ class _SyntheticDashboardState:
         }
         self.next_cleanup_status: int = 200
         self.next_cleanup_response: dict[str, Any] = {}
+        self.codex_home_status: int = 404
+        self.codex_home_payload: dict[str, Any] = {"ok": False, "error": "unavailable"}
 
 
 def _start_synthetic_server() -> tuple[ThreadingHTTPServer, threading.Thread, _SyntheticDashboardState]:
@@ -1200,6 +1202,8 @@ def _start_synthetic_server() -> tuple[ThreadingHTTPServer, threading.Thread, _S
                 csrf = shared.csrf
                 rev = shared.revision
                 slots_payload = json.loads(json.dumps(shared.slots_payload))
+                codex_home_status = shared.codex_home_status
+                codex_home_payload = dict(shared.codex_home_payload)
 
             if path == "/":
                 html = (assets_dir / "index.html").read_text(encoding="utf-8")
@@ -1220,7 +1224,18 @@ def _start_synthetic_server() -> tuple[ThreadingHTTPServer, threading.Thread, _S
                 self._send_bytes(200, "application/json; charset=utf-8", (assets_dir / "locales" / fname).read_bytes())
                 return
             if path == "/api/meta":
-                self._send_json(200, {"ok": True, "locale": locale, "agents": [], "default_agents": [], "cwds": []})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "locale": locale,
+                        "agents": [],
+                        "default_agents": [],
+                        "cwds": [],
+                        "version": "0.2.1-fixture",
+                        "total_records": 0,
+                    },
+                )
                 return
             if path == "/api/version":
                 self._send_json(200, {"ok": True, "revision": rev, "locale": locale, "imported_receipts": 0})
@@ -1289,6 +1304,9 @@ def _start_synthetic_server() -> tuple[ThreadingHTTPServer, threading.Thread, _S
             if path == "/api/agy/slots":
                 self._send_json(200, slots_payload)
                 return
+            if path == "/api/storage/codex-home":
+                self._send_json(codex_home_status, codex_home_payload)
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"not found: {path}"})
 
         def do_PUT(self) -> None:
@@ -1337,6 +1355,10 @@ def _start_synthetic_server() -> tuple[ThreadingHTTPServer, threading.Thread, _S
                         shared.next_cleanup_response = body["next_cleanup_response"]
                     if "bump_revision" in body:
                         shared.revision = str(body["bump_revision"])
+                    if "codex_home_status" in body:
+                        shared.codex_home_status = int(body["codex_home_status"])
+                    if "codex_home_payload" in body:
+                        shared.codex_home_payload = body["codex_home_payload"]
                     if body.get("clear_requests"):
                         shared.requests.clear()
                     snap = list(shared.requests)

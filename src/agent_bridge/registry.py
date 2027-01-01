@@ -2331,7 +2331,9 @@ class Registry:
                         guarding_legacy=self._keep_unattributed_codex,
                     )
                     if retain:
-                        log.warning("Codex hot-protection evidence is incomplete for %d prunable session(s)", len(retain))
+                        log.warning(
+                            "Codex hot-protection evidence is incomplete for %d prunable session(s)", len(retain)
+                        )
                         drop_sessions -= retain
                         drop_tasks = {tid for tid in drop_tasks if self.tasks[tid].session_id not in retain}
                 if not (drop_sessions or drop_tasks):

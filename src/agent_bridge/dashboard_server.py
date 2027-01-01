@@ -581,7 +581,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/storage/codex-home":
                 if urlparse(self.path).query:
-                    self._send_json({"ok": False, "error": "storage observation does not accept query parameters"}, status=HTTPStatus.BAD_REQUEST)
+                    self._send_json(
+                        {"ok": False, "error": "storage observation does not accept query parameters"},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
                     return
                 self._send_json(self.server.storage_observer.read())
                 return
