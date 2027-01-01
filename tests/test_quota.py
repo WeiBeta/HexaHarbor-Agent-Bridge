@@ -867,7 +867,7 @@ async def test_codex_timeout_returns_before_resistant_child_cleanup(monkeypatch,
         "import time; time.sleep(60)",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
     real_kill = processes.kill_tree
     signals = []

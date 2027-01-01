@@ -1105,7 +1105,7 @@ def test_exact_version_and_effort():
     from agent_bridge import __version__
     from agent_bridge.models import normalize_effort
 
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
     assert normalize_effort("xhigh", agent="codex", allow_xhigh=True) == "xhigh"
 
 

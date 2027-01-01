@@ -10,10 +10,12 @@ and structured event payloads are the product's output and are left alone.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 import re
 from datetime import datetime
-from typing import Literal
+from typing import BinaryIO, Literal
 
 _REDACT_LIMIT = 4096
 
@@ -95,3 +97,68 @@ def redact_diagnostic(text: str) -> str:
     text = re.sub(r"""(?i)\b(?:https?|wss?)://[^\s<>"']+""", "[redacted URL]", text)
     text = re.sub(r"\b(?:sk-[\w-]+|gh[pousr]_\w+|tp-[A-Za-z0-9_-]{16,})\b", "[redacted]", text)
     return text[:_REDACT_LIMIT]
+
+
+class BoundedOutput:
+    """Drain diagnostics while retaining only a fixed-size prefix and tail."""
+
+    def __init__(self, limit: int = 4096) -> None:
+        if limit < 2:
+            raise ValueError("bounded output requires at least two bytes")
+        self._first_limit = limit // 2
+        self._tail_limit = limit - self._first_limit
+        self._first = b""
+        self._tail = b""
+        self.clipped = False
+
+    def feed(self, block: bytes) -> None:
+        first = min(self._first_limit - len(self._first), len(block))
+        self._first += block[:first]
+        remaining = block[first:]
+        self.clipped |= len(self._tail) + len(remaining) > self._tail_limit
+        self._tail = (self._tail + remaining)[-self._tail_limit :]
+
+    def read(self, stream: BinaryIO) -> None:
+        while block := stream.read(4096):
+            self.feed(block)
+
+    async def aread(self, stream: asyncio.StreamReader) -> None:
+        while block := await stream.read(4096):
+            self.feed(block)
+
+    @property
+    def data(self) -> bytes:
+        return self._first + self._tail
+
+    def log_stderr(self, logger: logging.Logger, label: str, *, failed: bool = False) -> None:
+        if not self.data and not self.clipped:
+            return
+        if self.clipped:
+            # A clipped line can sever the field name from a secret value.
+            raw = self._first.rpartition(b"\n")[0] + b"\n...\n" + self._tail.partition(b"\n")[2]
+        else:
+            raw = self.data
+        text = redact_diagnostic(raw.decode("utf-8", errors="replace"))
+        # Shell diagnostics can embed paths and control sequences even after
+        # URI/credential redaction.
+        text = re.sub(r'(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"<>|]+', "[redacted path]", text)
+        text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text).strip()
+        logger.log(
+            logging.WARNING if failed else logging.DEBUG, "%s stderr (truncated=%s): %s", label, self.clipped, text
+        )
+
+
+async def capture_probe(proc: asyncio.subprocess.Process, stdout: BoundedOutput, stderr: BoundedOutput) -> None:
+    assert proc.stdout is not None and proc.stderr is not None
+    readers = (
+        asyncio.create_task(stdout.aread(proc.stdout)),
+        asyncio.create_task(stderr.aread(proc.stderr)),
+        asyncio.create_task(proc.wait()),
+    )
+    try:
+        await asyncio.gather(*readers)
+    finally:
+        for reader in readers:
+            if not reader.done():
+                reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)

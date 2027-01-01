@@ -13,7 +13,9 @@ One short-lived process per lookup; the registry cache keeps that rare.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -22,6 +24,7 @@ from typing import Any
 from agent_bridge.codex_exec import resolve_codex_command, store_command
 from agent_bridge.codex_store import StoreCodex, launch_guard
 from agent_bridge.config import AgentConfig
+from agent_bridge.diagnostics import BoundedOutput
 from agent_bridge.processes import reap_subprocess
 from agent_bridge.quota import (
     QuotaBalance,
@@ -42,6 +45,7 @@ CLIENT_INFO = {"name": "agent-bridge", "title": "Agent Bridge", "version": "1"}
 # rateLimits read returns empty. The community tools all settle on ~500ms.
 POST_INIT_SETTLE_SEC = 0.5
 READ_LIMIT = 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 def parse_codex_rate_limits(result: Mapping[str, Any] | None) -> QuotaStatus:
@@ -143,18 +147,24 @@ async def read_codex_rate_limits(
             "app-server",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             env=dict(env),
             limit=READ_LIMIT,
             **kwargs,
         )
+    errors = BoundedOutput()
+    assert proc.stderr is not None
+    receive_stderr = asyncio.create_task(errors.aread(proc.stderr))
+    answered = False
     try:
         await _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": CLIENT_INFO}})
         await _read_response(proc, 1)
         await _send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
         await asyncio.sleep(POST_INIT_SETTLE_SEC)
         await _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
-        return await _read_response(proc, 2)
+        result = await _read_response(proc, 2)
+        answered = True
+        return result
     finally:
         cleanup = asyncio.create_task(reap_subprocess(proc, timeout=2.0))
         try:
@@ -164,6 +174,10 @@ async def read_codex_rate_limits(
             # finally block is already reaping. Finish its kill escalation.
             await cleanup
             raise
+        finally:
+            with contextlib.suppress(TimeoutError, OSError):
+                await asyncio.wait_for(receive_stderr, timeout=0.25)
+            errors.log_stderr(log, "Codex quota app-server", failed=not answered)
 
 
 async def fetch_codex_quota(cfg: AgentConfig, env: Mapping[str, str]) -> QuotaStatus:

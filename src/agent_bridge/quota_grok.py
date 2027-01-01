@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_bridge.config import AgentConfig
+from agent_bridge.diagnostics import BoundedOutput, capture_probe
 from agent_bridge.grok_observe import grok_home
 from agent_bridge.processes import reap_subprocess, resolve_command
 from agent_bridge.quota import (
@@ -37,6 +39,9 @@ from agent_bridge.quota_endpoints import GROK_AUTH, GROK_AUTH_SCOPE, quota_block
 
 SOURCE = "grok build GET /v1/billing?format=credits (experimental)"
 BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+log = logging.getLogger(__name__)
+
+
 def grok_auth_headers(
     home: Path, *, version: str, auth_path: Path | None = None, now: float | None = None,
 ) -> tuple[dict[str, str] | None, str | None]:
@@ -75,14 +80,27 @@ def grok_auth_headers(
 async def _grok_version(cfg: AgentConfig, env: Mapping[str, str]) -> str | None:
     command = await asyncio.to_thread(resolve_command, cfg.command, cfg.fallback_commands)
     proc = await asyncio.create_subprocess_exec(
-        command[0], "--no-auto-update", "--version", env=dict(env),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        command[0],
+        "--no-auto-update",
+        "--version",
+        env=dict(env),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
+    out, err = BoundedOutput(), BoundedOutput()
     try:
-        out, _ = await proc.communicate()
-        match = re.search(r"\bgrok\s+(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)", out.decode("utf-8", errors="replace"))
-        return match.group(1) if match else None
+        await capture_probe(proc, out, err)
+        if proc.returncode == 0:
+            for stream in (out, err):
+                if not stream.clipped:
+                    match = re.search(
+                        r"\bgrok\s+(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)", stream.data.decode("utf-8", errors="replace")
+                    )
+                    if match:
+                        return match.group(1)
+        return None
     finally:
+        err.log_stderr(log, "Grok quota version probe", failed=proc.returncode != 0)
         await reap_subprocess(proc)
 
 

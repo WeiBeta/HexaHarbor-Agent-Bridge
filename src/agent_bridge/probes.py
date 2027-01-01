@@ -12,6 +12,7 @@ from agent_bridge.codex_exec import resolve_codex_command, store_command
 from agent_bridge.codex_store import StoreCodex, launch_guard
 from agent_bridge.config import AgentConfig, EnvConfig
 from agent_bridge.devin_meta import apply_devin_env
+from agent_bridge.diagnostics import BoundedOutput, capture_probe
 from agent_bridge.dsh_home import (
     apply_dsh_worker_env,
     command_has_native_acp,
@@ -129,25 +130,30 @@ async def _agy_catalog(command: list[str], env: dict[str, str]) -> dict:
             "models",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             env=env,
         )
     except OSError:
         return {**unknown, "reason": "could not start catalog command"}
+    out, err = BoundedOutput(256 * 1024), BoundedOutput()
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        await asyncio.wait_for(capture_probe(proc, out, err), timeout=12)
     except TimeoutError:
         await reap_subprocess(proc)
         return {**unknown, "reason": "catalog command timed out"}
     except asyncio.CancelledError:
         await reap_subprocess(proc)
         raise
+    finally:
+        err.log_stderr(log, "AGY model catalog", failed=proc.returncode != 0)
     if proc.returncode != 0:
         return {**unknown, "reason": f"catalog command exited {proc.returncode}"}
+    if out.clipped:
+        return {**unknown, "reason": "catalog response exceeded the capture limit"}
 
     # AGY emits id<TAB>display name. Ignore banners; never derive an ID from a label.
     models = []
-    for line in ANSI_ESCAPE_RE.sub("", out.decode("utf-8", errors="replace")).splitlines():
+    for line in ANSI_ESCAPE_RE.sub("", out.data.decode("utf-8", errors="replace")).splitlines():
         slug, _, label = line.strip().partition("\t")
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", slug) and label.strip():
             models.append({"id": slug, "label": label.strip()})
@@ -167,6 +173,7 @@ async def probe_agent(cfg: AgentConfig, env_config: EnvConfig | None = None, *, 
         config=env_config,
         log_fill=False,
     )
+
     def _resolve_probe_command() -> list[str]:
         if cfg.name == "dsh":
             return resolve_dsh_command(cfg.command, cfg.fallback_commands)

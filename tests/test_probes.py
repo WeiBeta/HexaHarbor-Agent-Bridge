@@ -23,9 +23,18 @@ class VersionProcess:
         self.returncode = returncode
         self._out = out
         self._err = err
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stdout.feed_data(out)
+        self.stderr.feed_data(err)
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
 
     async def communicate(self):
         return self._out, self._err
+
+    async def wait(self):
+        return self.returncode
 
 
 @pytest.mark.parametrize(
@@ -75,11 +84,11 @@ async def test_agy_catalog_is_opt_in_and_never_guesses(monkeypatch, output, code
 
 @pytest.mark.asyncio
 async def test_agy_catalog_timeout_reaps_only_its_probe(monkeypatch):
-    class TimedOut:
-        async def communicate(self):
+    class TimedOut(VersionProcess):
+        async def wait(self):
             raise TimeoutError
 
-    proc = TimedOut()
+    proc = TimedOut(-1)
     reaped = []
 
     async def spawn(*args, **kwargs):
@@ -317,6 +326,7 @@ async def test_probe_does_not_inject_worker_context(monkeypatch):
     monkeypatch.delenv(WORKER_CONTEXT_ENV, raising=False)
     monkeypatch.setattr("agent_bridge.probes.build_worker_env", spy)
     monkeypatch.setattr("agent_bridge.probes.resolve_command", _fake_resolve)
+
     async def fake_version(_exe):
         return "probe"
 

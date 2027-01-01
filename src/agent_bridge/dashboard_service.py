@@ -26,13 +26,14 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, BinaryIO, Literal, Protocol
 from uuid import uuid4
 
 import psutil
 from pydantic import BaseModel, Field, field_validator
 
 from agent_bridge.cli import detect_install
+from agent_bridge.diagnostics import BoundedOutput
 from agent_bridge.paths import (
     billing_dir,
     bridge_home,
@@ -368,11 +369,37 @@ def _powershell_executable() -> str | None:
     if os.name != "nt":
         return None
     # Windows PowerShell 5.1 always bundles System.Windows.Forms & System.Drawing.
-    for candidate in ("powershell.exe", "pwsh.exe", "pwsh"):
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    system_root = Path(os.environ.get("SystemRoot", ""))
+    if system_root.is_absolute():
+        legacy = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if legacy.is_file():
+            return str(legacy)
+    for candidate in ("pwsh.exe", "pwsh"):
         found = shutil.which(candidate)
         if found:
             return found
     return None
+
+
+def _tray_start_stderr(
+    stack: contextlib.ExitStack,
+) -> tuple[BinaryIO, BoundedOutput, threading.Thread]:
+    reader, writer = os.pipe()
+    source = os.fdopen(reader, "rb", buffering=0)
+    sink = stack.enter_context(os.fdopen(writer, "wb", buffering=0))
+    captured = BoundedOutput()
+
+    def drain() -> None:
+        with source, contextlib.suppress(OSError):
+            captured.read(source)
+
+    # An active tray can outlive both startup and the dashboard process.
+    thread = threading.Thread(target=drain, name="tray-start-stderr", daemon=True)
+    thread.start()
+    return sink, captured, thread
 
 
 def _detached_kwargs() -> dict[str, Any]:
@@ -507,20 +534,25 @@ def _change_tray(home: Path | None, *, start: bool, host: str | None = None, por
         if not script.is_file():
             return _tray_problem(stage, "未找到 dashboard-tray.ps1", running)
         cmd = _tray_command(ps, script, resolved, start=start, host=host, port=port)
-        # Unlike a PIPE, a temporary file never needs a resident reader. It is
-        # automatically removed when both the parent and the child close it.
         stage = f"{action}.launch"
-        with tempfile.TemporaryFile() as errors:
+        with contextlib.ExitStack() as stack:
             kwargs = _dashboard_service_kwargs()
-            kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+            kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             child = None
+            captured = capture_thread = None
             code = 0
             if start:
-                child = subprocess.Popen(cmd, **kwargs)
+                writer, captured, capture_thread = _tray_start_stderr(stack)
+                kwargs["stderr"] = writer
+                try:
+                    child = subprocess.Popen(cmd, **kwargs)
+                finally:
+                    writer.close()
             else:
                 # Bound only the short-lived helper that signals this home's
                 # event. A stuck tray remains under its own process's control.
-                kwargs["stdout"] = errors
+                errors = stack.enter_context(tempfile.TemporaryFile())
+                kwargs.update(stdout=errors, stderr=errors)
                 try:
                     signal = subprocess.run(cmd, timeout=5.0, check=False, **kwargs)
                 except subprocess.TimeoutExpired:
@@ -564,6 +596,9 @@ def _change_tray(home: Path | None, *, start: bool, host: str | None = None, por
                         "message": "系统托盘已启动" if start else "系统托盘已关闭",
                         "outcome": "started" if start else "stopped",
                     }
+                if captured is not None and capture_thread is not None:
+                    capture_thread.join(timeout=0.25)
+                    captured.log_stderr(log, "Tray startup", failed=True)
                 if start and starter_code == 0:
                     # A duplicate helper exits cleanly while the first tray owns the mutex.
                     return _tray_problem(
@@ -576,12 +611,14 @@ def _change_tray(home: Path | None, *, start: bool, host: str | None = None, por
                 code = starter_code
             # PowerShell can emit paths and full arguments. Only the bundled
             # helper's fixed stage and numeric HRESULT may refine its exit code.
-            marker = None
-            with contextlib.suppress(OSError):
-                errors.seek(0)
-                marker = re.search(
-                    rb"(?m)^HH_TRAY (setup|signal|controller|publish|run) (-?\d{1,10})\r?$", errors.read(4096)
-                )
+            raw = b""
+            if captured is not None:
+                raw = captured.data
+            elif not start:
+                with contextlib.suppress(OSError):
+                    errors.seek(0)
+                    raw = errors.read(4096)
+            marker = re.search(rb"(?m)^HH_TRAY (setup|signal|controller|publish|run) (-?\d{1,10})\r?$", raw)
             if marker:
                 return _tray_problem(
                     f"{action}.{marker[1].decode('ascii')}", f"HRESULT={int(marker[2])}", running, exit_code=code

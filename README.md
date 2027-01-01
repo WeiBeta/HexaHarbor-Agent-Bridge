@@ -6,7 +6,7 @@
 
 **Give another coding agent a job without leaving yours.** From a Codex chat, for example, you can ask Antigravity to review a change. HexaHarbor hands the task to its native CLI and brings the result back into the same conversation. You keep working in the host you chose; the worker keeps its own tools, login, and permissions.
 
-**v0.2.0 · Reloaded.** Bridge runs standalone without Skill Forge. The optional
+**v0.2.1 · Reloaded.** Bridge runs standalone without Skill Forge. The optional
 Skill Forge 1.2.0 · Reloaded integration requires HexaHarbor `>=0.2.0,<0.3.0`.
 Skill Forge standalone has no HexaHarbor dependency.
 

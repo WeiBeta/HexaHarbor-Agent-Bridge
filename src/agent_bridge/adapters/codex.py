@@ -148,17 +148,19 @@ class MxcWriteRoot:
 def _controlled_command(agent: AgentConfig) -> list[str]:
     # The trusted host supplies one verified executable. Do not resolve
     # fallbacks or probe other workers on this route.
-    if (
-        agent.fallback_commands
-        or agent.config_overrides
-        or agent.env
-        or len(agent.command) != 1
-        or not Path(agent.command[0]).is_absolute()
-        or not agent.codex_gateway_passthrough
-        or not agent.codex_gateway_path
-        or yolo_requested(agent.session_meta)
-    ):
-        raise ValueError("incompatible controlled Codex launch")
+    checks = (
+        (not agent.fallback_commands, "fallback_commands must be empty"),
+        (not agent.config_overrides, "config_overrides must be empty"),
+        (not agent.env, "agent env must be empty"),
+        (len(agent.command) == 1, "command must contain exactly one executable"),
+        (bool(agent.command) and Path(agent.command[0]).is_absolute(), "command executable must be an absolute path"),
+        (agent.codex_gateway_passthrough, "codex_gateway_passthrough must be enabled"),
+        (bool(agent.codex_gateway_path), "codex_gateway_path must be set"),
+        (not yolo_requested(agent.session_meta), "session_meta.yolo must be disabled"),
+    )
+    for satisfied, reason in checks:
+        if not satisfied:
+            raise ValueError(f"incompatible controlled Codex launch: {reason}")
     return agent.command
 
 

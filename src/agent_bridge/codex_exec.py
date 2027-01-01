@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -29,6 +31,7 @@ REQUIRED_EXEC_FLAGS = (
 AUTH_STORE_OVERRIDE = 'cli_auth_credentials_store="auto"'
 THREAD_SOURCE = "subagent"
 _HELP_TIMEOUT_SEC = 15.0
+_HELP_REAP_TIMEOUT_SEC = 2.0
 _capability_cache: dict[tuple[str, int, int], str | None] = {}
 
 
@@ -183,14 +186,27 @@ def _store_probe(binding: StoreCodex, *args: str) -> str:
             )
         except OSError as exc:
             raise FileNotFoundError(f"Codex Store capability probe failed: {exc}; reload Bridge") from exc
-    with child:
-        try:
-            out, err = child.communicate(timeout=_HELP_TIMEOUT_SEC)
-        except subprocess.TimeoutExpired:
+    try:
+        out, err = child.communicate(timeout=_HELP_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        log.warning("Codex Store capability probe timed out before collecting output")
+        with contextlib.suppress(OSError):
             child.kill()
-            child.communicate()
-            return ""
-        return (out or err).decode("utf-8", errors="replace").strip() if child.returncode == 0 else ""
+        try:
+            child.communicate(timeout=_HELP_REAP_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            log.warning("Codex Store capability probe output pipes did not close after termination")
+            # On Windows communicate's daemon readers own the pipes until EOF.
+            # Closing their file objects from this thread can itself block on
+            # a descendant that inherited the write ends.
+            if sys.platform != "win32":
+                for stream in (child.stdout, child.stderr):
+                    if stream is not None:
+                        stream.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=_HELP_REAP_TIMEOUT_SEC)
+        return ""
+    return (out or err or b"").decode("utf-8", errors="replace").strip() if child.returncode == 0 else ""
 
 
 def store_command(binding: StoreCodex) -> list[str]:
