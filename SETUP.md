@@ -150,6 +150,35 @@ For a fixed volume or an optional VHDX, see the [Windows deployment guide](docs/
 
 Put the local policy pointer in `[coordinator].instructions`. Append it to existing instructions, or read the current value in `list_agents` and merge it before calling `set_preferences`, which replaces the text. Keep actual root and volume values in the local overlay.
 
+### Observe dedicated Codex storage
+
+In the local Bridge `agents.toml`, register only dedicated Codex homes, exact managed MXC workspaces and the volumes you want the dashboard to observe. This example uses placeholder paths. Names are short display identifiers containing ASCII letters, digits, underscores or hyphens.
+
+```toml
+[[storage_observation.codex_homes]]
+name = "mxc_a"
+path = "C:/Example/Codex-MXC-A"
+# Set this in the ordinary dashboard when the worker uses a different Bridge Home.
+bridge_home = "C:/Example/Bridge-MXC-A"
+
+[[storage_observation.volumes]]
+name = "buffer"
+path = "E:/"
+# Optional on Windows. Pin this to the known physical or mounted volume ID.
+volume_id = "01234567-89ab-4cde-8123-456789abcdef"
+
+[[storage_observation.mxc_workspaces]]
+name = "audit"
+path = "E:/Work/Example/Exact-Ticket-Workspace"
+volume_id = "01234567-89ab-4cde-8123-456789abcdef"
+```
+
+For thread retention, register the same dedicated Codex Home in the worker's own Bridge configuration, with `bridge_home` omitted or set to that exact Bridge Home, then restart that worker's Bridge when appropriate. This setting observes a launch's effective `CODEX_HOME` selection. To configure the worker's actual home, continue to use the existing launcher or agent configuration. The personal default `~/.codex`, indirect paths and unhealthy or unverified volumes are excluded from observation.
+
+The dashboard's `GET /api/storage/codex-home` accepts no parameters. It reports metadata totals, age buckets and up to 30 UTC daily samples. Across multiple registered homes it reports logical bytes, including SQLite companion files, and never reads rollout or database content. The single configuration inspection reports the presence or apparent conflict of `sqlite_home`; a known `--ignore-user-config` launch request does not establish where Codex opened its database. A changed metadata revision marks a prior sample stale. Comparison does not make the sample a cleanup authorization.
+
+Registry saves the private `codex_thread_refs.json` before it drops a known Codex association from Bridge history. The index stores the verified native ID and hashed Home identity with minimum task and session evidence. If the binding, index or write cannot be verified, that association remains in history and unrelated work can continue. Retention is at least 30 days from the last observed association. Eligibility to expire an index entry also requires cleared holds, no active or unacknowledged work, and positive confirmation that the native object is gone or was independently confirmed archived. Version 0.2.1 has no source for the last confirmation, so it keeps entries past that date and treats untracked native objects as protected. The dashboard shows indexed threads only. Observation never moves, archives or deletes native data and storage errors never gate task admission.
+
 ### Antigravity empty-project slots
 
 Slot rotation is off by default. When enabled through `[agents.antigravity.agy_slots]`, the first turn selects today's configured project in `rotation_tz`. Each slot needs its own UUID and a registration with the matching document ID. Bridge accepts the explicit empty resource forms `{}` and `{"resources": []}`. Resuming a native conversation keeps its existing identity. A retry after a confirmed pre-launch failure keeps the original project, including after midnight or a Bridge restart. If Bridge cannot verify the original binding, it refuses the retry. A marked binding without a saved native ID stays protected for review if an earlier turn may have launched or the available records cannot account for prior reuse. Before each AGY admission, a running Bridge checks agents.toml for changes to the slot settings. New conversations use the updated slot mapping. After a slot is reassigned or rotation is disabled, a previously bound conversation can resume by its stored native ID even if its former registration is gone. Its historical binding and the ownership and cleanup guards still apply.

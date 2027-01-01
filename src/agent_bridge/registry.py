@@ -36,6 +36,7 @@ from agent_bridge.agy_slots import (
     verify_unused_slot_home,
 )
 from agent_bridge.billing_store import record_receipt_to_ledger
+from agent_bridge.codex_refs import preserve_observed_home, protect_before_prune
 from agent_bridge.config import (
     COORDINATOR_MODE_HINTS,
     AgentConfig,
@@ -78,6 +79,7 @@ from agent_bridge.processes import (
     reap_orphans,
 )
 from agent_bridge.quota import QuotaCache, fetch_quota, looks_like_quota_error, provider_table, unknown_quota
+from agent_bridge.storage_observation import load_storage_settings
 from agent_bridge.transcript import (
     append_event,
     flush_pending,
@@ -249,6 +251,9 @@ class Registry:
         self.config = config
         self.runtime_context = _resolve_runtime_context(runtime_context)
         self._mxc_root = mxc_root
+        storage = load_storage_settings(home)
+        self._codex_observed_homes = storage.local_homes(home)
+        self._keep_unattributed_codex = storage.invalid or bool(self._codex_observed_homes)
         # Session mode belongs to this launcher, not to recovered state or
         # an adapter cache (idle adapters may be discarded between turns).
         self._mxc_writes: dict[str, bool] = {}
@@ -443,6 +448,13 @@ class Registry:
             row["message"] = row["message"][:STATE_MESSAGE_MAX]
         return row
 
+    @staticmethod
+    def _state_session_row(session: Session) -> dict:
+        row = session.model_dump(mode="json", exclude=None if session.mxc_write_origin else {"mxc_write_origin"})
+        if session.codex_home_evidence is not None:
+            row["codex_home_evidence"] = session.codex_home_evidence.model_dump(mode="json")
+        return row
+
     def _own_rows(self) -> dict[str, list[dict]]:
         request_rows = [
             {
@@ -457,10 +469,7 @@ class Registry:
             for rid, (fp, tid) in self._requests.items()
         ]
         return {
-            "sessions": [
-                s.model_dump(mode="json", exclude=None if s.mxc_write_origin else {"mxc_write_origin"})
-                for s in self.sessions.values()
-            ],
+            "sessions": [self._state_session_row(session) for session in self.sessions.values()],
             "tasks": [self._state_task_row(t) for t in self.tasks.values()],
             # A generation can be coalesced into a newer save. Include every
             # staged receipt until the corresponding state commit has completed.
@@ -640,6 +649,8 @@ class Registry:
                             )
                         ):
                             local.update(prior)
+                        else:
+                            preserve_observed_home(local, prior)
                     self._check_agy_native_writes(disk.get("sessions") or [], local_sessions)
                     sessions = self._merge_owned(
                         disk.get("sessions") or [],
@@ -1146,6 +1157,8 @@ class Registry:
             adapter = build_adapter(agent, self.home, self.config.env)
         if isinstance(adapter, AgyAdapter):
             adapter.persist_checkpoint = self._persist_agy_checkpoint
+        elif isinstance(adapter, CodexAdapter):
+            adapter.observed_homes = self._codex_observed_homes
         self._adapters[session.session_id] = adapter
         return adapter
 
@@ -2289,6 +2302,38 @@ class Registry:
                 waiting_sessions = {self.tasks[tid].session_id for tid in waiting}
                 drop_sessions = self._expired_sessions(released | foreign_sessions | waiting_sessions)
                 drop_tasks = self._expired_tasks(released, drop_sessions, foreign_tasks | waiting)
+                affected = drop_sessions | {self.tasks[tid].session_id for tid in drop_tasks}
+                saved = {row["session_id"]: row for row in disk_sessions if isinstance(row, dict)}
+                codex = {
+                    sid: session
+                    for sid in affected
+                    if (session := self.sessions.get(sid)) is not None
+                    and session.native_session_id
+                    and (
+                        session.codex_home_evidence is not None
+                        or saved.get(sid, {}).get("codex_home_evidence")
+                        or (
+                            self._keep_unattributed_codex
+                            and (agent := self.config.agents.get(session.agent)) is not None
+                            and agent.protocol == "codex"
+                        )
+                    )
+                }
+                if codex:
+                    related: dict[str, list[Task]] = {sid: [] for sid in codex}
+                    for task in self.tasks.values():
+                        if task.session_id in related:
+                            related[task.session_id].append(task)
+                    retain = protect_before_prune(
+                        self.home,
+                        [(session, related[sid]) for sid, session in codex.items()],
+                        saved,
+                        guarding_legacy=self._keep_unattributed_codex,
+                    )
+                    if retain:
+                        log.warning("Codex hot-protection evidence is incomplete for %d prunable session(s)", len(retain))
+                        drop_sessions -= retain
+                        drop_tasks = {tid for tid in drop_tasks if self.tasks[tid].session_id not in retain}
                 if not (drop_sessions or drop_tasks):
                     return
 

@@ -78,15 +78,16 @@ class _AttributeTag(c.Structure):
 
 
 @contextmanager
-def _direct_handle(path: Path, *, directory: bool) -> Iterator[int]:
+def _direct_handle(path: Path, *, directory: bool, share: int = 1) -> Iterator[int]:
     if sys.platform != "win32":
         raise ValueError("Codex Store requires Windows")
     create = _api("kernel32", "CreateFileW", _PTR, _TEXT, _DWORD, _DWORD, _PTR, _DWORD, _DWORD, _PTR)
     close = _api("kernel32", "CloseHandle", c.c_int, _PTR)
     # FILE_READ_ATTRIBUTES for ancestors, GENERIC_READ for the image.
     # OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS.
-    # Share read access only: deny conflicting writes, rename and deletion.
-    handle = create(str(path), 0x80 if directory else 0x80000000, 1, None, 3, 0x02200000, None)
+    # The Store launch defaults to read sharing only. Metadata observation
+    # permits concurrent writes while holding a short-lived path pin.
+    handle = create(str(path), 0x80 if directory else 0x80000000, share, None, 3, 0x02200000, None)
     if handle == c.c_void_p(-1).value or not handle:
         raise c.WinError(c.get_last_error())
     try:
@@ -99,6 +100,37 @@ def _direct_handle(path: Path, *, directory: bool) -> Iterator[int]:
         yield handle
     finally:
         close(handle)
+
+
+class _FileStandard(c.Structure):
+    _fields_ = [
+        ("allocation_size", c.c_int64),
+        ("end_of_file", c.c_int64),
+        ("links", _DWORD),
+        ("delete_pending", c.c_ubyte),
+        ("directory", c.c_ubyte),
+    ]
+
+
+def read_direct_file(path: Path, limit: int) -> bytes:
+    """Read a bounded regular file below already pinned direct parents."""
+    if sys.platform != "win32":
+        raise ValueError("direct Win32 read requires Windows")
+    with _direct_handle(path, directory=False, share=3) as handle:
+        query = _api("kernel32", "GetFileInformationByHandleEx", c.c_int, _PTR, c.c_int, _PTR, _DWORD)
+        info = _FileStandard()
+        if not query(handle, 1, c.byref(info), c.sizeof(info)):  # FileStandardInfo
+            raise c.WinError(c.get_last_error())
+        if info.links != 1 or info.delete_pending or info.directory or info.end_of_file > limit:
+            raise OSError("unsafe or oversized observation input")
+        read = _api("kernel32", "ReadFile", c.c_int, _PTR, _PTR, _DWORD, _SIZE, _PTR)
+        buf = c.create_string_buffer(limit + 1)
+        actual = _DWORD()
+        if not read(handle, buf, len(buf), c.byref(actual), None):
+            raise c.WinError(c.get_last_error())
+        if actual.value > limit or actual.value != info.end_of_file:
+            raise OSError("observation input changed during read")
+        return bytes(buf.raw[: actual.value])
 
 
 @contextmanager

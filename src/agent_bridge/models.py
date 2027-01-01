@@ -105,6 +105,16 @@ def grok_effort(effort: str | None) -> str | None:
     return None
 
 
+class CodexHomeEvidence(BaseModel):
+    state: Literal["registered", "untracked", "unverified", "conflict"]
+    home_sha256: str | None = None
+    first_seen_at: str
+    last_seen_at: str
+    last_task_id: str
+    origin_mode: Literal["ordinary", "mxc_write", "readonly"]
+    ignore_user_config: bool = False
+
+
 class Session(BaseModel):
     # Continuation evidence is process-local and expires on the next admission.
     _latest_local_task: str | None = PrivateAttr(default=None)
@@ -133,6 +143,20 @@ class Session(BaseModel):
     # Deny ordinary resume for the lifetime of this session. This is
     # not a grant: MXC admission still needs the launcher's live binding.
     mxc_write_origin: bool = False
+    # Only the private state writer includes this in its snapshot.
+    codex_home_evidence: CodexHomeEvidence | None = Field(default=None, exclude=True)
+
+    @field_validator("codex_home_evidence", mode="before")
+    @classmethod
+    def _optional_storage_evidence(cls, value: Any) -> CodexHomeEvidence | None:
+        if value is None:
+            return None
+        try:
+            return CodexHomeEvidence.model_validate(value)
+        except ValueError:
+            # Malformed optional evidence cannot prevent opening the already
+            # persisted session. The original state row blocks unsafe pruning.
+            return None
 
 
 class TaskFailure(BaseModel):

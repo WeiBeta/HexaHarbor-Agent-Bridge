@@ -27,6 +27,7 @@ from agent_bridge.codex_exec import (
     store_command,
     yolo_requested,
 )
+from agent_bridge.codex_refs import launch_home, observe_codex_thread
 from agent_bridge.codex_store import launch_guard
 from agent_bridge.config import AgentConfig, EnvConfig
 from agent_bridge.diagnostics import benign_platform_noise, redact_diagnostic, websocket_connect_failure
@@ -172,6 +173,7 @@ class CodexAdapter(Adapter):
         # persisted task, request, prompt or metadata.
         self._mxc_write = mxc_write
         self._mxc_root = mxc_root
+        self.observed_homes: tuple[Path, ...] = ()
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._cancelled: set[str] = set()
 
@@ -334,6 +336,7 @@ class CodexAdapter(Adapter):
                 TMPDIR=temp,
             )
         spawning = False
+        picked_home: tuple[Path | None, str | None] = (None, None)
         try:
             env = self._enforce_spawn_env(env)
             if scope is not None and (
@@ -358,6 +361,8 @@ class CodexAdapter(Adapter):
                         # after the asynchronous Store verification.
                         scope.check_launcher(self.agent, self.env_config)
                 spawning = True
+                if self.observed_homes or session.codex_home_evidence is not None:
+                    picked_home = launch_home(env, self.observed_homes)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
@@ -530,6 +535,20 @@ class CodexAdapter(Adapter):
                 append_event(session.session_id, "error", {"error": redact_diagnostic(error or "")}, self.home)
             else:
                 append_event(session.session_id, "turn_end", {"stop_reason": stop_reason}, self.home)
+
+            if (
+                (self.observed_homes or session.codex_home_evidence is not None)
+                and state.thread_id
+                and not state.thread_conflict
+                and state.thread_started
+            ):
+                observe_codex_thread(
+                    session,
+                    task,
+                    picked_home,
+                    mode="mxc_write" if self._mxc_write else "readonly" if task.readonly else "ordinary",
+                    ignore_user_config="--ignore-user-config" in cmd,
+                )
 
             partial = stop_reason != "end_turn"
             text = "\n\n".join(state.agent_messages) if partial else state.text

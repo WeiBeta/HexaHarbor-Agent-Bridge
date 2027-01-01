@@ -100,6 +100,7 @@ from agent_bridge.paths import (
     storage_policy_path,
     usage_ledger_path,
 )
+from agent_bridge.storage_observation import StorageObserver
 
 log = logging.getLogger(__name__)
 
@@ -172,6 +173,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self.instance_id = os.environ.get(DASHBOARD_LAUNCH_ID_ENV) or secrets.token_urlsafe(24)
         self.started_monotonic = time.monotonic()
         self.auto_backfill = auto_backfill
+        self.storage_observer = StorageObserver(home)
         self.agy_cleaner_runner = agy_cleaner_runner
         self.agy_projects_dir_override = agy_projects_dir_override
         self.agy_now_fn = agy_now_fn
@@ -575,6 +577,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/storage":
                 self._send_json({"ok": True, "storage": storage_stats(self.server.home)})
+                return
+
+            if path == "/api/storage/codex-home":
+                if urlparse(self.path).query:
+                    self._send_json({"ok": False, "error": "storage observation does not accept query parameters"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(self.server.storage_observer.read())
                 return
 
             if path == "/api/storage/export":
